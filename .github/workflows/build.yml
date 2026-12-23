@@ -3,8 +3,12 @@ name: Build, Test & Package StarNet
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+
+permissions:
+  contents: write
 
 jobs:
   build-linux-and-cross-windows:
@@ -17,9 +21,13 @@ jobs:
         run: |
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux
-          ctest --test-dir build-linux --output-on-failure
+          ctest --test-dir build-linux --output-on-failure --timeout 60
       - name: Cross-Compile x64, 32-bit x86, and Windows XP SP3 + Verify XP Imports
         run: bash installer/stage-all.sh
+      - name: Package Linux Release Archive
+        run: |
+          mkdir -p dist/linux
+          tar -czf dist/linux/StarNet-linux-x86_64.tar.gz -C build-linux starnetd starnet libstarnet_ws2_shim.so -C "$GITHUB_WORKSPACE" README.md LICENSE
       - name: Upload Cross-Compiled dist/ Staging Tree
         uses: actions/upload-artifact@v4
         with:
@@ -31,21 +39,21 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Download Cross-Compiled XP SP3 Binaries
+      - name: Download Cross-Compiled Binaries (XP SP3 & Linux)
         uses: actions/download-artifact@v4
         with:
           name: starnet-dist-all-arches
           path: dist/
-      - name: Build & Test Windows x64 (MSVC)
+      - name: Build & Test Windows 7-11 x64 (MSVC)
         run: |
           cmake -B build-x64 -A x64
           cmake --build build-x64 --config Release
-          ctest --test-dir build-x64 -C Release --output-on-failure
-      - name: Build & Test Windows 32-bit x86 (MSVC)
+          ctest --test-dir build-x64 -C Release --output-on-failure --timeout 60
+      - name: Build & Test Windows 7-11 32-bit x86 (MSVC)
         run: |
           cmake -B build-x86 -A Win32
           cmake --build build-x86 --config Release
-          ctest --test-dir build-x86 -C Release --output-on-failure
+          ctest --test-dir build-x86 -C Release --output-on-failure --timeout 60
       - name: Stage MSVC x64 & x86 Binaries into dist/
         shell: pwsh
         run: |
@@ -53,16 +61,78 @@ jobs:
             Copy-Item -Force "build-x64\Release\$f" "dist\win64\$f"
             Copy-Item -Force "build-x86\Release\$f" "dist\win32\$f"
           }
-      - name: Build Unified Inno Setup Installer (x64 + 32-bit + XP)
+      - name: Build Unified Inno Setup Installer (Win7-11 x64 + Win7-11 32-bit + WinXP SP3)
         shell: pwsh
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y }
           & $iscc /DDistDir=..\dist installer\StarNetSetup.iss
-      - name: Upload Unified Windows Installer
+      - name: Package Portable Release Archives & Checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-out | Out-Null
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.0.0" }
+
+          Copy-Item -Force "Output\StarNet-Setup-*.exe" "release-out\StarNet-Setup-$ver-Unified.exe"
+          Copy-Item -Force "dist\linux\StarNet-linux-x86_64.tar.gz" "release-out\StarNet-$ver-linux-x86_64.tar.gz"
+
+          $arches = @(
+            @{ dir = "win64"; name = "StarNet-$ver-win64-win7-11-portable.zip" },
+            @{ dir = "win32"; name = "StarNet-$ver-win32-win7-11-portable.zip" },
+            @{ dir = "winxp"; name = "StarNet-$ver-winxp-sp3-portable.zip" }
+          )
+          foreach ($a in $arches) {
+            $stage = Join-Path "stage-zip" $a.dir
+            New-Item -ItemType Directory -Force -Path "$stage\StarNet\scripts" | Out-Null
+            Copy-Item -Force "dist\$($a.dir)\*" "$stage\StarNet\"
+            Copy-Item -Force "README.md","LICENSE" "$stage\StarNet\"
+            Copy-Item -Force "scripts\install-starnet.ps1","scripts\uninstall-starnet.ps1" "$stage\StarNet\scripts\"
+            Compress-Archive -Path "$stage\StarNet" -DestinationPath "release-out\$($a.name)" -Force
+          }
+
+          Get-ChildItem release-out\* | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Set-Content -Encoding UTF8 "release-out\SHA256SUMS.txt"
+          Get-ChildItem release-out\
+      - name: Upload Build & Release Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: StarNet-Unified-Installer
-          path: |
-            Output\StarNet-Setup-*.exe
-            dist\
+          name: StarNet-Release-Package
+          path: release-out/
+      - name: Publish GitHub Release on Tag Push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notes = @"
+          ## StarNet $tag
+
+          Native C/C++ drop-in replacement for the Windows networking, Internet Connection Sharing (ICS), zero-config discovery, file sharing, and peripheral sharing stack with automatic device sharing across **Windows XP SP3** and **Windows 7–11 (32-bit & 64-bit)**.
+
+          ### Included Assets
+          - **\`StarNet-Setup-*-Unified.exe\`** — Unified Inno Setup installer bundling **Windows 7–11 x64**, **Windows 7–11 32-bit**, and **Windows XP SP3** builds (auto-detects OS & architecture at install time).
+          - **\`StarNet-*-win64-win7-11-portable.zip\`** — Portable 64-bit binaries for Windows 7, 8, 8.1, 10, and 11.
+          - **\`StarNet-*-win32-win7-11-portable.zip\`** — Portable 32-bit binaries for Windows 7, 8, 8.1, 10, and 11.
+          - **\`StarNet-*-winxp-sp3-portable.zip\`** — Portable 32-bit PE 5.01 binaries for Windows XP SP3 / Server 2003 (verified zero Vista+ imports).
+          - **\`StarNet-*-linux-x86_64.tar.gz\`** — Native Linux x86_64 binaries.
+          - **\`SHA256SUMS.txt\`** — SHA-256 verification checksums.
+
+          ### Highlights
+          - Automatic ICS / NAT / DHCPv4 / DNS forwarder (\`*.starnet\` / \`*.local\`) with OS-aware \`WinNAT\` (Win10/11), \`HNetCfg\`/RRAS (Win7/8/8.1), and \`AddIPAddress\`/\`NotifyAddrChange\` (WinXP SP3).
+          - Native Win32 System Tray & Drag-and-Drop Device Flyout (\`starnet_tray.exe\`) with embedded StarNet icon.
+          - Zero-config UDP beacon + mDNS discovery, HTTP/WebDAV peer file sharing, and automatic printer/COM/USB peripheral sharing.
+          "@
+          $notes | Set-Content -Encoding UTF8 release-notes.md
+          $exists = $false
+          try {
+            gh release view $tag | Out-Null
+            $exists = $true
+          } catch { $exists = $false }
+          if ($exists) {
+            gh release upload $tag release-out\* --clobber
+          } else {
+            gh release create $tag release-out\* --title "StarNet $tag" --notes-file release-notes.md
+          }

@@ -24,7 +24,10 @@ bool IpcServer::start(const std::string& endpoint, CommandHandler handler) {
     endpoint_ = endpoint;
     handler_ = std::move(handler);
 
-#ifndef _WIN32
+#ifdef _WIN32
+    stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!stop_event_) return false;
+#else
     unlink(endpoint_.c_str());
     listen_fd_ = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listen_fd_ < 0) return false;
@@ -55,11 +58,8 @@ void IpcServer::stop() {
     if (!running_.exchange(false)) return;
 
 #ifdef _WIN32
-    // Poke the blocking ConnectNamedPipe so the thread exits cleanly
-    HANDLE h = CreateFileA(endpoint_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        CloseHandle(h);
+    if (stop_event_) {
+        SetEvent(static_cast<HANDLE>(stop_event_));
     }
 #else
     if (listen_fd_ >= 0) {
@@ -73,14 +73,24 @@ void IpcServer::stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
+
+#ifdef _WIN32
+    if (stop_event_) {
+        CloseHandle(static_cast<HANDLE>(stop_event_));
+        stop_event_ = nullptr;
+    }
+#endif
 }
 
 void IpcServer::serve_loop() {
 #ifdef _WIN32
+    HANDLE io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!io_event) return;
+
     while (running_.load()) {
         HANDLE pipe = CreateNamedPipeA(
             endpoint_.c_str(),
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
             65536,
@@ -88,26 +98,71 @@ void IpcServer::serve_loop() {
             1000,
             nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
-            Sleep(250);
+            WaitForSingleObject(static_cast<HANDLE>(stop_event_), 150);
             continue;
         }
-        BOOL connected = ConnectNamedPipe(pipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+
+        ResetEvent(io_event);
+        OVERLAPPED ov{};
+        ov.hEvent = io_event;
+
+        BOOL ok = ConnectNamedPipe(pipe, &ov);
+        bool connected = false;
+        if (ok) {
+            connected = true;
+        } else {
+            DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = true;
+            } else if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {static_cast<HANDLE>(stop_event_), io_event};
+                DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w == WAIT_OBJECT_0 + 1) {
+                    DWORD dummy = 0;
+                    connected = (GetOverlappedResult(pipe, &ov, &dummy, FALSE) != FALSE);
+                } else {
+                    CancelIo(pipe);
+                }
+            }
+        }
+
         if (connected && running_.load()) {
             char buf[4096];
             DWORD read_bytes = 0;
-            if (ReadFile(pipe, buf, sizeof(buf) - 1, &read_bytes, nullptr) && read_bytes > 0) {
+            ResetEvent(io_event);
+            OVERLAPPED rov{};
+            rov.hEvent = io_event;
+            BOOL rok = ReadFile(pipe, buf, sizeof(buf) - 1, &read_bytes, &rov);
+            if (!rok && GetLastError() == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {static_cast<HANDLE>(stop_event_), io_event};
+                if (WaitForMultipleObjects(2, waits, FALSE, 2000) == WAIT_OBJECT_0 + 1) {
+                    rok = GetOverlappedResult(pipe, &rov, &read_bytes, FALSE);
+                } else {
+                    CancelIo(pipe);
+                }
+            }
+            if (rok && read_bytes > 0) {
                 buf[read_bytes] = '\0';
                 std::string cmd(buf, read_bytes);
                 while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r')) cmd.pop_back();
                 std::string resp = handler_ ? handler_(cmd) : "ERR no handler\n";
+
+                ResetEvent(io_event);
+                OVERLAPPED wov{};
+                wov.hEvent = io_event;
                 DWORD written = 0;
-                WriteFile(pipe, resp.data(), static_cast<DWORD>(resp.size()), &written, nullptr);
+                if (!WriteFile(pipe, resp.data(), static_cast<DWORD>(resp.size()), &written, &wov) &&
+                    GetLastError() == ERROR_IO_PENDING) {
+                    WaitForSingleObject(io_event, 2000);
+                    GetOverlappedResult(pipe, &wov, &written, FALSE);
+                }
                 FlushFileBuffers(pipe);
             }
         }
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
     }
+    CloseHandle(io_event);
 #else
     while (running_.load()) {
         pollfd pfd{};
@@ -138,6 +193,12 @@ std::optional<std::string> IpcClient::send_command(const std::string& endpoint,
 #ifdef _WIN32
     HANDLE pipe = CreateFileA(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                               OPEN_EXISTING, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeA(endpoint.c_str(), 1000)) {
+            pipe = CreateFileA(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        }
+    }
     if (pipe == INVALID_HANDLE_VALUE) {
         return std::nullopt;
     }

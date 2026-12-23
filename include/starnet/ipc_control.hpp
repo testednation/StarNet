@@ -27,7 +27,9 @@ private:
     CommandHandler handler_;
     std::atomic<bool> running_{false};
     std::thread worker_;
-#ifndef _WIN32
+#ifdef _WIN32
+    void* stop_event_ = nullptr;
+#else
     int listen_fd_ = -1;
 #endif
 };

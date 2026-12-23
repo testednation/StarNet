@@ -804,26 +804,37 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR cmdline, int) {
     g_app.fallback_discovery.configure(dcfg);
     g_app.fallback_discovery.start();
 
-    g_app.tray_icon = create_starnet_icon();
+    // Load embedded multi-resolution StarNet icon resource (ID 101); fall back to in-memory GDI icon
+    HICON res_small = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    HICON res_large = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    g_app.tray_icon = res_small ? res_small : create_starnet_icon();
+
+#ifdef STARNET_WINXP
+    const wchar_t* ui_font = L"Tahoma";
+#else
+    const wchar_t* ui_font = L"Segoe UI";
+#endif
+
     g_app.font_title = CreateFontW(20, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                   DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+                                   DEFAULT_PITCH | FF_SWISS, ui_font);
     g_app.font_bold = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                  DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+                                  DEFAULT_PITCH | FF_SWISS, ui_font);
     g_app.font_regular = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                     DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+                                     DEFAULT_PITCH | FF_SWISS, ui_font);
     g_app.font_small = CreateFontW(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                   DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+                                   DEFAULT_PITCH | FF_SWISS, ui_font);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = flyout_wnd_proc;
     wc.hInstance = hinst;
-    wc.hIcon = g_app.tray_icon;
+    wc.hIcon = res_large ? res_large : g_app.tray_icon;
+    wc.hIconSm = g_app.tray_icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"StarNetFlyoutClass";
     RegisterClassExW(&wc);

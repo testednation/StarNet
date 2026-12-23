@@ -273,10 +273,10 @@ bool FileShareEngine::start(uint16_t listen_port, const std::vector<ShareFolderC
 
 void FileShareEngine::stop() {
     running_.store(false);
-    listener_.reset();
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    listener_.reset();
     bound_port_.store(0);
 }
 
@@ -389,13 +389,22 @@ std::optional<std::string> FileShareEngine::resolve_safe_path(const std::string&
 
 void FileShareEngine::accept_loop() {
     while (running_.load()) {
+        starnet_socket_t lfd = listener_.get();
+        if (lfd == STARNET_INVALID_SOCKET) break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(lfd, &rfds);
+        timeval tv{0, 200000};
+        int ready = select(static_cast<int>(lfd) + 1, &rfds, nullptr, nullptr, &tv);
+        if (ready <= 0) continue;
+
         sockaddr_in peer{};
 #ifdef _WIN32
         int plen = sizeof(peer);
 #else
         socklen_t plen = sizeof(peer);
 #endif
-        starnet_socket_t cfd = accept(listener_.get(), reinterpret_cast<sockaddr*>(&peer), &plen);
+        starnet_socket_t cfd = accept(lfd, reinterpret_cast<sockaddr*>(&peer), &plen);
         if (cfd == STARNET_INVALID_SOCKET) continue;
         UniqueSocket client(cfd);
         set_socket_recv_timeout(client.get(), 10000);

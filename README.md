@@ -1,64 +1,134 @@
-# StarNet
+<p align="center">
+  <img src="assets/starnet.png" alt="StarNet Icon" width="140">
+</p>
 
-**StarNet** is a native C/C++ (C17/C++20) drop-in replacement for the Windows networking, Internet Connection Sharing (ICS), Network Discovery, File Sharing, and Peripheral Sharing stack designed so shared devices work **automatically** across **Windows XP SP3, Vista, 7, 8, 10, and 11 (32-bit & 64-bit)**.
+<h1 align="center">StarNet</h1>
+
+<p align="center">
+  <strong>Native C/C++ drop-in replacement for the Windows networking, Internet Connection Sharing (ICS), discovery, file sharing, and peripheral sharing stack — with zero-config automatic device sharing across Windows XP SP3 and Windows 7–11.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/testednation/StarNet/releases"><img src="https://img.shields.io/github/v/release/testednation/StarNet?color=0e74d6&label=Download" alt="Release"></a>
+  <a href="https://github.com/testednation/StarNet/actions"><img src="https://img.shields.io/github/actions/workflow/status/testednation/StarNet/build.yml?label=Build%20%26%20Tests" alt="CI Status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+</p>
 
 ---
 
-## Features
+## Supported Operating Systems
+
+| Platform | Architecture | Build Target | ABI / Subsystem | NAT & Forwarding Backend |
+| --- | --- | --- | --- | --- |
+| **Windows 11** (21H2–25H2+) | 64-bit (`x64`) | `win64` | Windows 7 SP1 (`0x0601`) | Kernel `WinNAT` (`New-NetNat`) + `IPEnableRouter` + `advfirewall` |
+| **Windows 10** (1607–22H2) | 64-bit / 32-bit | `win64` / `win32` | Windows 7 SP1 (`0x0601`) | Kernel `WinNAT` (`New-NetNat`) + `HNetCfg` fallback + `advfirewall` |
+| **Windows 8 / 8.1** | 64-bit / 32-bit | `win64` / `win32` | Windows 7 SP1 (`0x0601`) | `netsh interface ipv4 forwarding` + RRAS NAT / `HNetCfg` + `advfirewall` |
+| **Windows 7 SP1** | 64-bit / 32-bit | `win64` / `win32` | Windows 7 SP1 (`0x0601`) | `netsh interface ipv4 forwarding` + RRAS NAT / `HNetCfg` + `advfirewall` |
+| **Windows XP SP3 / Server 2003** | 32-bit (`i686`) | `winxp` | Windows XP SP3 (`0x0501`, PE 5.01) | `AddIPAddress` + `NotifyAddrChange` + `netsh routing ip nat` + `netsh firewall` |
+| **Linux** (portable daemon/CLI/tests) | `x86_64` | `linux` | POSIX / glibc | User-space DHCP/DNS/Discovery/WebDAV/Peripherals + `/proc` IP forwarding |
+
+> Every `winxp` binary is automatically verified via PE Import Address Table inspection to contain **zero Vista+ imports** (no `GetTickCount64`, `inet_pton`, `CreateUnicastIpAddressEntry`, `NotifyIpInterfaceChange`, or `GetFinalPathNameByHandleW`).
+
+---
+
+## Key Capabilities
 
 ### 1. Automatic Internet Connection Sharing (ICS / NAT / DHCP / DNS)
-- **Zero-config topology detection**: Automatically selects the active WAN upstream adapter and shares internet to secondary active Ethernet, Wi-Fi, and USB RNDIS adapters on startup and hot-plug (`NotifyIpInterfaceChange` on Vista+, `NotifyAddrChange` on Windows XP).
-- **OS-Native Kernel NAT & Forwarding**: Enables `IPEnableRouter`, stops conflicting legacy `SharedAccess`, assigns the LAN gateway IP (`192.168.137.1/24`), opens firewall ports (`netsh advfirewall` on Vista+, `netsh firewall` on XP SP2/SP3), and configures `WinNAT` (`New-NetNat` on Win10/11) or `netsh routing ip nat` (XP/2003).
-- **Built-in RFC 2131 DHCPv4 Server & RFC 1035 DNS Forwarder**: Hands out LAN leases and registers every client automatically as `<hostname>.starnet` / `<hostname>.local`.
+- **Zero-config topology detection**: Automatically detects the active WAN upstream adapter (lowest-metric default route via `GetAdaptersAddresses` / `GetIpForwardTable`) and shares internet automatically to any secondary active Ethernet, Wi-Fi, or USB RNDIS adapter on boot and on hot-plug (`NotifyIpInterfaceChange` on Windows 7–11; `NotifyAddrChange` on Windows XP).
+- **OS-aware kernel NAT & firewall**: Automatically stops conflicting legacy `SharedAccess`, assigns the LAN gateway IP (`192.168.137.1/24`), opens required firewall ports, enables IPv4 packet forwarding, and uses `WinNAT` on Windows 10/11 or RRAS/`HNetCfg` NAT on Windows 7/8/8.1 and XP.
+- **Built-in RFC 2131 DHCPv4 Server** (`UDP 67`) + **RFC 1035 DNS Forwarder** (`UDP 53`): Assigns LAN leases and automatically registers every connected device as `<hostname>.starnet` and `<hostname>.local`.
 
 ### 2. Native Win32 Drag-and-Drop Device Flyout (`starnet_tray.exe`)
-- Lives in the Windows notification area with a click-to-open floating **Nearby Devices Flyout** above the taskbar (pure native Win32 GDI — works on **Windows XP SP3 through Windows 11**, 32-bit & 64-bit).
-- **Drag & drop files or entire folders** from Windows Explorer directly onto any discovered device card in the flyout to send them immediately over zero-config HTTP/WebDAV `PUT` with a live transfer progress bar and balloon notifications.
+- Lightweight native Win32 system tray app with a floating **Nearby Devices Flyout** docked above the taskbar (works identically on **Windows XP SP3 and Windows 7–11**, 32-bit & 64-bit).
+- **Drag & drop files or entire folders** from Windows Explorer directly onto any device card in the flyout to transfer them immediately over zero-config HTTP/WebDAV `PUT` with a live progress bar and balloon notifications.
 - One-click **Open** (browse peer shares), **Send** (multi-file picker), **Refresh**, and **Reconcile**.
 
 ### 3. Zero-Config Peer Discovery & File Sharing
-- Dual StarNet UDP broadcast/multicast beacons (`UDP 47890` / `239.255.47.89`) + built-in **RFC 6762 mDNS responder** (`UDP 5353` / `224.0.0.251`).
-- Native **HTTP/1.1 + WebDAV server (`TCP 47891`)** with strict path-traversal containment — works cleanly with Windows Explorer, browsers, and the StarNet Flyout without SMB credential errors.
+- Dual **StarNet UDP broadcast/multicast beacons** (`UDP 47890` / `239.255.47.89`) + built-in **RFC 6762 mDNS responder** (`UDP 5353` / `224.0.0.251`).
+- Native **HTTP/1.1 + WebDAV Server** (`TCP 47891`: `OPTIONS`, `PROPFIND`, `GET`, `PUT`, `MKCOL`, `DELETE`) with strict path-traversal containment — mount in Windows Explorer or browse from any phone/PC without SMB guest/NTLM breakage.
 
 ### 4. Automatic Peripheral & Hardware Sharing
-- **Printers**: Enumerates local printers (`EnumPrintersW`), serves the StarNet peripheral multiplexer (`TCP 47892`) and a standard **JetDirect raw print gateway (`TCP 9100`)** directly into the Windows Print Spooler (`WritePrinter`).
-- **Serial / COM Ports**: Enumerates `COM` ports (`HARDWARE\DEVICEMAP\SERIALCOMM`) and bridges them bidirectionally over TCP.
-- **USB Devices**: Enumerates attached USB devices (`SetupDiGetClassDevsW` / sysfs) and advertises VID/PID metadata.
+- **Printers**: Auto-discovers local printers (`EnumPrintersW`), serves the StarNet multiplexer (`TCP 47892`) and a standard **JetDirect / AppSocket raw print gateway** (`TCP 9100`) streamed directly to the Windows Print Spooler (`WritePrinter`).
+- **Serial / COM Ports**: Auto-discovers `COM` ports (`HARDWARE\DEVICEMAP\SERIALCOMM`) and bridges them bidirectionally over TCP (`ATTACH_SERIAL`).
+- **USB Devices**: Auto-discovers attached USB devices (`SetupDiGetClassDevsW` / sysfs) and advertises VID/PID metadata across the LAN.
 
 ### 5. Pure-C Drop-In Winsock2 Networking Shim (`starnet_ws2_shim.dll`)
-- Exposes `starnet_getaddrinfo`, `starnet_freeaddrinfo`, and `starnet_shim_resolve_ipv4` using XP-safe pure-C IPv4 parsing/formatting (zero Vista+ `inet_pton`/`inet_ntop` dependencies).
-
-### 6. Dedicated Windows XP SP3 Build & Unified Inno Setup Installer
-- **`winxp` (i686, PE Subsystem 5.01, `_WIN32_WINNT=0x0501`)**: Uses `xp_compat.c` (wrap-safe `GetTickCount64` IAT fallback), pure-C IPv4 parsing, Win32 `FindFirstFileW`/`CreateDirectoryW` file-share backend, `AddIPAddress`, `NotifyAddrChange`, and `netsh firewall`. Verified to have **zero Vista+ imports** in the PE Import Address Table.
-- **Unified Installer (`installer/StarNetSetup.iss`)**: Single installer bundling **64-bit (`win64`)**, **32-bit (`win32`)**, and **Windows XP SP3 (`winxp`)** builds, automatically selecting the right binaries at install time.
+- Exposes `starnet_getaddrinfo`, `starnet_freeaddrinfo`, and `starnet_shim_resolve_ipv4` so C/C++ applications transparently resolve `*.starnet` and `*.local` peers before falling back to OS DNS.
 
 ---
 
-## Building
+## Architecture
 
-### Build All Windows Targets (x64 + 32-bit x86 + Windows XP SP3) & Verify XP Imports
+```text
++-------------------------------------------------------------------------+
+|  starnet_tray.exe (Win32 Tray + Drag-and-Drop Device Flyout, XP–Win11)  |
++------------------------------------+------------------------------------+
+                                     | Named Pipe (\\.\pipe\StarNetControl)
++------------------------------------v------------------------------------+
+|                          starnetd.exe (ServiceHost)                     |
+|     Windows SCM Service / Console Daemon  <---->  starnet.exe (CLI)     |
++-------------------+--------------------+--------------------+-----------+
+| Auto ICS / NAT    | Zero-Config Peer   | Peripheral Engine  | C Shim    |
+| - NatIcsEngine    | - DiscoveryEngine  | - Printers (Spool) | - DLL ABI |
+| - DhcpServer :67  |   (Beacon + mDNS)  | - Raw Print :9100  |   (XP+)   |
+| - DnsForwarder:53 | - FileShare :47891 | - Serial/COM TCP   |           |
+| - WinNAT / Win7-8 |   (HTTP + WebDAV)  | - USB Catalog:47892|           |
++-------------------+--------------------+--------------------+-----------+
+|            Platform Network HAL (WinXP SP3 / Win7-11 / POSIX)           |
+|   iphlpapi | netioapi | WinNAT | HNetCfg | setupapi | winspool | ws2_32 |
++-------------------------------------------------------------------------+
+```
+
+---
+
+## Installation
+
+### Unified Windows Installer (Recommended)
+Download **`StarNet-Setup-1.0.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run it as Administrator.
+
+The unified Inno Setup installer bundles **`win64` (Windows 7–11 64-bit)**, **`win32` (Windows 7–11 32-bit)**, and **`winxp` (Windows XP SP3 32-bit)** and automatically installs the exact right binaries for your OS, configures `StarNetService`, adds `starnet` to `PATH`, and launches the Drag-and-Drop Device Flyout.
+
+### Portable Archives
+Portable ZIP archives for `win64`, `win32`, `winxp-sp3`, and `linux-x86_64` are also attached to each GitHub Release. Run `starnetd.exe --console` and `starnet_tray.exe` directly without installing a service.
+
+---
+
+## CLI Quick Reference
+
+```text
+starnet doctor                           # Inspect adapters & planned auto-ICS topology
+starnet status                           # Live status of ICS, DHCP, DNS, peers, shares, devices
+starnet peers                            # Auto-discovered LAN peers
+starnet leases                           # Active DHCP client leases
+starnet dns                              # Local *.starnet / *.local DNS records
+starnet shares                           # List exported folders
+starnet share-add Media D:\Media ro      # Export a folder live
+starnet devices                          # List shared printers, COM ports, and USB devices
+starnet remote-devices 192.168.137.1     # Query a peer's exported peripherals
+starnet print 192.168.137.1 printer:0 doc.prn
+starnet reconcile                        # Re-scan hot-plugged adapters & peripherals
+```
+
+---
+
+## Building from Source
+
+### Build All Windows Targets (`win64` + `win32` + `winxp`) from Linux
 ```bash
 bash installer/stage-all.sh
 ```
-This builds and stages:
-- `dist/win64/` — 64-bit Windows Vista/7/10/11 (`starnetd.exe`, `starnet.exe`, `starnet_tray.exe`, `starnet_ws2_shim.dll`)
-- `dist/win32/` — 32-bit Windows Vista/7/10/11
-- `dist/winxp/` — 32-bit Windows XP SP3 / Server 2003 (PE Subsystem 5.01, verified zero Vista+ imports)
 
-### Build Unified Inno Setup Installer (on Windows with Inno Setup)
+### Build Unified Inno Setup Installer (on Windows)
 ```powershell
 iscc /DDistDir=..\dist installer\StarNetSetup.iss
 ```
-Outputs `Output\StarNet-Setup-1.0.0-Unified.exe`.
 
-### Build Native MSVC (x64 or 32-bit Win32)
+### Build Native MSVC (Windows 7–11 x64 or 32-bit Win32)
 ```powershell
-# 64-bit
 cmake -B build-x64 -A x64
 cmake --build build-x64 --config Release
 ctest --test-dir build-x64 -C Release --output-on-failure
 
-# 32-bit
 cmake -B build-x86 -A Win32
 cmake --build build-x86 --config Release
 ctest --test-dir build-x86 -C Release --output-on-failure

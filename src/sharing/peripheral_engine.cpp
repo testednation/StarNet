@@ -346,23 +346,31 @@ bool PeripheralEngine::start(const PeripheralConfig& cfg) {
 
 void PeripheralEngine::stop() {
     running_.store(false);
-    mux_listener_.reset();
-    raw_print_listener_.reset();
     if (mux_thread_.joinable()) mux_thread_.join();
     if (raw_print_thread_.joinable()) raw_print_thread_.join();
+    mux_listener_.reset();
+    raw_print_listener_.reset();
     bound_mux_port_.store(0);
     bound_raw_print_port_.store(0);
 }
 
 void PeripheralEngine::mux_accept_loop() {
     while (running_.load()) {
+        starnet_socket_t lfd = mux_listener_.get();
+        if (lfd == STARNET_INVALID_SOCKET) break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(lfd, &rfds);
+        timeval tv{0, 200000};
+        if (select(static_cast<int>(lfd) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+
         sockaddr_in peer{};
 #ifdef _WIN32
         int plen = sizeof(peer);
 #else
         socklen_t plen = sizeof(peer);
 #endif
-        starnet_socket_t cfd = accept(mux_listener_.get(), reinterpret_cast<sockaddr*>(&peer), &plen);
+        starnet_socket_t cfd = accept(lfd, reinterpret_cast<sockaddr*>(&peer), &plen);
         if (cfd == STARNET_INVALID_SOCKET) continue;
         UniqueSocket client(cfd);
         set_socket_recv_timeout(client.get(), 10000);
@@ -372,13 +380,21 @@ void PeripheralEngine::mux_accept_loop() {
 
 void PeripheralEngine::raw_print_accept_loop() {
     while (running_.load()) {
+        starnet_socket_t lfd = raw_print_listener_.get();
+        if (lfd == STARNET_INVALID_SOCKET) break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(lfd, &rfds);
+        timeval tv{0, 200000};
+        if (select(static_cast<int>(lfd) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+
         sockaddr_in peer{};
 #ifdef _WIN32
         int plen = sizeof(peer);
 #else
         socklen_t plen = sizeof(peer);
 #endif
-        starnet_socket_t cfd = accept(raw_print_listener_.get(), reinterpret_cast<sockaddr*>(&peer), &plen);
+        starnet_socket_t cfd = accept(lfd, reinterpret_cast<sockaddr*>(&peer), &plen);
         if (cfd == STARNET_INVALID_SOCKET) continue;
         UniqueSocket client(cfd);
         set_socket_recv_timeout(client.get(), 5000);

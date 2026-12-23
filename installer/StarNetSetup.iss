@@ -29,6 +29,8 @@ DefaultDirName={pf}\StarNet
 DefaultGroupName=StarNet
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
+SetupIconFile=..\assets\starnet.ico
+WizardSmallImageFile=..\assets\wizard_small.bmp
 OutputDir=..\Output
 OutputBaseFilename=StarNet-Setup-{#AppVersion}-Unified
 Compression=lzma2/ultra64
@@ -53,13 +55,13 @@ Name: "desktopicon"; Description: "Create a desktop shortcut for the StarNet Dev
 Name: "addtopath"; Description: "Add StarNet CLI to system PATH"; GroupDescription: "System Integration:"; Flags: checkedonce
 
 [Files]
-; --- 64-bit Windows (Vista / 7 / 8 / 10 / 11 x64) ---
+; --- 64-bit Windows (Windows 7 / 8 / 8.1 / 10 / 11 x64) ---
 Source: "{#DistDir}\win64\starnetd.exe";         DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
 Source: "{#DistDir}\win64\starnet.exe";          DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
 Source: "{#DistDir}\win64\starnet_tray.exe";     DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
 Source: "{#DistDir}\win64\starnet_ws2_shim.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
 
-; --- 32-bit Windows (Vista / 7 / 8 / 10 / 11 x86) ---
+; --- 32-bit Windows (Windows 7 / 8 / 8.1 / 10 / 11 x86) ---
 Source: "{#DistDir}\win32\starnetd.exe";         DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
 Source: "{#DistDir}\win32\starnet.exe";          DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
 Source: "{#DistDir}\win32\starnet_tray.exe";     DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern

@@ -25,10 +25,11 @@ if(WIN32)
             NTDDI_VERSION=0x05010300
         )
     else()
+        # Windows 7 SP1 (0x0601) baseline ABI so win64/win32 binaries run natively on Windows 7, 8, 8.1, 10, and 11
         add_compile_definitions(
-            _WIN32_WINNT=0x0A00
-            WINVER=0x0A00
-            NTDDI_VERSION=0x0A000000
+            _WIN32_WINNT=0x0601
+            WINVER=0x0601
+            NTDDI_VERSION=0x06010000
         )
     endif()
 endif()
@@ -43,6 +44,11 @@ set(STARNET_XP_COMPAT_OBJS)
 if(WIN32 AND STARNET_WINXP)
     add_library(starnet_xp_compat OBJECT src/hal/xp_compat.c)
     set(STARNET_XP_COMPAT_OBJS $<TARGET_OBJECTS:starnet_xp_compat>)
+endif()
+
+set(STARNET_WIN_RESOURCES)
+if(WIN32)
+    set(STARNET_WIN_RESOURCES resources/starnet.rc)
 endif()
 
 set(STARNET_CORE_SOURCES
@@ -105,6 +111,7 @@ endif()
 add_executable(starnetd
     src/service/main_daemon.cpp
     ${STARNET_XP_COMPAT_OBJS}
+    ${STARNET_WIN_RESOURCES}
 )
 target_link_libraries(starnetd PRIVATE starnet_core)
 
@@ -112,6 +119,7 @@ target_link_libraries(starnetd PRIVATE starnet_core)
 add_executable(starnet
     src/cli/main_cli.cpp
     ${STARNET_XP_COMPAT_OBJS}
+    ${STARNET_WIN_RESOURCES}
 )
 target_link_libraries(starnet PRIVATE starnet_core)
 
@@ -120,6 +128,7 @@ if(WIN32)
     add_executable(starnet_tray WIN32
         src/tray/starnet_tray.cpp
         ${STARNET_XP_COMPAT_OBJS}
+        ${STARNET_WIN_RESOURCES}
     )
     target_link_libraries(starnet_tray PRIVATE
         starnet_core

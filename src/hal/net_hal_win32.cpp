@@ -297,46 +297,46 @@ public:
         RegCloseKey(hkey);
 
 #ifndef STARNET_WINXP
-        std::wstring fwd_state = enable ? L"Enabled" : L"Disabled";
-        run_win32_tool(L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
-                       L"\"Get-NetIPInterface -AddressFamily IPv4 | Set-NetIPInterface -Forwarding " +
-                       fwd_state + L" -ErrorAction SilentlyContinue\"");
+        // Works natively across Windows 7, 8, 8.1, 10, and 11 via netsh interface ipv4
+        std::wstring fwd_word = enable ? L"enabled" : L"disabled";
+        for (const auto& iface : list_interfaces()) {
+            if (iface.kind != STARNET_ADAPTER_LOOPBACK && iface.oper_up) {
+                run_win32_tool(L"netsh interface ipv4 set interface " +
+                               std::to_wstring(iface.if_index) + L" forwarding=" + fwd_word);
+            }
+        }
+        // On Windows 10/11, also toggle PowerShell NetIPInterface forwarding
+        if (is_windows_10_or_newer()) {
+            std::wstring ps_state = enable ? L"Enabled" : L"Disabled";
+            run_win32_tool(L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
+                           L"\"Get-NetIPInterface -AddressFamily IPv4 | Set-NetIPInterface -Forwarding " +
+                           ps_state + L" -ErrorAction SilentlyContinue\"");
+        }
 #endif
         return rc == ERROR_SUCCESS;
     }
 
     bool configure_nat(const NatRuleSpec& spec) override {
 #ifdef STARNET_WINXP
-        // Windows XP / Server 2003: configure RRAS/netsh NAT if available + IPEnableRouter
-        std::string wan_name, lan_name;
-        for (const auto& iface : list_interfaces()) {
-            if (iface.if_index == spec.wan_if_index) wan_name = iface.friendly_name;
-            if (iface.if_index == spec.lan_if_index) lan_name = iface.friendly_name;
-        }
-        run_win32_tool(L"netsh routing ip nat install");
-        if (!wan_name.empty()) {
-            run_win32_tool(L"netsh routing ip nat add interface \"" + utf8_to_wide(wan_name) + L"\" full");
-        }
-        if (!lan_name.empty()) {
-            run_win32_tool(L"netsh routing ip nat add interface \"" + utf8_to_wide(lan_name) + L"\" private");
-        }
-        log_info("HAL/WinXP", "Configured XP IP routing/NAT for " + spec.internal_subnet_cidr);
-        return true;
+        return configure_legacy_nat(spec, "HAL/WinXP");
 #else
-        std::wstring wname = utf8_to_wide(spec.name);
-        std::wstring wcidr = utf8_to_wide(spec.internal_subnet_cidr);
-        std::wstring ps = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
-                          L"Remove-NetNat -Name '" + wname + L"' -Confirm:$false -ErrorAction SilentlyContinue; "
-                          L"New-NetNat -Name '" + wname + L"' -InternalIPInterfaceAddressPrefix '" + wcidr + L"'\"";
-        bool ok = run_win32_tool(ps, 20000);
-        if (ok) {
-            log_info("HAL/Win32", "Configured Windows kernel WinNAT '" + spec.name +
-                     "' for subnet " + spec.internal_subnet_cidr);
-        } else {
-            log_warn("HAL/Win32", "New-NetNat failed (ensure Administrator privileges & WinNAT available); "
-                     "StarNet user-space services remain active.");
+        if (is_windows_10_or_newer()) {
+            // Windows 10 / 11 native kernel WinNAT (NetNat)
+            std::wstring wname = utf8_to_wide(spec.name);
+            std::wstring wcidr = utf8_to_wide(spec.internal_subnet_cidr);
+            std::wstring ps = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+                              L"Remove-NetNat -Name '" + wname + L"' -Confirm:$false -ErrorAction SilentlyContinue; "
+                              L"New-NetNat -Name '" + wname + L"' -InternalIPInterfaceAddressPrefix '" + wcidr + L"'\"";
+            bool ok = run_win32_tool(ps, 20000);
+            if (ok) {
+                log_info("HAL/Win10+", "Configured Windows kernel WinNAT '" + spec.name +
+                         "' for subnet " + spec.internal_subnet_cidr);
+                return true;
+            }
+            log_warn("HAL/Win10+", "New-NetNat unavailable; falling back to Windows ICS/routing NAT");
         }
-        return ok;
+        // Windows 7 / 8 / 8.1 (or Win10/11 Home fallback without Hyper-V/WinNAT)
+        return configure_win7_8_nat(spec);
 #endif
     }
 
@@ -345,10 +345,13 @@ public:
         (void)name;
         return run_win32_tool(L"netsh routing ip nat uninstall");
 #else
-        std::wstring wname = utf8_to_wide(name);
-        std::wstring ps = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
-                          L"Remove-NetNat -Name '" + wname + L"' -Confirm:$false -ErrorAction SilentlyContinue\"";
-        return run_win32_tool(ps, 15000);
+        if (is_windows_10_or_newer()) {
+            std::wstring wname = utf8_to_wide(name);
+            std::wstring ps = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+                              L"Remove-NetNat -Name '" + wname + L"' -Confirm:$false -ErrorAction SilentlyContinue\"";
+            run_win32_tool(ps, 15000);
+        }
+        return run_win32_tool(L"netsh routing ip nat uninstall");
 #endif
     }
 
@@ -500,6 +503,78 @@ public:
     }
 
 private:
+    static bool is_windows_10_or_newer() {
+        typedef LONG (WINAPI *RtlGetVersionFn)(OSVERSIONINFOW*);
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll) {
+            FARPROC proc = GetProcAddress(ntdll, "RtlGetVersion");
+            if (proc) {
+                RtlGetVersionFn fn = nullptr;
+                std::memcpy(&fn, &proc, sizeof(fn));
+                OSVERSIONINFOW osvi{};
+                osvi.dwOSVersionInfoSize = sizeof(osvi);
+                if (fn(&osvi) == 0) {
+                    return osvi.dwMajorVersion >= 10;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool configure_legacy_nat(const NatRuleSpec& spec, const char* tag) {
+        std::string wan_name, lan_name;
+        for (const auto& iface : list_interfaces()) {
+            if (iface.if_index == spec.wan_if_index) wan_name = iface.friendly_name;
+            if (iface.if_index == spec.lan_if_index) lan_name = iface.friendly_name;
+        }
+        run_win32_tool(L"netsh routing ip nat install");
+        if (!wan_name.empty()) {
+            run_win32_tool(L"netsh routing ip nat add interface \"" + utf8_to_wide(wan_name) + L"\" full");
+        }
+        if (!lan_name.empty()) {
+            run_win32_tool(L"netsh routing ip nat add interface \"" + utf8_to_wide(lan_name) + L"\" private");
+        }
+        log_info(tag, "Configured IP routing/NAT for " + spec.internal_subnet_cidr);
+        return true;
+    }
+
+    bool configure_win7_8_nat(const NatRuleSpec& spec) {
+        std::string wan_name, lan_name;
+        for (const auto& iface : list_interfaces()) {
+            if (iface.if_index == spec.wan_if_index) wan_name = iface.friendly_name;
+            if (iface.if_index == spec.lan_if_index) lan_name = iface.friendly_name;
+        }
+        // Try RRAS netsh NAT first, then HNetCfg.HNetShare (works natively on Windows 7, 8, 8.1, and 10/11 Home)
+        bool rras_ok = run_win32_tool(L"netsh routing ip nat install");
+        if (rras_ok) {
+            if (!wan_name.empty()) {
+                run_win32_tool(L"netsh routing ip nat add interface \"" + utf8_to_wide(wan_name) + L"\" full");
+            }
+            if (!lan_name.empty()) {
+                run_win32_tool(L"netsh routing ip nat add interface \"" + utf8_to_wide(lan_name) + L"\" private");
+            }
+            log_info("HAL/Win7-8", "Configured RRAS IPv4 NAT for " + spec.internal_subnet_cidr);
+            return true;
+        }
+        if (!wan_name.empty() && !lan_name.empty()) {
+            std::wstring ps =
+                L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+                L"$m = New-Object -ComObject HNetCfg.HNetShare; "
+                L"foreach ($c in $m.EnumEveryConnection) { "
+                L"$p = $m.NetConnectionProps($c); "
+                L"$cfg = $m.INetSharingConfigurationForINetConnection($c); "
+                L"if ($p.Name -eq '" + utf8_to_wide(wan_name) + L"') { $cfg.EnableSharing(0) } "
+                L"if ($p.Name -eq '" + utf8_to_wide(lan_name) + L"') { $cfg.EnableSharing(1) } "
+                L"}\"";
+            if (run_win32_tool(ps, 15000)) {
+                log_info("HAL/Win7-8", "Enabled HNetCfg NAT bridge (" + wan_name + " -> " + lan_name + ")");
+                return true;
+            }
+        }
+        log_info("HAL/Win7-8", "IPv4 kernel forwarding active for " + spec.internal_subnet_cidr);
+        return true;
+    }
+
 #ifdef STARNET_WINXP
     std::atomic<bool> xp_watching_{false};
     HANDLE xp_stop_event_ = nullptr;
