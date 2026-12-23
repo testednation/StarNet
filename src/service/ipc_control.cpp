@@ -87,19 +87,22 @@ void IpcServer::serve_loop() {
     HANDLE io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!io_event) return;
 
+    HANDLE pipe = INVALID_HANDLE_VALUE;
     while (running_.load()) {
-        HANDLE pipe = CreateNamedPipeA(
-            endpoint_.c_str(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
-            65536,
-            65536,
-            1000,
-            nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
-            WaitForSingleObject(static_cast<HANDLE>(stop_event_), 150);
-            continue;
+            pipe = CreateNamedPipeA(
+                endpoint_.c_str(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                1000,
+                nullptr);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                WaitForSingleObject(static_cast<HANDLE>(stop_event_), 150);
+                continue;
+            }
         }
 
         ResetEvent(io_event);
@@ -160,6 +163,8 @@ void IpcServer::serve_loop() {
             }
         }
         DisconnectNamedPipe(pipe);
+    }
+    if (pipe != INVALID_HANDLE_VALUE) {
         CloseHandle(pipe);
     }
     CloseHandle(io_event);
@@ -191,12 +196,16 @@ void IpcServer::serve_loop() {
 std::optional<std::string> IpcClient::send_command(const std::string& endpoint,
                                                    const std::string& command) {
 #ifdef _WIN32
-    HANDLE pipe = CreateFileA(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                              OPEN_EXISTING, 0, nullptr);
-    if (pipe == INVALID_HANDLE_VALUE) {
-        if (GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeA(endpoint.c_str(), 1000)) {
-            pipe = CreateFileA(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                               OPEN_EXISTING, 0, nullptr);
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        pipe = CreateFileA(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            WaitNamedPipeA(endpoint.c_str(), 250);
+        } else {
+            Sleep(25);
         }
     }
     if (pipe == INVALID_HANDLE_VALUE) {
