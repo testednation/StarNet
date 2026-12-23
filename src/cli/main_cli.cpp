@@ -1,4 +1,5 @@
 #include "starnet/config.hpp"
+#include "starnet/dll_swap_manager.hpp"
 #include "starnet/file_share_engine.hpp"
 #include "starnet/ipc_control.hpp"
 #include "starnet/nat_ics_engine.hpp"
@@ -7,13 +8,57 @@
 #include "starnet/peripheral_engine.hpp"
 #include "starnet/socket_util.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace {
+
+std::string executable_dir(const char* argv0) {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        int u = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
+        if (u > 1) {
+            std::string s(static_cast<size_t>(u - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, buf, -1, s.data(), u, nullptr, nullptr);
+            auto pos = s.find_last_of("\\/");
+            return (pos == std::string::npos) ? "." : s.substr(0, pos);
+        }
+    }
+#endif
+    std::string s = argv0 ? argv0 : ".";
+    auto pos = s.find_last_of("\\/");
+    return (pos == std::string::npos) ? "." : s.substr(0, pos);
+}
+
+std::string to_lower_copy(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string default_proxy_for_dll(const std::string& exe_dir, const std::string& target_or_name) {
+    auto slash = target_or_name.find_last_of("\\/");
+    std::string base = to_lower_copy((slash == std::string::npos) ? target_or_name : target_or_name.substr(slash + 1));
+#ifdef _WIN32
+    constexpr char kSep = '\\';
+#else
+    constexpr char kSep = '/';
+#endif
+    if (base == "wlanapi.dll") return exe_dir + kSep + "starnet_wlanapi_proxy.dll";
+    if (base == "dnsapi.dll")  return exe_dir + kSep + "starnet_dnsapi_proxy.dll";
+    if (base == "ws2_32.dll")  return exe_dir + kSep + "starnet_ws2_shim.dll";
+    return "";
+}
 
 void print_help() {
     std::cout << "StarNet CLI v" << STARNET_VERSION_STR << " — Zero-Dependency Windows Networking Stack\n"
@@ -29,6 +74,12 @@ void print_help() {
               << "  hotspot start <ssid> <pass>        Start Wi-Fi Hosted Network hotspot\n"
               << "  hotspot stop                       Stop Wi-Fi Hosted Network hotspot\n"
               << "  doctor                             Inspect elevation & planned auto-ICS topology\n\n"
+              << "Transactional DLL Rename/Replace & Uninstall Rollback:\n"
+              << "  swap status                        List active DLL replacements & verify SHA-256\n"
+              << "  swap apply <dll> [--proxy <file>] [--rename-to <name>] [--dir <dir>|--wow64]\n"
+              << "                                     Rename original (e.g. wlanapi.dll -> wlanapi.starnet_orig.dll)\n"
+              << "                                     and install StarNet drop-in proxy with verified backup\n"
+              << "  swap restore <dll | --all>         Reverse replacement(s) & restore exact original file(s)\n\n"
               << "Daemon Control & Automatic Device Sharing Commands:\n"
               << "  status                             Show live ICS, DHCP, DNS, SMB2, proxy, peers & devices\n"
               << "  peers                              List automatically discovered LAN peers\n"
@@ -171,6 +222,139 @@ int run_doctor() {
     return 0;
 }
 
+int run_swap(int argc, char* argv[], int arg_idx, const char* argv0) {
+    if (arg_idx + 1 >= argc) {
+        std::cerr << "Usage:\n"
+                  << "  starnet swap status [--state-dir <dir>]\n"
+                  << "  starnet swap apply <dll_or_path> [--proxy <path>] [--rename-to <name>] [--dir <dir>|--wow64] [--state-dir <dir>]\n"
+                  << "  starnet swap restore <dll_or_path | --all> [--state-dir <dir>]\n";
+        return 1;
+    }
+
+    std::string sub = argv[arg_idx + 1];
+    std::string state_dir;
+    std::string target_arg;
+    std::string proxy_arg;
+    std::string rename_to;
+    std::string override_dir;
+    bool restore_all_flag = false;
+
+    for (int i = arg_idx + 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--state-dir" && i + 1 < argc) {
+            state_dir = argv[++i];
+        } else if (a == "--proxy" && i + 1 < argc) {
+            proxy_arg = argv[++i];
+        } else if (a == "--rename-to" && i + 1 < argc) {
+            rename_to = argv[++i];
+        } else if (a == "--dir" && i + 1 < argc) {
+            override_dir = argv[++i];
+        } else if (a == "--wow64") {
+#ifdef _WIN32
+            const char* wr = std::getenv("SystemRoot");
+            override_dir = (wr && wr[0]) ? (std::string(wr) + R"(\SysWOW64)") : R"(C:\Windows\SysWOW64)";
+#else
+            override_dir = "/tmp";
+#endif
+        } else if (a == "--all") {
+            restore_all_flag = true;
+        } else if (target_arg.empty() && !a.empty() && a[0] != '-') {
+            target_arg = a;
+        }
+    }
+
+    starnet::DllSwapManager mgr(state_dir);
+
+    if (sub == "status" || sub == "list") {
+        auto swaps = mgr.list_swaps();
+        if (swaps.empty()) {
+            std::cout << "No active StarNet DLL replacements tracked.\n";
+            return 0;
+        }
+        std::cout << "Active StarNet DLL Replacements (" << swaps.size() << "):\n";
+        for (const auto& r : swaps) {
+            auto cur_hash = starnet::DllSwapManager::sha256_file(r.target_path);
+            std::string state = "MISSING";
+            if (cur_hash.has_value()) {
+                if (*cur_hash == r.proxy_sha256) state = "ACTIVE_PROXY";
+                else if (*cur_hash == r.original_sha256) state = "ORIGINAL";
+                else state = "MODIFIED";
+            }
+            std::cout << "  Target       : " << r.target_path << " [" << state << "]\n"
+                      << "    Renamed To : " << r.renamed_orig_path << "\n"
+                      << "    Backup Copy: " << r.backup_copy_path << "\n"
+                      << "    Orig SHA256: " << r.original_sha256 << "\n"
+                      << "    ProxySHA256: " << r.proxy_sha256 << "\n";
+        }
+        return 0;
+    }
+
+    if (sub == "apply") {
+        if (target_arg.empty()) {
+            std::cerr << "Error: specify a DLL name or path (e.g., wlanapi.dll, dnsapi.dll, or full path).\n";
+            return 1;
+        }
+        std::string resolved_target = starnet::DllSwapManager::resolve_target_path(target_arg, override_dir);
+        if (proxy_arg.empty()) {
+            proxy_arg = default_proxy_for_dll(executable_dir(argv0), resolved_target);
+        }
+        if (proxy_arg.empty()) {
+            std::cerr << "Error: no built-in proxy for '" << target_arg
+                      << "'. Provide --proxy <path_to_replacement_dll>.\n";
+            return 1;
+        }
+        auto res = mgr.apply_swap(resolved_target, proxy_arg, rename_to);
+        if (!res.ok) {
+            std::cerr << "[StarNet Swap] FAILED: " << res.message << "\n";
+            return 1;
+        }
+        std::cout << "[StarNet Swap] OK: " << res.message << "\n"
+                  << "  Target       : " << res.record.target_path << "\n"
+                  << "  Renamed Orig : " << res.record.renamed_orig_path << "\n"
+                  << "  Backup Copy  : " << res.record.backup_copy_path << "\n"
+                  << "  Orig SHA-256 : " << res.record.original_sha256 << "\n"
+                  << "  Reverse with : starnet swap restore \"" << res.record.target_path << "\"\n";
+        return 0;
+    }
+
+    if (sub == "restore") {
+        if (restore_all_flag) {
+            auto results = mgr.restore_all();
+            if (results.empty()) {
+                std::cout << "[StarNet Swap] No replaced DLLs to restore.\n";
+                return 0;
+            }
+            int failures = 0;
+            for (const auto& r : results) {
+                if (r.ok) {
+                    std::cout << "[StarNet Swap] RESTORED: " << r.message << "\n";
+                } else {
+                    std::cerr << "[StarNet Swap] FAILED:   " << r.message << "\n";
+                    ++failures;
+                }
+            }
+            return failures == 0 ? 0 : 1;
+        }
+        if (target_arg.empty()) {
+            std::cerr << "Usage: starnet swap restore <dll_or_path | --all>\n";
+            return 1;
+        }
+        std::string lookup = override_dir.empty()
+                                 ? target_arg
+                                 : starnet::DllSwapManager::resolve_target_path(target_arg, override_dir);
+        auto res = mgr.restore_one(lookup);
+        if (!res.ok) {
+            std::cerr << "[StarNet Swap] FAILED: " << res.message << "\n";
+            return 1;
+        }
+        std::cout << "[StarNet Swap] RESTORED: " << res.message << "\n";
+        return 0;
+    }
+
+    std::cerr << "Unknown swap action '" << sub << "'. Expected: status, apply, or restore.\n";
+    return 1;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -201,6 +385,7 @@ int main(int argc, char* argv[]) {
     if (cmd == "route")    return run_route();
     if (cmd == "netstat")  return run_netstat();
     if (cmd == "doctor")   return run_doctor();
+    if (cmd == "swap")     return run_swap(argc, argv, arg_idx, argv[0]);
 
     if (cmd == "ping") {
         if (arg_idx + 1 >= argc) {

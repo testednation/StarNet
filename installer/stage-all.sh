@@ -27,14 +27,14 @@ rm -rf "${DIST_DIR}"
 mkdir -p "${DIST_DIR}/win64" "${DIST_DIR}/win32" "${DIST_DIR}/winxp"
 
 for arch in win64 win32 winxp; do
-  for bin in starnetd.exe starnet.exe starnet_tray.exe starnet_ws2_shim.dll; do
+  for bin in starnetd.exe starnet.exe starnet_tray.exe starnet_ws2_shim.dll starnet_wlanapi_proxy.dll starnet_dnsapi_proxy.dll; do
     cp "${ROOT_DIR}/build-${arch}/${bin}" "${DIST_DIR}/${arch}/${bin}"
   done
 done
 
 echo "[StarNet] Verifying Windows XP SP3 binary import tables (zero Vista+ imports)..."
 FORBIDDEN_REGEX='(GetTickCount64|inet_pton|inet_ntop|CreateUnicastIpAddressEntry|InitializeUnicastIpAddressEntry|NotifyIpInterfaceChange|CancelMibChangeNotify2|GetFinalPathNameByHandle|CreateSymbolicLink|InitializeSRWLock|AcquireSRWLock|InitializeConditionVariable|SleepConditionVariable|InitOnceExecuteOnce|CancelIoEx)'
-for bin in starnetd.exe starnet.exe starnet_tray.exe starnet_ws2_shim.dll; do
+for bin in starnetd.exe starnet.exe starnet_tray.exe starnet_ws2_shim.dll starnet_wlanapi_proxy.dll starnet_dnsapi_proxy.dll; do
   if i686-w64-mingw32-objdump -p "${DIST_DIR}/winxp/${bin}" | grep -E "${FORBIDDEN_REGEX}"; then
     echo "ERROR: Forbidden Vista+ import found in winxp/${bin}!" >&2
     exit 1

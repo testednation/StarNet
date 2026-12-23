@@ -1,6 +1,7 @@
 #include "starnet/config.hpp"
 #include "starnet/dhcp_server.hpp"
 #include "starnet/discovery_engine.hpp"
+#include "starnet/dll_swap_manager.hpp"
 #include "starnet/dns_forwarder.hpp"
 #include "starnet/file_share_engine.hpp"
 #include "starnet/ipc_control.hpp"
@@ -20,8 +21,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -760,6 +763,82 @@ void test_hal_parity_and_clipboard() {
     starnet_shim_shutdown();
 }
 
+void test_dll_swap_manager_and_sha256() {
+    // 1. NIST FIPS 180-4 SHA-256 test vectors
+    EXPECT_EQ(starnet::DllSwapManager::sha256_bytes("", 0),
+              std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    EXPECT_EQ(starnet::DllSwapManager::sha256_bytes("abc", 3),
+              std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+
+    fs::path root = fs::temp_directory_path() / "starnet_dll_swap_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "sys", ec);
+    fs::create_directories(root / "proxies", ec);
+    fs::create_directories(root / "state", ec);
+
+    auto write_str = [](const fs::path& p, const std::string& content) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+    auto read_str = [](const fs::path& p) -> std::string {
+        std::ifstream f(p, std::ios::binary);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+
+    const std::string orig_wlan = "ORIGINAL-MICROSOFT-WLANAPI-BINARY-DATA";
+    const std::string proxy_wlan = "STARNET-DROPIN-WLANAPI-PROXY-BINARY";
+    const std::string orig_dns = "ORIGINAL-MICROSOFT-DNSAPI-BINARY-DATA";
+    const std::string proxy_dns = "STARNET-DROPIN-DNSAPI-PROXY-BINARY";
+
+    fs::path target_wlan = root / "sys" / "wlanapi.dll";
+    fs::path src_wlan = root / "proxies" / "starnet_wlanapi_proxy.dll";
+    fs::path target_dns = root / "sys" / "dnsapi.dll";
+    fs::path src_dns = root / "proxies" / "starnet_dnsapi_proxy.dll";
+
+    write_str(target_wlan, orig_wlan);
+    write_str(src_wlan, proxy_wlan);
+    write_str(target_dns, orig_dns);
+    write_str(src_dns, proxy_dns);
+
+    // 2. Apply default rename (wlanapi.dll -> wlanapi.starnet_orig.dll)
+    starnet::DllSwapManager mgr((root / "state").string());
+    auto r1 = mgr.apply_swap(target_wlan.string(), src_wlan.string());
+    EXPECT_TRUE(r1.ok);
+    EXPECT_EQ(read_str(target_wlan), proxy_wlan);
+    EXPECT_EQ(read_str(root / "sys" / "wlanapi.starnet_orig.dll"), orig_wlan);
+    EXPECT_TRUE(fs::exists(r1.record.backup_copy_path));
+
+    // 3. Apply custom rename (dnsapi.dll -> dnsapi_ms_orig.dll)
+    auto r2 = mgr.apply_swap(target_dns.string(), src_dns.string(), "dnsapi_ms_orig.dll");
+    EXPECT_TRUE(r2.ok);
+    EXPECT_EQ(read_str(target_dns), proxy_dns);
+    EXPECT_EQ(read_str(root / "sys" / "dnsapi_ms_orig.dll"), orig_dns);
+
+    // 4. Reload manifest from a fresh manager instance
+    starnet::DllSwapManager mgr_reloaded((root / "state").string());
+    EXPECT_EQ(mgr_reloaded.list_swaps().size(), static_cast<size_t>(2));
+
+    // 5. Restore wlanapi.dll individually and verify exact SHA-256 + cleanup
+    auto u1 = mgr_reloaded.restore_one(target_wlan.string());
+    EXPECT_TRUE(u1.ok);
+    EXPECT_EQ(read_str(target_wlan), orig_wlan);
+    EXPECT_TRUE(!fs::exists(root / "sys" / "wlanapi.starnet_orig.dll"));
+    EXPECT_EQ(mgr_reloaded.list_swaps().size(), static_cast<size_t>(1));
+
+    // 6. Simulate missing in-place renamed file -> restore_all() recovers from verified secondary backup!
+    fs::remove(root / "sys" / "dnsapi_ms_orig.dll", ec);
+    auto rest_all = mgr_reloaded.restore_all();
+    EXPECT_EQ(rest_all.size(), static_cast<size_t>(1));
+    EXPECT_TRUE(rest_all[0].ok);
+    EXPECT_EQ(read_str(target_dns), orig_dns);
+    EXPECT_EQ(mgr_reloaded.list_swaps().size(), static_cast<size_t>(0));
+
+    fs::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -779,6 +858,7 @@ int main() {
     test_port_forwarder_and_socks5_proxy();
     test_smb2_server_roundtrip();
     test_hal_parity_and_clipboard();
+    test_dll_swap_manager_and_sha256();
 
     starnet::SocketRuntime::shutdown();
 

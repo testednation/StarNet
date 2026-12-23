@@ -12,6 +12,8 @@ copy /Y "%~dp0..\starnetd.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0..\starnet.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0..\starnet_tray.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0..\starnet_ws2_shim.dll" "%INSTALL_DIR%\" >nul
+if exist "%~dp0..\starnet_wlanapi_proxy.dll" copy /Y "%~dp0..\starnet_wlanapi_proxy.dll" "%INSTALL_DIR%\" >nul
+if exist "%~dp0..\starnet_dnsapi_proxy.dll" copy /Y "%~dp0..\starnet_dnsapi_proxy.dll" "%INSTALL_DIR%\" >nul
 
 echo [2/5] Writing default StarNet configuration...
 if not exist "%INSTALL_DIR%\starnet.ini" (

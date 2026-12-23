@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StarNet VERSION 1.2.0 LANGUAGES C CXX)
+project(StarNet VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -55,6 +55,7 @@ set(STARNET_CORE_SOURCES
     src/core/log.cpp
     src/core/config.cpp
     src/core/socket_util.cpp
+    src/core/dll_swap_manager.cpp
     src/ics/dhcp_server.cpp
     src/ics/dns_forwarder.cpp
     src/ics/nat_ics_engine.cpp
@@ -110,6 +111,29 @@ if(WIN32)
     set_target_properties(starnet_ws2_shim PROPERTIES PREFIX "")
 endif()
 
+# Drop-in Windows networking DLL proxies (wlanapi.dll & dnsapi.dll replacements with forwarding)
+if(WIN32)
+    set(WLAN_PROXY_SRCS src/proxies/wlanapi_proxy.c ${STARNET_XP_COMPAT_OBJS})
+    set(DNS_PROXY_SRCS  src/proxies/dnsapi_proxy.c  ${STARNET_XP_COMPAT_OBJS})
+    if(MSVC)
+        list(APPEND WLAN_PROXY_SRCS src/proxies/wlanapi_proxy.def)
+        list(APPEND DNS_PROXY_SRCS  src/proxies/dnsapi_proxy.def)
+    endif()
+
+    add_library(starnet_wlanapi_proxy SHARED ${WLAN_PROXY_SRCS})
+    target_link_libraries(starnet_wlanapi_proxy PRIVATE kernel32)
+    set_target_properties(starnet_wlanapi_proxy PROPERTIES PREFIX "")
+
+    add_library(starnet_dnsapi_proxy SHARED ${DNS_PROXY_SRCS})
+    target_link_libraries(starnet_dnsapi_proxy PRIVATE ws2_32 kernel32)
+    set_target_properties(starnet_dnsapi_proxy PROPERTIES PREFIX "")
+
+    if(MINGW)
+        target_link_options(starnet_wlanapi_proxy PRIVATE -Wl,--kill-at)
+        target_link_options(starnet_dnsapi_proxy PRIVATE -Wl,--kill-at)
+    endif()
+endif()
+
 # Background networking & sharing service daemon
 add_executable(starnetd
     src/service/main_daemon.cpp
@@ -154,7 +178,7 @@ endif()
 
 set(STARNET_INSTALL_TARGETS starnetd starnet starnet_ws2_shim)
 if(WIN32)
-    list(APPEND STARNET_INSTALL_TARGETS starnet_tray)
+    list(APPEND STARNET_INSTALL_TARGETS starnet_tray starnet_wlanapi_proxy starnet_dnsapi_proxy)
 endif()
 
 install(TARGETS ${STARNET_INSTALL_TARGETS}

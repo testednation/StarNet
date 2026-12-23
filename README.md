@@ -35,6 +35,7 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 | **Peripheral Sharing** | Auto-shared Printers (`EnumPrintersW` / `WritePrinter` + JetDirect `TCP 9100`), Serial/COM TCP bridge (`HARDWARE\DEVICEMAP\SERIALCOMM`), and USB device catalog (`SetupDiGetClassDevsW` / sysfs) |
 | **Taskbar Icon, Live Info & 3-Tab Flyout (`starnet_tray.exe`)** | Persistent Windows taskbar tray icon with `TaskbarCreated` recovery, live uplink IP & Down/Up bandwidth hover tooltip, Pin/Unpin auto-dismiss, and a 3-tab flyout: **Devices & Drop** (per-device drag-and-drop + LAN clipboard sync), **Network & Wi-Fi** (adapters, signal bars, hotspot toggle, copy IP, reconcile ICS), and **Info & Stack** (live service diagnostics + DHCP leases) |
 | **Drop-In Winsock2 C Shim (`starnet_ws2_shim.dll`)** | Pure-C `starnet_getaddrinfo`, `starnet_freeaddrinfo`, `starnet_getnameinfo`, `starnet_connect_host`, and `starnet_shim_resolve_ipv4` |
+| **Transactional DLL Rename/Replace & Rollback (`starnet swap`)** | Rename & replace `wlanapi.dll`, `dnsapi.dll`, or any custom networking DLL (`*.starnet_orig.dll` or custom name) with drop-in forwarding proxies (`starnet_wlanapi_proxy.dll`, `starnet_dnsapi_proxy.dll`), pure Win32 Security API ownership/DACL elevation (no `takeown`/`icacls`), FIPS 180-4 SHA-256 verified backups, and **automatic atomic rollback on uninstall** |
 
 ---
 
@@ -54,8 +55,11 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 ## Installation
 
 ### Unified Windows Installer (Recommended)
-Download **`StarNet-Setup-1.2.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
-On Windows XP SP3, extract **`StarNet-1.2.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (zero PowerShell required).
+Download **`StarNet-Setup-1.3.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
+- Optionally enable **Rename & replace Windows `wlanapi.dll` / `dnsapi.dll`** during setup (unchecked by default).
+- Uninstalling StarNet **always** runs `starnet.exe swap restore --all` first to restore every replaced DLL back to its exact SHA-256-verified original.
+
+On Windows XP SP3, extract **`StarNet-1.3.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly reverse all replacements and uninstall, zero PowerShell required).
 
 ---
 
@@ -70,6 +74,11 @@ starnet netstat                                   # Active TCP/UDP connections &
 starnet nslookup desktop.starnet                  # Resolve via StarNet DNS / OS
 starnet wifi                                      # Scan nearby Wi-Fi networks (native wlanapi)
 starnet hotspot start StarNetAP MyPass123         # Start Wi-Fi Hosted Network hotspot
+starnet swap apply wlanapi.dll                    # Rename wlanapi.dll -> wlanapi.starnet_orig.dll & install proxy
+starnet swap apply dnsapi.dll --rename-to dns_orig.dll  # Custom rename target with verified backup
+starnet swap apply wlanapi.dll --wow64            # Replace 32-bit SysWOW64 copy on 64-bit Windows
+starnet swap status                               # Inspect active DLL replacements & SHA-256 verification
+starnet swap restore --all                        # Reverse every replacement back to exact original
 starnet status                                    # Live ICS, DHCP, DNS, SMB2, proxy, peers, devices
 starnet peers                                     # Auto-discovered LAN peers
 starnet leases                                    # Active DHCP client leases

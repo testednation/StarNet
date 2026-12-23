@@ -57,7 +57,7 @@ jobs:
       - name: Stage MSVC x64 & x86 Binaries into dist/
         shell: pwsh
         run: |
-          foreach ($f in @("starnetd.exe", "starnet.exe", "starnet_tray.exe", "starnet_ws2_shim.dll")) {
+          foreach ($f in @("starnetd.exe", "starnet.exe", "starnet_tray.exe", "starnet_ws2_shim.dll", "starnet_wlanapi_proxy.dll", "starnet_dnsapi_proxy.dll")) {
             Copy-Item -Force "build-x64\Release\$f" "dist\win64\$f"
             Copy-Item -Force "build-x86\Release\$f" "dist\win32\$f"
           }
@@ -71,7 +71,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.0.0" }
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.3.0" }
 
           Copy-Item -Force "Output\StarNet-Setup-*.exe" "release-out\StarNet-Setup-$ver-Unified.exe"
           Copy-Item -Force "dist\linux\StarNet-linux-x86_64.tar.gz" "release-out\StarNet-$ver-linux-x86_64.tar.gz"
@@ -86,7 +86,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$stage\StarNet\scripts" | Out-Null
             Copy-Item -Force "dist\$($a.dir)\*" "$stage\StarNet\"
             Copy-Item -Force "README.md","LICENSE" "$stage\StarNet\"
-            Copy-Item -Force "scripts\install-starnet.ps1","scripts\uninstall-starnet.ps1","scripts\install-xp.bat" "$stage\StarNet\scripts\"
+            Copy-Item -Force "scripts\install-starnet.ps1","scripts\uninstall-starnet.ps1","scripts\install-xp.bat","scripts\uninstall-xp.bat" "$stage\StarNet\scripts\"
             Compress-Archive -Path "$stage\StarNet" -DestinationPath "release-out\$($a.name)" -Force
           }
 
@@ -110,20 +110,20 @@ jobs:
           $notes = @"
           ## StarNet $tag
 
-          Native C/C++ drop-in replacement for the Windows networking, Internet Connection Sharing (ICS), zero-config discovery, file sharing, and peripheral sharing stack with automatic device sharing across **Windows XP SP3** and **Windows 7–11 (32-bit & 64-bit)**.
+          Zero-dependency native C/C++ drop-in replacement for the Windows networking, Internet Connection Sharing (ICS), zero-config discovery, file sharing, and peripheral sharing stack with automatic device sharing across **Windows XP SP3** and **Windows 7–11 (32-bit & 64-bit)**.
 
           ### Included Assets
-          - **\`StarNet-Setup-*-Unified.exe\`** — Unified Inno Setup installer bundling **Windows 7–11 x64**, **Windows 7–11 32-bit**, and **Windows XP SP3** builds (auto-detects OS & architecture at install time).
-          - **\`StarNet-*-win64-win7-11-portable.zip\`** — Portable 64-bit binaries for Windows 7, 8, 8.1, 10, and 11.
-          - **\`StarNet-*-win32-win7-11-portable.zip\`** — Portable 32-bit binaries for Windows 7, 8, 8.1, 10, and 11.
-          - **\`StarNet-*-winxp-sp3-portable.zip\`** — Portable 32-bit PE 5.01 binaries for Windows XP SP3 / Server 2003 (verified zero Vista+ imports).
+          - **\`StarNet-Setup-*-Unified.exe\`** — Unified Inno Setup installer bundling **Windows 7–11 x64**, **Windows 7–11 32-bit**, and **Windows XP SP3** builds (auto-detects OS & architecture at install time, with optional DLL replacement & automatic rollback on uninstall).
+          - **\`StarNet-*-win64-win7-11-portable.zip\`** — Portable 64-bit binaries + drop-in \`wlanapi\` / \`dnsapi\` proxy DLLs for Windows 7–11.
+          - **\`StarNet-*-win32-win7-11-portable.zip\`** — Portable 32-bit binaries + drop-in \`wlanapi\` / \`dnsapi\` proxy DLLs for Windows 7–11.
+          - **\`StarNet-*-winxp-sp3-portable.zip\`** — Portable 32-bit PE 5.01 binaries + proxy DLLs for Windows XP SP3 / Server 2003 (verified zero Vista+ imports).
           - **\`StarNet-*-linux-x86_64.tar.gz\`** — Native Linux x86_64 binaries.
           - **\`SHA256SUMS.txt\`** — SHA-256 verification checksums.
 
           ### Highlights
-          - Automatic ICS / NAT / DHCPv4 / DNS forwarder (\`*.starnet\` / \`*.local\`) with OS-aware \`WinNAT\` (Win10/11), \`HNetCfg\`/RRAS (Win7/8/8.1), and \`AddIPAddress\`/\`NotifyAddrChange\` (WinXP SP3).
-          - Native Win32 System Tray & Drag-and-Drop Device Flyout (\`starnet_tray.exe\`) with embedded StarNet icon.
-          - Zero-config UDP beacon + mDNS discovery, HTTP/WebDAV peer file sharing, and automatic printer/COM/USB peripheral sharing.
+          - **Transactional DLL Rename/Replace & Uninstall Rollback (\`starnet swap\`)**: Rename and replace \`wlanapi.dll\`, \`dnsapi.dll\`, or any custom networking DLL (\`*.starnet_orig.dll\` or custom name) with drop-in forwarding proxies (\`starnet_wlanapi_proxy.dll\`, \`starnet_dnsapi_proxy.dll\`), SHA-256 verified backups, pure Win32 Security API permissions, and automatic reversal on uninstall.
+          - **1:1 Windows Networking Stack Parity (Zero Dependencies)**: Native Win32 COM Firewall/ICS, IPv4+IPv6 IP Helper, native ICMP ping, Wi-Fi/Hotspot, NBNS/LLMNR/WS-Discovery/SSDP, SMB2 + WebDAV sharing, TCP/UDP port forwarding + SOCKS5/HTTP proxy.
+          - **Persistent Taskbar Icon & 3-Tab Flyout (\`starnet_tray.exe\`)**: Live uplink/bandwidth tooltip, drag-and-drop peer sharing, Wi-Fi & hotspot controls, and stack diagnostics.
           "@
           $notes | Set-Content -Encoding UTF8 release-notes.md
           $files = @(Get-ChildItem release-out\* | ForEach-Object { $_.FullName })

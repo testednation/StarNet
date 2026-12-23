@@ -5,6 +5,12 @@ param(
 
 $ErrorActionPreference = "SilentlyContinue"
 
+Write-Host "[StarNet] Restoring any renamed/replaced Windows networking DLLs..." -ForegroundColor Yellow
+$cli = Join-Path $InstallDir "starnet.exe"
+if (Test-Path $cli) {
+    & $cli swap restore --all
+}
+
 Write-Host "[StarNet] Uninstalling StarNetService..." -ForegroundColor Yellow
 
 $daemon = Join-Path $InstallDir "starnetd.exe"
@@ -17,4 +23,4 @@ Remove-NetNat -Name "StarNet-AutoICS" -Confirm:$false -ErrorAction SilentlyConti
 netsh advfirewall firewall delete rule name="StarNet-TCP-In" | Out-Null
 netsh advfirewall firewall delete rule name="StarNet-UDP-In" | Out-Null
 
-Write-Host "[StarNet] Service, NAT, and firewall rules removed cleanly." -ForegroundColor Green
+Write-Host "[StarNet] Replaced DLLs restored; service, NAT, and firewall rules removed cleanly." -ForegroundColor Green

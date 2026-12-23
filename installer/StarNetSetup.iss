@@ -10,7 +10,7 @@
 ; ============================================================================
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.3.0"
 #endif
 
 #ifndef DistDir
@@ -60,31 +60,41 @@ Name: "stoplegacyics"; Description: "Stop conflicting legacy Windows ICS (Shared
 Name: "autostarttray"; Description: "Start StarNet Drag-and-Drop Device Flyout automatically on Windows logon"; GroupDescription: "User Interface:"; Flags: checkedonce
 Name: "desktopicon"; Description: "Create a desktop shortcut for the StarNet Device Flyout"; GroupDescription: "Shortcuts:"; Flags: unchecked
 Name: "addtopath"; Description: "Add StarNet CLI to system PATH"; GroupDescription: "System Integration:"; Flags: checkedonce
+Name: "replacewlanapi"; Description: "Rename & replace Windows wlanapi.dll with StarNet drop-in proxy (auto-reversed on uninstall)"; GroupDescription: "Optional System DLL Replacement (SHA-256 Verified Rollback):"; Flags: unchecked
+Name: "replacednsapi"; Description: "Rename & replace Windows dnsapi.dll with StarNet drop-in proxy (auto-reversed on uninstall)"; GroupDescription: "Optional System DLL Replacement (SHA-256 Verified Rollback):"; Flags: unchecked
 
 [Files]
 ; --- 64-bit Windows (Windows 7 / 8 / 8.1 / 10 / 11 x64) ---
-Source: "{#DistDir}\win64\starnetd.exe";         DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
-Source: "{#DistDir}\win64\starnet.exe";          DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
-Source: "{#DistDir}\win64\starnet_tray.exe";     DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
-Source: "{#DistDir}\win64\starnet_ws2_shim.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
+Source: "{#DistDir}\win64\starnetd.exe";              DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
+Source: "{#DistDir}\win64\starnet.exe";               DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
+Source: "{#DistDir}\win64\starnet_tray.exe";          DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
+Source: "{#DistDir}\win64\starnet_ws2_shim.dll";      DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
+Source: "{#DistDir}\win64\starnet_wlanapi_proxy.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
+Source: "{#DistDir}\win64\starnet_dnsapi_proxy.dll";  DestDir: "{app}"; Flags: ignoreversion; Check: IsWin64Modern
 
 ; --- 32-bit Windows (Windows 7 / 8 / 8.1 / 10 / 11 x86) ---
-Source: "{#DistDir}\win32\starnetd.exe";         DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
-Source: "{#DistDir}\win32\starnet.exe";          DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
-Source: "{#DistDir}\win32\starnet_tray.exe";     DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
-Source: "{#DistDir}\win32\starnet_ws2_shim.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
+Source: "{#DistDir}\win32\starnetd.exe";              DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
+Source: "{#DistDir}\win32\starnet.exe";               DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
+Source: "{#DistDir}\win32\starnet_tray.exe";          DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
+Source: "{#DistDir}\win32\starnet_ws2_shim.dll";      DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
+Source: "{#DistDir}\win32\starnet_wlanapi_proxy.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
+Source: "{#DistDir}\win32\starnet_dnsapi_proxy.dll";  DestDir: "{app}"; Flags: ignoreversion; Check: IsWin32Modern
 
 ; --- Windows XP SP3 / Server 2003 (32-bit XP-compatible PE 5.01) ---
-Source: "{#DistDir}\winxp\starnetd.exe";         DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
-Source: "{#DistDir}\winxp\starnet.exe";          DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
-Source: "{#DistDir}\winxp\starnet_tray.exe";     DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
-Source: "{#DistDir}\winxp\starnet_ws2_shim.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
+Source: "{#DistDir}\winxp\starnetd.exe";              DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
+Source: "{#DistDir}\winxp\starnet.exe";               DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
+Source: "{#DistDir}\winxp\starnet_tray.exe";          DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
+Source: "{#DistDir}\winxp\starnet_ws2_shim.dll";      DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
+Source: "{#DistDir}\winxp\starnet_wlanapi_proxy.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
+Source: "{#DistDir}\winxp\starnet_dnsapi_proxy.dll";  DestDir: "{app}"; Flags: ignoreversion; Check: IsWinXP
 
-; --- Documentation & PowerShell helpers ---
+; --- Documentation & PowerShell / XP helpers ---
 Source: "..\README.md";                   DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE";                     DestDir: "{app}"; Flags: ignoreversion
 Source: "..\scripts\install-starnet.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\uninstall-starnet.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\scripts\install-xp.bat";      DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\scripts\uninstall-xp.bat";    DestDir: "{app}\scripts"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\StarNet Device Flyout"; Filename: "{app}\starnet_tray.exe"
@@ -104,10 +114,15 @@ Filename: "{sys}\sc.exe"; Parameters: "stop SharedAccess"; Flags: runhidden wait
 ; Register and start StarNetService
 Filename: "{app}\starnetd.exe"; Parameters: "--config ""{app}\starnet.ini"" --install"; Flags: runhidden waituntilterminated; Tasks: installservice
 Filename: "{app}\starnetd.exe"; Parameters: "--start"; Flags: runhidden waituntilterminated; Tasks: installservice
+; Optional transactional system DLL replacements (automatically reversed on uninstall)
+Filename: "{app}\starnet.exe"; Parameters: "swap apply wlanapi.dll"; Flags: runhidden waituntilterminated; Tasks: replacewlanapi
+Filename: "{app}\starnet.exe"; Parameters: "swap apply dnsapi.dll"; Flags: runhidden waituntilterminated; Tasks: replacednsapi
 ; Launch Drag-and-Drop Device Flyout right after installation
 Filename: "{app}\starnet_tray.exe"; Description: "Launch StarNet Drag-and-Drop Device Flyout"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+; Unconditionally reverse ANY renamed/replaced Windows networking DLLs BEFORE removing files
+Filename: "{app}\starnet.exe"; Parameters: "swap restore --all"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreStarNetDllSwaps"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM starnet_tray.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillStarNetTray"
 Filename: "{app}\starnetd.exe"; Parameters: "--stop"; Flags: runhidden waituntilterminated; RunOnceId: "StopStarNetSvc"
 Filename: "{app}\starnetd.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallStarNetSvc"
