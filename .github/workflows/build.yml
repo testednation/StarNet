@@ -126,13 +126,11 @@ jobs:
           - Zero-config UDP beacon + mDNS discovery, HTTP/WebDAV peer file sharing, and automatic printer/COM/USB peripheral sharing.
           "@
           $notes | Set-Content -Encoding UTF8 release-notes.md
-          $exists = $false
-          try {
-            gh release view $tag | Out-Null
-            $exists = $true
-          } catch { $exists = $false }
-          if ($exists) {
-            gh release upload $tag release-out\* --clobber
+          $files = @(Get-ChildItem release-out\* | ForEach-Object { $_.FullName })
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
           } else {
-            gh release create $tag release-out\* --title "StarNet $tag" --notes-file release-notes.md
+            gh release create $tag @files --title "StarNet $tag" --notes-file release-notes.md
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
