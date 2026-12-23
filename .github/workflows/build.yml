@@ -86,7 +86,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$stage\StarNet\scripts" | Out-Null
             Copy-Item -Force "dist\$($a.dir)\*" "$stage\StarNet\"
             Copy-Item -Force "README.md","LICENSE" "$stage\StarNet\"
-            Copy-Item -Force "scripts\install-starnet.ps1","scripts\uninstall-starnet.ps1" "$stage\StarNet\scripts\"
+            Copy-Item -Force "scripts\install-starnet.ps1","scripts\uninstall-starnet.ps1","scripts\install-xp.bat" "$stage\StarNet\scripts\"
             Compress-Archive -Path "$stage\StarNet" -DestinationPath "release-out\$($a.name)" -Force
           }
 

@@ -25,7 +25,18 @@ AppVerName=StarNet {#AppVersion}
 AppPublisher=StarNet Contributors
 AppPublisherURL=https://github.com/testednation/StarNet
 AppSupportURL=https://github.com/testednation/StarNet/issues
+#if VER >= 0x06000000
+DefaultDirName={autopf}\StarNet
+ArchitecturesAllowed=x86compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=6.1sp1
+WizardStyle=modern
+#else
 DefaultDirName={pf}\StarNet
+ArchitecturesAllowed=x86 x64
+ArchitecturesInstallIn64BitMode=x64
+MinVersion=5.1sp3
+#endif
 DefaultGroupName=StarNet
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
@@ -36,11 +47,7 @@ OutputBaseFilename=StarNet-Setup-{#AppVersion}-Unified
 Compression=lzma2/ultra64
 SolidCompression=yes
 PrivilegesRequired=admin
-ArchitecturesAllowed=x86 x64
-ArchitecturesInstallIn64BitMode=x64
-MinVersion=5.1sp3
 ChangesEnvironment=yes
-WizardStyle=modern
 DisableWelcomePage=no
 UninstallDisplayIcon={app}\starnet_tray.exe
 
