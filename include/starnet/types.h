@@ -90,6 +90,62 @@ static inline uint8_t starnet_mask_to_prefix(uint32_t mask) {
     return bits;
 }
 
+/* Pure-C XP-safe IPv4 dotted-quad parser (avoids Vista-only inet_pton) */
+static inline bool starnet_ipv4_parse_c(const char* str, uint32_t* out_host_order) {
+    if (!str || !out_host_order) return false;
+    uint32_t octets[4] = {0, 0, 0, 0};
+    int part = 0;
+    const char* p = str;
+    while (*p != '\0') {
+        if (part >= 4) return false;
+        if (*p < '0' || *p > '9') return false;
+        uint32_t val = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (digits > 0 && val == 0) return false; /* reject leading zeros */
+            val = val * 10u + (uint32_t)(*p - '0');
+            if (val > 255u) return false;
+            p++;
+            digits++;
+        }
+        octets[part++] = val;
+        if (*p == '.') {
+            p++;
+            if (*p == '\0') return false;
+        } else if (*p != '\0') {
+            return false;
+        }
+    }
+    if (part != 4) return false;
+    *out_host_order = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
+    return true;
+}
+
+/* Pure-C XP-safe IPv4 formatter (avoids Vista-only inet_ntop) */
+static inline void starnet_ipv4_format_c(uint32_t host_order, char out_buf[16]) {
+    uint8_t o[4];
+    o[0] = (uint8_t)((host_order >> 24) & 0xFFu);
+    o[1] = (uint8_t)((host_order >> 16) & 0xFFu);
+    o[2] = (uint8_t)((host_order >> 8) & 0xFFu);
+    o[3] = (uint8_t)(host_order & 0xFFu);
+    int idx = 0;
+    for (int i = 0; i < 4; ++i) {
+        uint8_t v = o[i];
+        if (v >= 100) {
+            out_buf[idx++] = (char)('0' + (v / 100));
+            out_buf[idx++] = (char)('0' + ((v / 10) % 10));
+            out_buf[idx++] = (char)('0' + (v % 10));
+        } else if (v >= 10) {
+            out_buf[idx++] = (char)('0' + (v / 10));
+            out_buf[idx++] = (char)('0' + (v % 10));
+        } else {
+            out_buf[idx++] = (char)('0' + v);
+        }
+        if (i < 3) out_buf[idx++] = '.';
+    }
+    out_buf[idx] = '\0';
+}
+
 typedef struct starnet_mac_t {
     uint8_t bytes[6];
 } starnet_mac_t;

@@ -8,22 +8,41 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(STARNET_BUILD_TESTS "Build automated test suite" ON)
+option(STARNET_WINXP "Build Windows XP SP3 (0x0501) compatible 32-bit binaries" OFF)
 
 if(WIN32)
     add_compile_definitions(
         WIN32_LEAN_AND_MEAN
         NOMINMAX
-        _WIN32_WINNT=0x0A00
-        NTDDI_VERSION=0x0A000000
         UNICODE
         _UNICODE
     )
+    if(STARNET_WINXP)
+        add_compile_definitions(
+            STARNET_WINXP=1
+            _WIN32_WINNT=0x0501
+            WINVER=0x0501
+            NTDDI_VERSION=0x05010300
+        )
+    else()
+        add_compile_definitions(
+            _WIN32_WINNT=0x0A00
+            WINVER=0x0A00
+            NTDDI_VERSION=0x0A000000
+        )
+    endif()
 endif()
 
 if(MSVC)
     add_compile_options(/W4 /utf-8)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+set(STARNET_XP_COMPAT_OBJS)
+if(WIN32 AND STARNET_WINXP)
+    add_library(starnet_xp_compat OBJECT src/hal/xp_compat.c)
+    set(STARNET_XP_COMPAT_OBJS $<TARGET_OBJECTS:starnet_xp_compat>)
 endif()
 
 set(STARNET_CORE_SOURCES
@@ -71,6 +90,7 @@ endif()
 # Drop-in pure-C Winsock2 / networking shim library
 add_library(starnet_ws2_shim SHARED
     src/shim/netstack_shim.c
+    ${STARNET_XP_COMPAT_OBJS}
 )
 target_include_directories(starnet_ws2_shim PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -84,25 +104,48 @@ endif()
 # Background networking & sharing service daemon
 add_executable(starnetd
     src/service/main_daemon.cpp
+    ${STARNET_XP_COMPAT_OBJS}
 )
 target_link_libraries(starnetd PRIVATE starnet_core)
 
 # Command-line management tool
 add_executable(starnet
     src/cli/main_cli.cpp
+    ${STARNET_XP_COMPAT_OBJS}
 )
 target_link_libraries(starnet PRIVATE starnet_core)
+
+# Native Win32 System Tray + Drag-and-Drop Device Flyout GUI
+if(WIN32)
+    add_executable(starnet_tray WIN32
+        src/tray/starnet_tray.cpp
+        ${STARNET_XP_COMPAT_OBJS}
+    )
+    target_link_libraries(starnet_tray PRIVATE
+        starnet_core
+        user32
+        gdi32
+        shell32
+        comdlg32
+    )
+endif()
 
 if(STARNET_BUILD_TESTS)
     enable_testing()
     add_executable(starnet_tests
         tests/test_starnet.cpp
+        ${STARNET_XP_COMPAT_OBJS}
     )
     target_link_libraries(starnet_tests PRIVATE starnet_core starnet_ws2_shim)
     add_test(NAME starnet_unit_and_integration COMMAND starnet_tests)
 endif()
 
-install(TARGETS starnetd starnet starnet_ws2_shim
+set(STARNET_INSTALL_TARGETS starnetd starnet starnet_ws2_shim)
+if(WIN32)
+    list(APPEND STARNET_INSTALL_TARGETS starnet_tray)
+endif()
+
+install(TARGETS ${STARNET_INSTALL_TARGETS}
     RUNTIME DESTINATION bin
     LIBRARY DESTINATION lib
     ARCHIVE DESTINATION lib

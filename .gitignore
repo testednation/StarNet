@@ -1,6 +1,10 @@
 build/
 build-win64/
+build-win32/
+build-winxp/
+dist/
 out/
+Output/
 .vs/
 .vscode/
 *.user

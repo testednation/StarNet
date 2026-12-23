@@ -5,7 +5,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#ifndef STARNET_WINXP
 #include <netioapi.h>
+#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 namespace starnet {
@@ -98,7 +101,7 @@ public:
     std::vector<NetworkInterface> list_interfaces() override {
         std::vector<NetworkInterface> result;
 
-        // Collect default routes (0.0.0.0/0) per interface index to pick exact WAN metrics
+        // Collect default routes (0.0.0.0/0) per interface index (XP SP0+ compatible)
         struct DefaultRouteInfo {
             uint32_t gateway = 0;
             uint32_t metric = 9999;
@@ -124,7 +127,24 @@ public:
             }
         }
 
+        // Also capture IPv4 subnet masks from GetIpAddrTable (available on Windows 2000/XP+)
+        std::unordered_map<uint32_t, uint32_t> iface_masks;
+        ULONG addr_buf_size = 0;
+        if (GetIpAddrTable(nullptr, &addr_buf_size, FALSE) == ERROR_INSUFFICIENT_BUFFER && addr_buf_size > 0) {
+            std::vector<uint8_t> abuf(addr_buf_size);
+            auto* atable = reinterpret_cast<MIB_IPADDRTABLE*>(abuf.data());
+            if (GetIpAddrTable(atable, &addr_buf_size, FALSE) == NO_ERROR) {
+                for (DWORD i = 0; i < atable->dwNumEntries; ++i) {
+                    iface_masks[atable->table[i].dwIndex] = ntohl(atable->table[i].dwMask);
+                }
+            }
+        }
+
+#ifdef STARNET_WINXP
+        ULONG flags = GAA_FLAG_INCLUDE_PREFIX;
+#else
         ULONG flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
+#endif
         ULONG buf_size = 32768;
         std::vector<uint8_t> buf(buf_size);
         ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr,
@@ -142,17 +162,24 @@ public:
         for (auto* aa = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()); aa != nullptr; aa = aa->Next) {
             NetworkInterface iface;
             iface.if_index = aa->IfIndex;
-            iface.luid = aa->Luid.Value;
             iface.name = aa->AdapterName ? aa->AdapterName : "";
             iface.friendly_name = wide_to_utf8(aa->FriendlyName);
             iface.description = wide_to_utf8(aa->Description);
             iface.oper_up = (aa->OperStatus == IfOperStatusUp);
-            iface.link_speed_bps = aa->TransmitLinkSpeed;
-            iface.metric = aa->Ipv4Metric;
             iface.kind = classify_adapter(aa->IfType, iface.description, iface.friendly_name);
             if (iface.kind == STARNET_ADAPTER_LOOPBACK) {
                 iface.role = STARNET_ROLE_LOOPBACK;
             }
+
+#ifndef STARNET_WINXP
+            iface.luid = aa->Luid.Value;
+            iface.link_speed_bps = aa->TransmitLinkSpeed;
+            iface.metric = aa->Ipv4Metric;
+#else
+            iface.luid = aa->IfIndex;
+            iface.link_speed_bps = 0;
+            iface.metric = 500;
+#endif
 
             if (aa->PhysicalAddressLength >= 6) {
                 std::memcpy(iface.mac.bytes, aa->PhysicalAddress, 6);
@@ -162,11 +189,17 @@ public:
                 if (ua->Address.lpSockaddr && ua->Address.lpSockaddr->sa_family == AF_INET) {
                     auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
                     iface.ipv4_addr = ntohl(sin->sin_addr.s_addr);
+#ifndef STARNET_WINXP
                     iface.ipv4_mask = starnet_prefix_to_mask(ua->OnLinkPrefixLength);
+#else
+                    auto mit = iface_masks.find(iface.if_index);
+                    iface.ipv4_mask = (mit != iface_masks.end()) ? mit->second : starnet_prefix_to_mask(24);
+#endif
                     break;
                 }
             }
 
+#ifndef STARNET_WINXP
             for (auto* ga = aa->FirstGatewayAddress; ga != nullptr; ga = ga->Next) {
                 if (ga->Address.lpSockaddr && ga->Address.lpSockaddr->sa_family == AF_INET) {
                     auto* sin = reinterpret_cast<sockaddr_in*>(ga->Address.lpSockaddr);
@@ -175,6 +208,7 @@ public:
                     break;
                 }
             }
+#endif
 
             auto rit = default_routes.find(iface.if_index);
             if (rit != default_routes.end()) {
@@ -190,6 +224,33 @@ public:
     }
 
     bool configure_static_ipv4(uint32_t if_index, uint32_t ip_host, uint8_t prefix_len) override {
+        uint32_t mask_host = starnet_prefix_to_mask(prefix_len);
+#ifdef STARNET_WINXP
+        // Windows XP SP0+ native API: AddIPAddress + netsh fallback
+        ULONG nte_ctx = 0;
+        ULONG nte_inst = 0;
+        DWORD rc = AddIPAddress(htonl(ip_host), htonl(mask_host), if_index, &nte_ctx, &nte_inst);
+        if (rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS || rc == ERROR_DUP_DOMAINNAME) {
+            log_info("HAL/WinXP", "Assigned IPv4 " + format_ipv4(ip_host) + "/" +
+                     std::to_string(prefix_len) + " to interface index " + std::to_string(if_index));
+            return true;
+        }
+        // Fallback via XP netsh using adapter friendly name
+        std::string friendly;
+        for (const auto& iface : list_interfaces()) {
+            if (iface.if_index == if_index) {
+                friendly = iface.friendly_name;
+                break;
+            }
+        }
+        if (!friendly.empty()) {
+            std::wstring cmd = L"netsh interface ip set address name=\"" + utf8_to_wide(friendly) +
+                               L"\" static " + utf8_to_wide(format_ipv4(ip_host)) + L" " +
+                               utf8_to_wide(format_ipv4(mask_host));
+            return run_win32_tool(cmd);
+        }
+        return false;
+#else
         MIB_UNICASTIPADDRESS_ROW row{};
         InitializeUnicastIpAddressEntry(&row);
         row.InterfaceIndex = if_index;
@@ -208,9 +269,8 @@ public:
             return true;
         }
 
-        // Fallback via netsh if CreateUnicastIpAddressEntry returned a conflict
         std::string ip_s = format_ipv4(ip_host);
-        std::string mask_s = format_ipv4(starnet_prefix_to_mask(prefix_len));
+        std::string mask_s = format_ipv4(mask_host);
         std::wstring cmd = L"netsh interface ipv4 set address name=" + std::to_wstring(if_index) +
                            L" static " + utf8_to_wide(ip_s) + L" " + utf8_to_wide(mask_s);
         bool ok = run_win32_tool(cmd);
@@ -219,6 +279,7 @@ public:
                      " (NETIO_STATUS=" + std::to_string(st) + ")");
         }
         return ok;
+#endif
     }
 
     bool enable_ip_forwarding(bool enable) override {
@@ -235,17 +296,33 @@ public:
                             reinterpret_cast<const BYTE*>(&val), sizeof(val));
         RegCloseKey(hkey);
 
-        // Also toggle forwarding live on active interfaces via PowerShell Set-NetIPInterface
+#ifndef STARNET_WINXP
         std::wstring fwd_state = enable ? L"Enabled" : L"Disabled";
         run_win32_tool(L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
                        L"\"Get-NetIPInterface -AddressFamily IPv4 | Set-NetIPInterface -Forwarding " +
                        fwd_state + L" -ErrorAction SilentlyContinue\"");
-
+#endif
         return rc == ERROR_SUCCESS;
     }
 
     bool configure_nat(const NatRuleSpec& spec) override {
-        // Uses Windows 10/11 native kernel WinNAT (NetNat) — reliable replacement for broken legacy SharedAccess ICS
+#ifdef STARNET_WINXP
+        // Windows XP / Server 2003: configure RRAS/netsh NAT if available + IPEnableRouter
+        std::string wan_name, lan_name;
+        for (const auto& iface : list_interfaces()) {
+            if (iface.if_index == spec.wan_if_index) wan_name = iface.friendly_name;
+            if (iface.if_index == spec.lan_if_index) lan_name = iface.friendly_name;
+        }
+        run_win32_tool(L"netsh routing ip nat install");
+        if (!wan_name.empty()) {
+            run_win32_tool(L"netsh routing ip nat add interface \"" + utf8_to_wide(wan_name) + L"\" full");
+        }
+        if (!lan_name.empty()) {
+            run_win32_tool(L"netsh routing ip nat add interface \"" + utf8_to_wide(lan_name) + L"\" private");
+        }
+        log_info("HAL/WinXP", "Configured XP IP routing/NAT for " + spec.internal_subnet_cidr);
+        return true;
+#else
         std::wstring wname = utf8_to_wide(spec.name);
         std::wstring wcidr = utf8_to_wide(spec.internal_subnet_cidr);
         std::wstring ps = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
@@ -260,17 +337,38 @@ public:
                      "StarNet user-space services remain active.");
         }
         return ok;
+#endif
     }
 
     bool remove_nat(const std::string& name) override {
+#ifdef STARNET_WINXP
+        (void)name;
+        return run_win32_tool(L"netsh routing ip nat uninstall");
+#else
         std::wstring wname = utf8_to_wide(name);
         std::wstring ps = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
                           L"Remove-NetNat -Name '" + wname + L"' -Confirm:$false -ErrorAction SilentlyContinue\"";
         return run_win32_tool(ps, 15000);
+#endif
     }
 
     bool ensure_firewall_rules(const std::vector<uint16_t>& tcp_ports,
                                const std::vector<uint16_t>& udp_ports) override {
+#ifdef STARNET_WINXP
+        // Windows XP SP2/SP3 Firewall uses `netsh firewall add portopening`
+        bool ok = true;
+        for (uint16_t p : tcp_ports) {
+            std::wstring ps = std::to_wstring(p);
+            ok = run_win32_tool(L"netsh firewall add portopening TCP " + ps +
+                                L" StarNet-TCP-" + ps + L" ENABLE ALL") && ok;
+        }
+        for (uint16_t p : udp_ports) {
+            std::wstring ps = std::to_wstring(p);
+            ok = run_win32_tool(L"netsh firewall add portopening UDP " + ps +
+                                L" StarNet-UDP-" + ps + L" ENABLE ALL") && ok;
+        }
+        return ok;
+#else
         auto join_ports = [](const std::vector<uint16_t>& ports) {
             std::ostringstream oss;
             for (size_t i = 0; i < ports.size(); ++i) {
@@ -296,6 +394,7 @@ public:
                 L"protocol=UDP localport=" + p + L" profile=any") && ok;
         }
         return ok;
+#endif
     }
 
     bool disable_legacy_windows_ics() override {
@@ -304,7 +403,7 @@ public:
         SC_HANDLE svc = OpenServiceW(scm, L"SharedAccess", SERVICE_STOP | SERVICE_QUERY_STATUS);
         if (!svc) {
             CloseServiceHandle(scm);
-            return true; // Service not present
+            return true;
         }
         SERVICE_STATUS status{};
         ControlService(svc, SERVICE_CONTROL_STOP, &status);
@@ -316,7 +415,44 @@ public:
 
     bool start_interface_watcher(std::function<void()> on_change) override {
         stop_interface_watcher();
-        on_change_ = std::move(on_change);
+        {
+            std::lock_guard<std::mutex> lk(cb_mutex_);
+            on_change_ = std::move(on_change);
+        }
+#ifdef STARNET_WINXP
+        // Windows 2000/XP native NotifyAddrChange async watcher
+        xp_stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!xp_stop_event_) return false;
+        xp_watching_.store(true);
+        xp_watch_thread_ = std::thread([this]() {
+            HANDLE h_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!h_event) return;
+            while (xp_watching_.load()) {
+                OVERLAPPED ov{};
+                ov.hEvent = h_event;
+                HANDLE notify_h = nullptr;
+                DWORD rc = NotifyAddrChange(&notify_h, &ov);
+                if (rc != ERROR_IO_PENDING && rc != NO_ERROR) {
+                    Sleep(1000);
+                    continue;
+                }
+                HANDLE waits[2] = {xp_stop_event_, h_event};
+                DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w == WAIT_OBJECT_0 || !xp_watching_.load()) {
+                    CancelIPChangeNotify(&ov);
+                    break;
+                }
+                std::function<void()> cb;
+                {
+                    std::lock_guard<std::mutex> lk(cb_mutex_);
+                    cb = on_change_;
+                }
+                if (cb) cb();
+            }
+            CloseHandle(h_event);
+        });
+        return true;
+#else
         HANDLE handle = nullptr;
         NETIO_STATUS st = NotifyIpInterfaceChange(AF_INET, &Win32NetHal::interface_cb, this, FALSE, &handle);
         if (st != NO_ERROR) {
@@ -325,13 +461,28 @@ public:
         }
         notify_handle_ = handle;
         return true;
+#endif
     }
 
     void stop_interface_watcher() override {
+#ifdef STARNET_WINXP
+        xp_watching_.store(false);
+        if (xp_stop_event_) {
+            SetEvent(xp_stop_event_);
+        }
+        if (xp_watch_thread_.joinable()) {
+            xp_watch_thread_.join();
+        }
+        if (xp_stop_event_) {
+            CloseHandle(xp_stop_event_);
+            xp_stop_event_ = nullptr;
+        }
+#else
         if (notify_handle_) {
             CancelMibChangeNotify2(notify_handle_);
             notify_handle_ = nullptr;
         }
+#endif
         std::lock_guard<std::mutex> lk(cb_mutex_);
         on_change_ = nullptr;
     }
@@ -349,6 +500,11 @@ public:
     }
 
 private:
+#ifdef STARNET_WINXP
+    std::atomic<bool> xp_watching_{false};
+    HANDLE xp_stop_event_ = nullptr;
+    std::thread xp_watch_thread_;
+#else
     static VOID NETIOAPI_API_ interface_cb(PVOID caller_ctx, PMIB_IPINTERFACE_ROW /*row*/,
                                            MIB_NOTIFICATION_TYPE /*type*/) {
         auto* self = static_cast<Win32NetHal*>(caller_ctx);
@@ -359,8 +515,8 @@ private:
         }
         if (cb) cb();
     }
-
     HANDLE notify_handle_ = nullptr;
+#endif
     std::mutex cb_mutex_;
     std::function<void()> on_change_;
 };

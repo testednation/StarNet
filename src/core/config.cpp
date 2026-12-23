@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
-#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -68,7 +67,13 @@ Config Config::load_default() {
 #ifdef _WIN32
     cfg.ipc_endpoint = R"(\\.\pipe\StarNetControl)";
     const char* pub = std::getenv("PUBLIC");
-    std::string default_share = pub ? (std::string(pub) + R"(\StarNetShare)") : R"(C:\StarNetShare)";
+    const char* all_users = std::getenv("ALLUSERSPROFILE");
+    std::string default_share = R"(C:\StarNetShare)";
+    if (pub && pub[0] != '\0') {
+        default_share = std::string(pub) + R"(\StarNetShare)";
+    } else if (all_users && all_users[0] != '\0') {
+        default_share = std::string(all_users) + R"(\Documents\StarNetShare)";
+    }
     cfg.shares.push_back({"Public", default_share, false});
 #else
     cfg.ipc_endpoint = "/tmp/starnetd.sock";

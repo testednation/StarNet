@@ -85,21 +85,12 @@ void UniqueSocket::reset(starnet_socket_t fd) {
 }
 
 bool parse_ipv4(const std::string& ip_str, uint32_t& out_host_order) {
-    in_addr addr{};
-    if (inet_pton(AF_INET, ip_str.c_str(), &addr) != 1) {
-        return false;
-    }
-    out_host_order = ntohl(addr.s_addr);
-    return true;
+    return starnet_ipv4_parse_c(ip_str.c_str(), &out_host_order);
 }
 
 std::string format_ipv4(uint32_t host_order) {
-    in_addr addr{};
-    addr.s_addr = htonl(host_order);
-    char buf[INET_ADDRSTRLEN] = {};
-    if (!inet_ntop(AF_INET, &addr, buf, sizeof(buf))) {
-        return "0.0.0.0";
-    }
+    char buf[16] = {};
+    starnet_ipv4_format_c(host_order, buf);
     return std::string(buf);
 }
 
@@ -173,9 +164,11 @@ bool set_socket_recv_timeout(starnet_socket_t fd, uint32_t timeout_ms) {
 
 bool join_multicast_group(starnet_socket_t fd, const std::string& group_ip, uint32_t local_iface_ip) {
     ip_mreq mreq{};
-    if (inet_pton(AF_INET, group_ip.c_str(), &mreq.imr_multiaddr) != 1) {
+    uint32_t grp_host = 0;
+    if (!parse_ipv4(group_ip, grp_host)) {
         return false;
     }
+    mreq.imr_multiaddr.s_addr = htonl(grp_host);
     mreq.imr_interface.s_addr = local_iface_ip ? htonl(local_iface_ip) : htonl(INADDR_ANY);
     return setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
                       reinterpret_cast<const char*>(&mreq), sizeof(mreq)) == 0;
@@ -263,9 +256,11 @@ UniqueSocket tcp_connect(const std::string& host_ip, uint16_t port, uint32_t tim
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, host_ip.c_str(), &addr.sin_addr) != 1) {
+    uint32_t ip_host = 0;
+    if (!parse_ipv4(host_ip, ip_host)) {
         return {};
     }
+    addr.sin_addr.s_addr = htonl(ip_host);
 
 #ifdef _WIN32
     u_long non_blocking = 1;

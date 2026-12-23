@@ -3,15 +3,121 @@
 
 #include <algorithm>
 #include <cctype>
-#include <filesystem>
 #include <fstream>
 #include <sstream>
 
+#ifdef STARNET_WINXP
+#include <windows.h>
+#else
+#include <filesystem>
 namespace fs = std::filesystem;
+#endif
 
 namespace starnet {
 
 namespace {
+
+#ifdef STARNET_WINXP
+struct DirEntryInfo {
+    std::string name;
+    bool is_dir = false;
+    uint64_t size = 0;
+};
+
+std::wstring xp_utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+    return w;
+}
+
+std::string xp_wide_to_utf8(const wchar_t* w) {
+    if (!w || !*w) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string s(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+bool xp_create_directories(const std::string& path) {
+    std::string cur;
+    for (size_t i = 0; i < path.size(); ++i) {
+        char c = (path[i] == '/') ? '\\' : path[i];
+        cur.push_back(c);
+        if (c == '\\' && cur.size() > 3) {
+            CreateDirectoryW(xp_utf8_to_wide(cur).c_str(), nullptr);
+        }
+    }
+    if (!cur.empty()) {
+        CreateDirectoryW(xp_utf8_to_wide(cur).c_str(), nullptr);
+    }
+    DWORD attr = GetFileAttributesW(xp_utf8_to_wide(cur).c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool xp_exists(const std::string& path) {
+    return GetFileAttributesW(xp_utf8_to_wide(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool xp_is_dir(const std::string& path) {
+    DWORD a = GetFileAttributesW(xp_utf8_to_wide(path).c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+uint64_t xp_file_size(const std::string& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(xp_utf8_to_wide(path).c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+}
+
+std::vector<DirEntryInfo> xp_list_dir(const std::string& dir) {
+    std::vector<DirEntryInfo> out;
+    std::string pattern = dir;
+    if (!pattern.empty() && pattern.back() != '\\' && pattern.back() != '/') pattern.push_back('\\');
+    pattern.push_back('*');
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(xp_utf8_to_wide(pattern).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        DirEntryInfo e;
+        e.name = xp_wide_to_utf8(fd.cFileName);
+        e.is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        e.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        out.push_back(std::move(e));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
+std::string xp_parent_dir(const std::string& path) {
+    auto pos = path.find_last_of("\\/");
+    if (pos == std::string::npos) return {};
+    return path.substr(0, pos);
+}
+
+bool xp_remove_path(const std::string& path) {
+    std::wstring w = xp_utf8_to_wide(path);
+    if (xp_is_dir(path)) {
+        for (const auto& e : xp_list_dir(path)) {
+            xp_remove_path(path + "\\" + e.name);
+        }
+        return RemoveDirectoryW(w.c_str()) != FALSE;
+    }
+    return DeleteFileW(w.c_str()) != FALSE;
+}
+
+std::string xp_normalize_win_path(std::string p) {
+    for (char& c : p) {
+        if (c == '/') c = '\\';
+    }
+    while (p.size() > 3 && p.back() == '\\') p.pop_back();
+    return p;
+}
+#endif
 
 std::string url_decode(const std::string& in) {
     std::string out;
@@ -121,7 +227,6 @@ bool read_http_request(starnet_socket_t fd, std::string& method, std::string& pa
         }
     }
 
-    // Cap in-memory body read at 64 MiB for safety
     if (content_length > 64u * 1024u * 1024u) return false;
     while (body.size() < content_length) {
         size_t need = std::min(sizeof(chunk), content_length - body.size());
@@ -177,8 +282,12 @@ void FileShareEngine::stop() {
 
 bool FileShareEngine::add_share(const ShareFolderConfig& share) {
     if (share.name.empty() || share.path.empty()) return false;
+#ifdef STARNET_WINXP
+    xp_create_directories(share.path);
+#else
     std::error_code ec;
     fs::create_directories(share.path, ec);
+#endif
     std::lock_guard<std::mutex> lk(mu_);
     shares_[share.name] = share;
     log_info("FileShare", "Exported share '" + share.name + "' -> " + share.path +
@@ -217,6 +326,43 @@ std::optional<std::string> FileShareEngine::resolve_safe_path(const std::string&
     }
     out_read_only = cfg.read_only;
 
+#ifdef STARNET_WINXP
+    // XP-safe strict lexical path containment (no Vista+ GetFinalPathNameByHandleW)
+    std::string root = xp_normalize_win_path(cfg.path);
+    std::vector<std::string> segs;
+    std::string cur;
+    for (char ch : rel_path) {
+        if (ch == '/' || ch == '\\') {
+            if (!cur.empty()) {
+                if (cur == "..") {
+                    if (segs.empty()) return std::nullopt; // traversal escape rejected
+                    segs.pop_back();
+                } else if (cur != ".") {
+                    if (cur.find(':') != std::string::npos) return std::nullopt;
+                    segs.push_back(cur);
+                }
+                cur.clear();
+            }
+        } else {
+            cur.push_back(ch);
+        }
+    }
+    if (!cur.empty()) {
+        if (cur == "..") {
+            if (segs.empty()) return std::nullopt;
+            segs.pop_back();
+        } else if (cur != ".") {
+            if (cur.find(':') != std::string::npos) return std::nullopt;
+            segs.push_back(cur);
+        }
+    }
+    std::string full = root;
+    for (const auto& s : segs) {
+        if (!full.empty() && full.back() != '\\') full.push_back('\\');
+        full += s;
+    }
+    return full;
+#else
     std::error_code ec;
     fs::path root = fs::weakly_canonical(fs::path(cfg.path), ec);
     if (ec) return std::nullopt;
@@ -228,7 +374,6 @@ std::optional<std::string> FileShareEngine::resolve_safe_path(const std::string&
     fs::path candidate = fs::weakly_canonical(root / fs::path(cleaned_rel), ec);
     if (ec) return std::nullopt;
 
-    // Prevent directory traversal outside root
     std::string root_str = root.string();
     std::string cand_str = candidate.string();
     if (cand_str.size() < root_str.size() || cand_str.compare(0, root_str.size(), root_str) != 0) {
@@ -239,6 +384,7 @@ std::optional<std::string> FileShareEngine::resolve_safe_path(const std::string&
         return std::nullopt;
     }
     return cand_str;
+#endif
 }
 
 void FileShareEngine::accept_loop() {
@@ -264,7 +410,6 @@ void FileShareEngine::handle_client(UniqueSocket client) {
         return;
     }
 
-    // Strip query string
     auto qpos = raw_path.find('?');
     std::string url_path = url_decode(qpos == std::string::npos ? raw_path : raw_path.substr(0, qpos));
 
@@ -274,7 +419,6 @@ void FileShareEngine::handle_client(UniqueSocket client) {
         return;
     }
 
-    // Root index lists all shared folders (HTML or WebDAV PROPFIND)
     if (url_path.empty() || url_path == "/") {
         auto shares = list_shares();
         if (method == "PROPFIND") {
@@ -304,7 +448,6 @@ void FileShareEngine::handle_client(UniqueSocket client) {
         return;
     }
 
-    // Split "/<share>/<rel_path>"
     std::string trimmed = url_path.front() == '/' ? url_path.substr(1) : url_path;
     auto slash = trimmed.find('/');
     std::string share_name = (slash == std::string::npos) ? trimmed : trimmed.substr(0, slash);
@@ -317,30 +460,45 @@ void FileShareEngine::handle_client(UniqueSocket client) {
         return;
     }
 
-    fs::path target(*full_opt);
+    const std::string& target_str = *full_opt;
+#ifndef STARNET_WINXP
+    fs::path target(target_str);
     std::error_code ec;
+    auto path_exists = [&]() { return fs::exists(target, ec); };
+    auto path_is_dir = [&]() { return fs::is_directory(target, ec); };
+#else
+    auto path_exists = [&]() { return xp_exists(target_str); };
+    auto path_is_dir = [&]() { return xp_is_dir(target_str); };
+#endif
 
     if (method == "GET" || method == "HEAD") {
-        if (!fs::exists(target, ec)) {
+        if (!path_exists()) {
             send_http_response(client.get(), 404, "Not Found", "text/plain", "Not Found\n");
             return;
         }
-        if (fs::is_directory(target, ec)) {
+        if (path_is_dir()) {
             std::ostringstream html;
             html << "<!doctype html><html><head><title>Index of " << xml_escape(url_path)
                  << "</title></head><body><h1>Index of " << xml_escape(url_path) << "</h1><ul>";
+#ifdef STARNET_WINXP
+            for (const auto& entry : xp_list_dir(target_str)) {
+                html << "<li><a href=\"" << xml_escape(entry.name) << (entry.is_dir ? "/" : "") << "\">"
+                     << xml_escape(entry.name) << (entry.is_dir ? "/" : "") << "</a></li>";
+            }
+#else
             for (const auto& entry : fs::directory_iterator(target, ec)) {
                 std::string name = entry.path().filename().string();
                 bool is_dir = entry.is_directory(ec);
                 html << "<li><a href=\"" << xml_escape(name) << (is_dir ? "/" : "") << "\">"
                      << xml_escape(name) << (is_dir ? "/" : "") << "</a></li>";
             }
+#endif
             html << "</ul></body></html>";
             send_http_response(client.get(), 200, "OK", "text/html; charset=utf-8",
                                method == "HEAD" ? "" : html.str());
             return;
         }
-        std::ifstream f(target, std::ios::binary);
+        std::ifstream f(target_str, std::ios::binary);
         if (!f.is_open()) {
             send_http_response(client.get(), 403, "Forbidden", "text/plain", "Cannot open file\n");
             return;
@@ -354,18 +512,30 @@ void FileShareEngine::handle_client(UniqueSocket client) {
     }
 
     if (method == "PROPFIND") {
-        if (!fs::exists(target, ec)) {
+        if (!path_exists()) {
             send_http_response(client.get(), 404, "Not Found", "text/plain", "Not Found\n");
             return;
         }
         std::ostringstream xml;
         xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">";
-        if (fs::is_directory(target, ec)) {
+        if (path_is_dir()) {
             std::string base_href = url_path;
             if (base_href.back() != '/') base_href.push_back('/');
             xml << "<D:response><D:href>" << xml_escape(base_href)
                 << "</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>"
                 << "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+#ifdef STARNET_WINXP
+            for (const auto& entry : xp_list_dir(target_str)) {
+                xml << "<D:response><D:href>" << xml_escape(base_href + entry.name + (entry.is_dir ? "/" : "")) << "</D:href>"
+                    << "<D:propstat><D:prop><D:displayname>" << xml_escape(entry.name) << "</D:displayname>";
+                if (entry.is_dir) {
+                    xml << "<D:resourcetype><D:collection/></D:resourcetype>";
+                } else {
+                    xml << "<D:resourcetype/><D:getcontentlength>" << entry.size << "</D:getcontentlength>";
+                }
+                xml << "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+            }
+#else
             for (const auto& entry : fs::directory_iterator(target, ec)) {
                 std::string name = entry.path().filename().string();
                 bool is_dir = entry.is_directory(ec);
@@ -379,8 +549,13 @@ void FileShareEngine::handle_client(UniqueSocket client) {
                 }
                 xml << "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
             }
+#endif
         } else {
+#ifdef STARNET_WINXP
+            uint64_t fsz = xp_file_size(target_str);
+#else
             uint64_t fsz = fs::file_size(target, ec);
+#endif
             xml << "<D:response><D:href>" << xml_escape(url_path) << "</D:href>"
                 << "<D:propstat><D:prop><D:resourcetype/><D:getcontentlength>" << fsz
                 << "</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
@@ -395,8 +570,13 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             send_http_response(client.get(), 403, "Forbidden", "text/plain", "Share is read-only\n");
             return;
         }
+#ifdef STARNET_WINXP
+        std::string parent = xp_parent_dir(target_str);
+        if (!parent.empty()) xp_create_directories(parent);
+#else
         fs::create_directories(target.parent_path(), ec);
-        std::ofstream f(target, std::ios::binary | std::ios::trunc);
+#endif
+        std::ofstream f(target_str, std::ios::binary | std::ios::trunc);
         if (!f.is_open()) {
             send_http_response(client.get(), 500, "Internal Server Error", "text/plain", "Write failed\n");
             return;
@@ -412,7 +592,12 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             send_http_response(client.get(), 403, "Forbidden", "text/plain", "Share is read-only\n");
             return;
         }
-        if (fs::create_directories(target, ec)) {
+#ifdef STARNET_WINXP
+        bool ok = xp_create_directories(target_str);
+#else
+        bool ok = fs::create_directories(target, ec);
+#endif
+        if (ok) {
             send_http_response(client.get(), 201, "Created", "text/plain", "Directory created\n");
         } else {
             send_http_response(client.get(), 405, "Method Not Allowed", "text/plain", "Directory exists or failed\n");
@@ -425,7 +610,12 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             send_http_response(client.get(), 403, "Forbidden", "text/plain", "Share is read-only\n");
             return;
         }
-        if (fs::remove_all(target, ec) > 0) {
+#ifdef STARNET_WINXP
+        bool removed = xp_remove_path(target_str);
+#else
+        bool removed = fs::remove_all(target, ec) > 0;
+#endif
+        if (removed) {
             send_http_response(client.get(), 204, "No Content", "text/plain", "");
         } else {
             send_http_response(client.get(), 404, "Not Found", "text/plain", "Not Found\n");

@@ -336,7 +336,9 @@ std::optional<std::vector<uint8_t>> DnsForwarder::forward_to_upstream(const uint
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
         dst.sin_port = htons(53);
-        if (inet_pton(AF_INET, up.c_str(), &dst.sin_addr) != 1) continue;
+        uint32_t up_host = 0;
+        if (!parse_ipv4(up, up_host)) continue;
+        dst.sin_addr.s_addr = htonl(up_host);
 
         if (sendto(s.get(), reinterpret_cast<const char*>(query), static_cast<int>(len), 0,
                    reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) <= 0) {

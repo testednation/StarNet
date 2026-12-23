@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -13,13 +12,13 @@
 #include <setupapi.h>
 #include <devguid.h>
 #else
+#include <filesystem>
 #include <fcntl.h>
 #include <poll.h>
 #include <termios.h>
 #include <unistd.h>
-#endif
-
 namespace fs = std::filesystem;
+#endif
 
 namespace starnet {
 

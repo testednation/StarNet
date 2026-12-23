@@ -217,10 +217,10 @@ STARNET_API void starnet_shim_clear_hosts(void) {
 STARNET_API int starnet_shim_resolve_ipv4(const char* hostname, uint32_t* out_ipv4_host_order) {
     if (!hostname || !out_ipv4_host_order) return STARNET_ERR_INVALID_ARG;
 
-    /* Direct IPv4 literal check */
-    struct in_addr lit;
-    if (inet_pton(AF_INET, hostname, &lit) == 1) {
-        *out_ipv4_host_order = ntohl(lit.s_addr);
+    /* Direct IPv4 literal check (XP-safe, no inet_pton) */
+    uint32_t lit_ip = 0;
+    if (starnet_ipv4_parse_c(hostname, &lit_ip)) {
+        *out_ipv4_host_order = lit_ip;
         return STARNET_OK;
     }
 
@@ -271,12 +271,9 @@ STARNET_API int starnet_getaddrinfo(const char* node, const char* service,
     if (node && node[0] != '\0') {
         uint32_t ip_host = 0;
         if (starnet_shim_resolve_ipv4(node, &ip_host) == STARNET_OK) {
-            char ip_buf[INET_ADDRSTRLEN];
-            struct in_addr addr;
-            addr.s_addr = htonl(ip_host);
-            if (inet_ntop(AF_INET, &addr, ip_buf, sizeof(ip_buf)) != NULL) {
-                return getaddrinfo(ip_buf, service, hints, res);
-            }
+            char ip_buf[16];
+            starnet_ipv4_format_c(ip_host, ip_buf);
+            return getaddrinfo(ip_buf, service, hints, res);
         }
     }
     return getaddrinfo(node, service, hints, res);

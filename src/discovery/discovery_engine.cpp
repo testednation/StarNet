@@ -300,9 +300,12 @@ void DiscoveryEngine::send_announce_once() {
     sockaddr_in mcast{};
     mcast.sin_family = AF_INET;
     mcast.sin_port = htons(port);
-    inet_pton(AF_INET, STARNET_MCAST_GROUP, &mcast.sin_addr);
-    sendto(beacon_sock_.get(), payload.data(), static_cast<int>(payload.size()), 0,
-           reinterpret_cast<sockaddr*>(&mcast), sizeof(mcast));
+    uint32_t mcast_host = 0;
+    if (parse_ipv4(STARNET_MCAST_GROUP, mcast_host)) {
+        mcast.sin_addr.s_addr = htonl(mcast_host);
+        sendto(beacon_sock_.get(), payload.data(), static_cast<int>(payload.size()), 0,
+               reinterpret_cast<sockaddr*>(&mcast), sizeof(mcast));
+    }
 }
 
 void DiscoveryEngine::prune_expired_locked() {
@@ -384,10 +387,13 @@ void DiscoveryEngine::mdns_loop() {
             sockaddr_in dst{};
             dst.sin_family = AF_INET;
             dst.sin_port = htons(STARNET_MDNS_PORT);
-            inet_pton(AF_INET, MDNS_MCAST_GROUP, &dst.sin_addr);
-            sendto(mdns_sock_.get(), reinterpret_cast<const char*>(resp.data()),
-                   static_cast<int>(resp.size()), 0,
-                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+            uint32_t mdns_host = 0;
+            if (parse_ipv4(MDNS_MCAST_GROUP, mdns_host)) {
+                dst.sin_addr.s_addr = htonl(mdns_host);
+                sendto(mdns_sock_.get(), reinterpret_cast<const char*>(resp.data()),
+                       static_cast<int>(resp.size()), 0,
+                       reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+            }
         }
     }
 }

@@ -156,6 +156,16 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
     if (verb == "status") {
         return format_status_report();
     }
+    if (verb == "peers-raw") {
+        auto peers = discovery_.list_peers();
+        std::ostringstream oss;
+        for (const auto& p : peers) {
+            oss << p.node_name << "|" << p.domain << "|" << format_ipv4(p.ipv4) << "|"
+                << p.file_share_port << "|" << p.peripheral_port << "|"
+                << p.shares.size() << "|" << p.devices.size() << "\n";
+        }
+        return oss.str();
+    }
     if (verb == "peers") {
         auto peers = discovery_.list_peers();
         std::ostringstream oss;

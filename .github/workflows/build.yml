@@ -1,4 +1,4 @@
-name: Build & Test StarNet
+name: Build, Test & Package StarNet
 
 on:
   push:
@@ -7,39 +7,62 @@ on:
     branches: [ main ]
 
 jobs:
-  build-windows-msvc:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure CMake (MSVC x64)
-        run: cmake -B build -A x64
-      - name: Build Release
-        run: cmake --build build --config Release
-      - name: Run Unit & Integration Tests
-        run: ctest --test-dir build -C Release --output-on-failure
-      - name: Upload Windows Binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: starnet-win64-msvc
-          path: |
-            build/Release/starnetd.exe
-            build/Release/starnet.exe
-            build/Release/starnet_ws2_shim.dll
-            scripts/install-starnet.ps1
-            scripts/uninstall-starnet.ps1
-
-  build-linux-and-mingw:
+  build-linux-and-cross-windows:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install MinGW-w64
-        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 ninja-build
+      - name: Install MinGW-w64 (x64 & i686) and Ninja
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 g++-mingw-w64-i686 ninja-build
       - name: Build & Test Linux Native
         run: |
           cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux
           ctest --test-dir build-linux --output-on-failure
-      - name: Cross-Compile Windows x64 (MinGW-w64)
+      - name: Cross-Compile x64, 32-bit x86, and Windows XP SP3 + Verify XP Imports
+        run: bash installer/stage-all.sh
+      - name: Upload Cross-Compiled dist/ Staging Tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: starnet-dist-all-arches
+          path: dist/
+
+  build-windows-msvc-and-installer:
+    needs: build-linux-and-cross-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Cross-Compiled XP SP3 Binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: starnet-dist-all-arches
+          path: dist/
+      - name: Build & Test Windows x64 (MSVC)
         run: |
-          cmake -B build-win64 -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-win64
+          cmake -B build-x64 -A x64
+          cmake --build build-x64 --config Release
+          ctest --test-dir build-x64 -C Release --output-on-failure
+      - name: Build & Test Windows 32-bit x86 (MSVC)
+        run: |
+          cmake -B build-x86 -A Win32
+          cmake --build build-x86 --config Release
+          ctest --test-dir build-x86 -C Release --output-on-failure
+      - name: Stage MSVC x64 & x86 Binaries into dist/
+        shell: pwsh
+        run: |
+          foreach ($f in @("starnetd.exe", "starnet.exe", "starnet_tray.exe", "starnet_ws2_shim.dll")) {
+            Copy-Item -Force "build-x64\Release\$f" "dist\win64\$f"
+            Copy-Item -Force "build-x86\Release\$f" "dist\win32\$f"
+          }
+      - name: Build Unified Inno Setup Installer (x64 + 32-bit + XP)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y }
+          & $iscc /DDistDir=..\dist installer\StarNetSetup.iss
+      - name: Upload Unified Windows Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarNet-Unified-Installer
+          path: |
+            Output\StarNet-Setup-*.exe
+            dist\

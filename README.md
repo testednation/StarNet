@@ -1,106 +1,74 @@
 # StarNet
 
-**StarNet** is a native C/C++ (C17/C++20) drop-in replacement for the Windows networking, Internet Connection Sharing (ICS), Network Discovery, File Sharing, and Peripheral Sharing stack designed so shared devices work **automatically** with zero manual configuration.
+**StarNet** is a native C/C++ (C17/C++20) drop-in replacement for the Windows networking, Internet Connection Sharing (ICS), Network Discovery, File Sharing, and Peripheral Sharing stack designed so shared devices work **automatically** across **Windows XP SP3, Vista, 7, 8, 10, and 11 (32-bit & 64-bit)**.
 
 ---
 
-## Why StarNet?
-
-Stock Windows networking splits sharing across fragile, legacy subsystems (`SharedAccess` ICS, NetBIOS/Function Discovery, SMB guest authentication blocks, and manual port/printer/COM configuration) that break frequently on Windows 10/11 when adapters hot-plug or subnets change.
-
-**StarNet** replaces that entire control & sharing stack with a single self-contained native Windows service (`starnetd.exe`), CLI (`starnet.exe`), and pure-C Winsock2 drop-in shim (`starnet_ws2_shim.dll`):
+## Features
 
 ### 1. Automatic Internet Connection Sharing (ICS / NAT / DHCP / DNS)
-- **Zero-config topology detection**: Automatically detects the active WAN upstream adapter (lowest-metric default gateway via `GetAdaptersAddresses` / `GetIpForwardTable`) and automatically shares internet to any secondary active Ethernet, Wi-Fi, or USB RNDIS adapter on hot-plug (`NotifyIpInterfaceChange`).
-- **Native Windows Kernel NAT (`WinNAT`) + IP Forwarding**: Stops conflicting legacy `SharedAccess`, enables `IPEnableRouter`, assigns the LAN gateway IP (`192.168.137.1/24`), opens Windows Firewall rules, and creates a kernel `NetNat` rule automatically.
-- **Built-in RFC 2131 DHCPv4 Server**: Handles `DISCOVER`/`OFFER`/`REQUEST`/`ACK`/`NAK`/`RELEASE`/`INFORM`, static reservations, and automatic lease-to-DNS registration.
-- **Built-in RFC 1035 DNS Forwarder**: Resolves local `*.starnet` and `*.local` LAN hostnames authoritatively and forwards external queries to upstream DNS (`1.1.1.1`, `8.8.8.8`) with TTL caching.
-- **User-Space NAT Session Table**: Tracks 5-tuple outbound/inbound flow translations with idle expiration.
+- **Zero-config topology detection**: Automatically selects the active WAN upstream adapter and shares internet to secondary active Ethernet, Wi-Fi, and USB RNDIS adapters on startup and hot-plug (`NotifyIpInterfaceChange` on Vista+, `NotifyAddrChange` on Windows XP).
+- **OS-Native Kernel NAT & Forwarding**: Enables `IPEnableRouter`, stops conflicting legacy `SharedAccess`, assigns the LAN gateway IP (`192.168.137.1/24`), opens firewall ports (`netsh advfirewall` on Vista+, `netsh firewall` on XP SP2/SP3), and configures `WinNAT` (`New-NetNat` on Win10/11) or `netsh routing ip nat` (XP/2003).
+- **Built-in RFC 2131 DHCPv4 Server & RFC 1035 DNS Forwarder**: Hands out LAN leases and registers every client automatically as `<hostname>.starnet` / `<hostname>.local`.
 
-### 2. Zero-Config Peer Discovery & File Sharing
-- **Automatic LAN Discovery**: Dual StarNet UDP broadcast/multicast beacons (`UDP 47890` / `239.255.47.89`) plus a built-in **RFC 6762 mDNS responder** (`UDP 5353` / `224.0.0.251`) that automatically registers discovered peers into local DNS (`<peer>.starnet`).
-- **Zero-Config HTTP/1.1 + WebDAV File Sharing (`TCP 47891`)**: Replaces broken Windows SMB guest/credential prompts with a native multi-threaded HTTP/WebDAV server (`OPTIONS`, `PROPFIND`, `GET`, `PUT`, `MKCOL`, `DELETE`) with strict path-traversal containment. Mount natively in Windows Explorer (`\\<peer>.starnet@47891\Public`) or browse from any phone/macOS/Linux browser.
+### 2. Native Win32 Drag-and-Drop Device Flyout (`starnet_tray.exe`)
+- Lives in the Windows notification area with a click-to-open floating **Nearby Devices Flyout** above the taskbar (pure native Win32 GDI — works on **Windows XP SP3 through Windows 11**, 32-bit & 64-bit).
+- **Drag & drop files or entire folders** from Windows Explorer directly onto any discovered device card in the flyout to send them immediately over zero-config HTTP/WebDAV `PUT` with a live transfer progress bar and balloon notifications.
+- One-click **Open** (browse peer shares), **Send** (multi-file picker), **Refresh**, and **Reconcile**.
 
-### 3. Automatic Peripheral & Hardware Sharing
-- **Printers**: Automatically enumerates local Windows printers (`EnumPrintersW`) and accepts both StarNet multiplexer print jobs (`TCP 47892`) and standard **JetDirect / AppSocket raw printing (`TCP 9100`)** streamed directly into the Windows Print Spooler (`WritePrinter`).
-- **Serial / COM Ports**: Automatically enumerates `COM` ports (`HARDWARE\DEVICEMAP\SERIALCOMM` / `/dev/ttyUSB*`, `/dev/ttyACM*`) and bridges them bidirectionally over TCP (`ATTACH_SERIAL`).
-- **USB Devices**: Automatically enumerates attached USB devices (`SetupDiGetClassDevsW` on Windows / `/sys/bus/usb/devices` on Linux) and advertises VID/PID/instance metadata across the LAN.
+### 3. Zero-Config Peer Discovery & File Sharing
+- Dual StarNet UDP broadcast/multicast beacons (`UDP 47890` / `239.255.47.89`) + built-in **RFC 6762 mDNS responder** (`UDP 5353` / `224.0.0.251`).
+- Native **HTTP/1.1 + WebDAV server (`TCP 47891`)** with strict path-traversal containment — works cleanly with Windows Explorer, browsers, and the StarNet Flyout without SMB credential errors.
 
-### 4. Pure-C Drop-In Winsock2 Networking Shim (`starnet_ws2_shim.dll`)
-- Exposes `starnet_getaddrinfo`, `starnet_freeaddrinfo`, `starnet_shim_resolve_ipv4`, and in-process peer overrides so C/C++ Windows apps transparently resolve `*.starnet` and `*.local` devices via StarNet before falling back to OS DNS.
+### 4. Automatic Peripheral & Hardware Sharing
+- **Printers**: Enumerates local printers (`EnumPrintersW`), serves the StarNet peripheral multiplexer (`TCP 47892`) and a standard **JetDirect raw print gateway (`TCP 9100`)** directly into the Windows Print Spooler (`WritePrinter`).
+- **Serial / COM Ports**: Enumerates `COM` ports (`HARDWARE\DEVICEMAP\SERIALCOMM`) and bridges them bidirectionally over TCP.
+- **USB Devices**: Enumerates attached USB devices (`SetupDiGetClassDevsW` / sysfs) and advertises VID/PID metadata.
 
----
+### 5. Pure-C Drop-In Winsock2 Networking Shim (`starnet_ws2_shim.dll`)
+- Exposes `starnet_getaddrinfo`, `starnet_freeaddrinfo`, and `starnet_shim_resolve_ipv4` using XP-safe pure-C IPv4 parsing/formatting (zero Vista+ `inet_pton`/`inet_ntop` dependencies).
 
-## Architecture
-
-```text
-+------------------------------------------------------------------------+
-|                          starnetd.exe (ServiceHost)                    |
-|   Windows SCM Service / Console Daemon  <-- Named Pipe --> starnet.exe |
-+-------------------+--------------------+--------------------+----------+
-| Auto ICS / NAT    | Zero-Config Peer   | Peripheral Engine  | C Shim   |
-| - NatIcsEngine    | - DiscoveryEngine  | - Printers (Spool) | - DLL    |
-| - DhcpServer :67  |   (Beacon + mDNS)  | - Raw Print :9100  |   ABI    |
-| - DnsForwarder:53 | - FileShare :47891 | - Serial/COM TCP   |          |
-| - WinNAT / IP Fwd |   (HTTP + WebDAV)  | - USB Catalog:47892|          |
-+-------------------+--------------------+--------------------+----------+
-|                 Platform Network HAL (Win32 / POSIX)                   |
-|   iphlpapi | netioapi | WinNAT | advapi32 | setupapi | winspool | ws2  |
-+------------------------------------------------------------------------+
-```
+### 6. Dedicated Windows XP SP3 Build & Unified Inno Setup Installer
+- **`winxp` (i686, PE Subsystem 5.01, `_WIN32_WINNT=0x0501`)**: Uses `xp_compat.c` (wrap-safe `GetTickCount64` IAT fallback), pure-C IPv4 parsing, Win32 `FindFirstFileW`/`CreateDirectoryW` file-share backend, `AddIPAddress`, `NotifyAddrChange`, and `netsh firewall`. Verified to have **zero Vista+ imports** in the PE Import Address Table.
+- **Unified Installer (`installer/StarNetSetup.iss`)**: Single installer bundling **64-bit (`win64`)**, **32-bit (`win32`)**, and **Windows XP SP3 (`winxp`)** builds, automatically selecting the right binaries at install time.
 
 ---
 
 ## Building
 
-### Windows (MSVC / Visual Studio 2022+)
-```powershell
-cmake -B build -A x64
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-```
-
-### Cross-Compile Windows x64 from Linux (MinGW-w64)
+### Build All Windows Targets (x64 + 32-bit x86 + Windows XP SP3) & Verify XP Imports
 ```bash
-cmake -B build-win64 -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake -DCMAKE_BUILD_TYPE=Release
-cmake --build build-win64
+bash installer/stage-all.sh
 ```
-Produces standalone static Windows x64 binaries: `build-win64/starnetd.exe`, `build-win64/starnet.exe`, and `build-win64/starnet_ws2_shim.dll`.
+This builds and stages:
+- `dist/win64/` — 64-bit Windows Vista/7/10/11 (`starnetd.exe`, `starnet.exe`, `starnet_tray.exe`, `starnet_ws2_shim.dll`)
+- `dist/win32/` — 32-bit Windows Vista/7/10/11
+- `dist/winxp/` — 32-bit Windows XP SP3 / Server 2003 (PE Subsystem 5.01, verified zero Vista+ imports)
 
-### Linux Native (Portable Mode + Full Test Suite)
+### Build Unified Inno Setup Installer (on Windows with Inno Setup)
+```powershell
+iscc /DDistDir=..\dist installer\StarNetSetup.iss
+```
+Outputs `Output\StarNet-Setup-1.0.0-Unified.exe`.
+
+### Build Native MSVC (x64 or 32-bit Win32)
+```powershell
+# 64-bit
+cmake -B build-x64 -A x64
+cmake --build build-x64 --config Release
+ctest --test-dir build-x64 -C Release --output-on-failure
+
+# 32-bit
+cmake -B build-x86 -A Win32
+cmake --build build-x86 --config Release
+ctest --test-dir build-x86 -C Release --output-on-failure
+```
+
+### Build & Test on Linux
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
-```
-
----
-
-## Installing on Windows
-
-Run PowerShell **as Administrator**:
-```powershell
-.\scripts\install-starnet.ps1 -BinDir .\build\Release
-```
-Or run interactively without installing a service:
-```powershell
-.\starnetd.exe --console
-```
-
-## CLI Quick Reference
-
-```text
-starnet doctor                           # Inspect adapters & planned auto-ICS topology
-starnet status                           # Live status of ICS, DHCP, DNS, peers, shares, devices
-starnet peers                            # Auto-discovered LAN peers
-starnet leases                           # Active DHCP client leases
-starnet dns                              # Local *.starnet / *.local DNS records
-starnet shares                           # List exported folders
-starnet share-add Media D:\Media ro      # Export a folder live
-starnet devices                          # List shared printers, COM ports, and USB devices
-starnet remote-devices 192.168.137.1     # Query a peer's exported peripherals
-starnet print 192.168.137.1 printer:0 doc.prn
-starnet reconcile                        # Re-scan hot-plugged adapters & peripherals
 ```
 
 ## License

@@ -11,7 +11,7 @@ Write-Host "[StarNet] Installing StarNet Networking & Automatic Device Sharing S
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path "$env:PUBLIC\StarNetShare" | Out-Null
 
-foreach ($file in @("starnetd.exe", "starnet.exe", "starnet_ws2_shim.dll")) {
+foreach ($file in @("starnetd.exe", "starnet.exe", "starnet_tray.exe", "starnet_ws2_shim.dll")) {
     $src = Join-Path $BinDir $file
     if (-not (Test-Path $src)) {
         $src = Join-Path "." $file
