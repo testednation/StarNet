@@ -1,0 +1,11 @@
+build/
+build-win64/
+out/
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+*.pdb
+*.ilk
+CMakeUserPresets.json

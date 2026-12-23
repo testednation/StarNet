@@ -1,0 +1,45 @@
+name: Build & Test StarNet
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake (MSVC x64)
+        run: cmake -B build -A x64
+      - name: Build Release
+        run: cmake --build build --config Release
+      - name: Run Unit & Integration Tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Upload Windows Binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: starnet-win64-msvc
+          path: |
+            build/Release/starnetd.exe
+            build/Release/starnet.exe
+            build/Release/starnet_ws2_shim.dll
+            scripts/install-starnet.ps1
+            scripts/uninstall-starnet.ps1
+
+  build-linux-and-mingw:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 ninja-build
+      - name: Build & Test Linux Native
+        run: |
+          cmake -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux
+          ctest --test-dir build-linux --output-on-failure
+      - name: Cross-Compile Windows x64 (MinGW-w64)
+        run: |
+          cmake -B build-win64 -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win64
