@@ -314,6 +314,16 @@ std::vector<std::string> FileShareEngine::share_names() const {
     return out;
 }
 
+std::string FileShareEngine::get_clipboard() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return clipboard_text_;
+}
+
+void FileShareEngine::set_clipboard(const std::string& text) {
+    std::lock_guard<std::mutex> lk(mu_);
+    clipboard_text_ = text;
+}
+
 std::optional<std::string> FileShareEngine::resolve_safe_path(const std::string& share_name,
                                                               const std::string& rel_path,
                                                               bool& out_read_only) const {
@@ -428,6 +438,21 @@ void FileShareEngine::handle_client(UniqueSocket client) {
         return;
     }
 
+    // Zero-config LAN Shared Clipboard endpoint
+    if (url_path == "/__starnet/clipboard") {
+        if (method == "GET") {
+            send_http_response(client.get(), 200, "OK", "text/plain; charset=utf-8", get_clipboard());
+            return;
+        }
+        if (method == "PUT" || method == "POST") {
+            set_clipboard(body);
+            send_http_response(client.get(), 200, "OK", "text/plain", "Clipboard updated\n");
+            return;
+        }
+        send_http_response(client.get(), 405, "Method Not Allowed", "text/plain", "Use GET or PUT\n");
+        return;
+    }
+
     if (url_path.empty() || url_path == "/") {
         auto shares = list_shares();
         if (method == "PROPFIND") {
@@ -507,16 +532,34 @@ void FileShareEngine::handle_client(UniqueSocket client) {
                                method == "HEAD" ? "" : html.str());
             return;
         }
-        std::ifstream f(target_str, std::ios::binary);
+        std::ifstream f(target_str, std::ios::binary | std::ios::ate);
         if (!f.is_open()) {
             send_http_response(client.get(), 403, "Forbidden", "text/plain", "Cannot open file\n");
             return;
         }
-        std::ostringstream buf;
-        buf << f.rdbuf();
-        std::string data = buf.str();
-        send_http_response(client.get(), 200, "OK", "application/octet-stream",
-                           method == "HEAD" ? "" : data);
+        std::streamoff fsize = f.tellg();
+        if (fsize < 0) fsize = 0;
+        f.seekg(0, std::ios::beg);
+
+        std::ostringstream hdr;
+        hdr << "HTTP/1.1 200 OK\r\n"
+            << "Server: StarNet/" << STARNET_VERSION_STR << "\r\n"
+            << "Content-Type: application/octet-stream\r\n"
+            << "Content-Length: " << static_cast<uint64_t>(fsize) << "\r\n"
+            << "DAV: 1, 2\r\n"
+            << "Connection: close\r\n\r\n";
+        std::string hstr = hdr.str();
+        if (!send_all(client.get(), hstr.data(), hstr.size())) return;
+
+        if (method != "HEAD") {
+            char stream_buf[65536];
+            while (f.good()) {
+                f.read(stream_buf, sizeof(stream_buf));
+                std::streamsize n = f.gcount();
+                if (n <= 0) break;
+                if (!send_all(client.get(), stream_buf, static_cast<size_t>(n))) break;
+            }
+        }
         return;
     }
 

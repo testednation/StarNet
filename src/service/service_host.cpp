@@ -58,12 +58,20 @@ bool ServiceHost::start(const Config& cfg) {
     // 1. Start Automatic ICS / NAT / DHCP / DNS
     ics_->start(cfg_);
 
-    // 2. Start Zero-Config File & Folder Sharing (HTTP/WebDAV)
+    // 2. Start Zero-Config File & Folder Sharing (HTTP/WebDAV + native SMB2)
     if (cfg_.enable_file_sharing) {
         file_share_.start(cfg_.file_share_port, cfg_.shares);
     }
+    if (cfg_.enable_smb2) {
+        smb2_.start(cfg_.smb2_port, file_share_.list_shares());
+    }
 
-    // 3. Start Automatic Peripheral Sharing (Printers, Serial/COM, USB)
+    // 3. Start Built-In Gateway Proxy (HTTP CONNECT / SOCKS5)
+    if (cfg_.enable_gateway_proxy) {
+        port_forwarder_.start_gateway_proxy(cfg_.gateway_proxy_port);
+    }
+
+    // 4. Start Automatic Peripheral Sharing (Printers, Serial/COM, USB)
     if (cfg_.enable_peripheral_sharing) {
         PeripheralConfig pcfg;
         pcfg.mux_port = cfg_.peripheral_port;
@@ -74,7 +82,7 @@ bool ServiceHost::start(const Config& cfg) {
         peripherals_.start(pcfg);
     }
 
-    // 4. Start Zero-Config Discovery (UDP Beacon + mDNS) and wire peers -> DNS
+    // 5. Start Zero-Config Discovery (UDP Beacon + mDNS) and wire peers -> DNS
     if (cfg_.enable_discovery) {
         DiscoveryConfig dcfg;
         dcfg.node_name = cfg_.node_name;
@@ -96,7 +104,26 @@ bool ServiceHost::start(const Config& cfg) {
         discovery_.start();
     }
 
-    // 5. Start Local IPC Control Server
+    // 6. Start 1:1 Windows LAN Protocol Responders (NBNS 137, LLMNR 5355, WS-Discovery 3702, SSDP 1900)
+    if (cfg_.enable_win_protocols) {
+        auto topo = ics_->current_topology();
+        uint32_t adv_ip = (topo.wan && topo.wan->ipv4_addr != 0) ? topo.wan->ipv4_addr : topo.gateway_ip;
+        WindowsNetProtoConfig wcfg;
+        wcfg.hostname = cfg_.node_name;
+        wcfg.workgroup = cfg_.workgroup;
+        wcfg.advertise_ipv4 = adv_ip;
+        wcfg.http_port = file_share_.bound_port() ? file_share_.bound_port() : cfg_.file_share_port;
+        wcfg.nbns_port = cfg_.nbns_port;
+        wcfg.llmnr_port = cfg_.llmnr_port;
+        wcfg.wsd_port = cfg_.wsd_port;
+        wcfg.ssdp_port = cfg_.ssdp_port;
+        win_protocols_.configure(wcfg, [this](const std::string& name) {
+            return dns_.resolve_local(name);
+        });
+        win_protocols_.start();
+    }
+
+    // 7. Start Local IPC Control Server
     if (!cfg_.ipc_endpoint.empty()) {
         ipc_.start(cfg_.ipc_endpoint, [this](const std::string& cmd) {
             return handle_control_command(cmd);
@@ -112,8 +139,11 @@ void ServiceHost::stop() {
     if (!running_.exchange(false)) return;
     log_info("StarNet", "Shutting down StarNet subsystems...");
     ipc_.stop();
+    win_protocols_.stop();
     discovery_.stop();
     peripherals_.stop();
+    port_forwarder_.stop_all();
+    smb2_.stop();
     file_share_.stop();
     ics_->stop();
     SocketRuntime::shutdown();
@@ -125,10 +155,11 @@ std::string ServiceHost::format_status_report() const {
     auto leases = dhcp_.list_leases();
     auto shares = file_share_.list_shares();
     auto devs = peripherals_.list_devices();
+    auto fwds = port_forwarder_.list_rules();
 
     std::ostringstream oss;
     oss << "StarNet v" << STARNET_VERSION_STR << " Status\n"
-        << "  Node:        " << cfg_.node_name << "." << cfg_.domain << "\n"
+        << "  Node:        " << cfg_.node_name << "." << cfg_.domain << " (" << cfg_.workgroup << ")\n"
         << "  Elevated:    " << (hal_->is_elevated() ? "yes" : "no") << "\n"
         << "  WAN Adapter: " << (topo.wan ? (topo.wan->friendly_name + " (" + format_ipv4(topo.wan->ipv4_addr) + ")") : "none") << "\n"
         << "  Shared LANs: " << topo.lan_shared.size() << "\n";
@@ -139,10 +170,14 @@ std::string ServiceHost::format_status_report() const {
         << "  DHCP Server: " << (dhcp_.is_running() ? ("listening UDP:" + std::to_string(dhcp_.bound_port())) : "stopped")
         << " (" << leases.size() << " active lease(s))\n"
         << "  DNS Proxy:   " << (dns_.is_running() ? ("listening UDP:" + std::to_string(dns_.bound_port())) : "stopped") << "\n"
+        << "  WinNetProto: " << (win_protocols_.is_running() ? "active (NBNS/LLMNR/WSD/SSDP)" : "stopped") << "\n"
         << "  Discovery:   " << (discovery_.is_running() ? ("listening UDP:" + std::to_string(discovery_.bound_port())) : "stopped")
         << " (" << peers.size() << " peer(s))\n"
         << "  File Share:  " << (file_share_.is_running() ? ("listening TCP:" + std::to_string(file_share_.bound_port())) : "stopped")
         << " (" << shares.size() << " share(s))\n"
+        << "  SMB2 Server: " << (smb2_.is_running() ? ("listening TCP:" + std::to_string(smb2_.bound_port())) : "stopped") << "\n"
+        << "  Proxy/Fwd:   " << (port_forwarder_.is_proxy_running() ? ("proxy TCP:" + std::to_string(port_forwarder_.proxy_bound_port())) : "proxy stopped")
+        << " (" << fwds.size() << " forward rule(s))\n"
         << "  Peripherals: " << (peripherals_.is_running() ? ("listening TCP:" + std::to_string(peripherals_.bound_mux_port())) : "stopped")
         << " (" << devs.size() << " device(s), raw-print TCP:" << peripherals_.bound_raw_print_port() << ")\n";
     return oss.str();
@@ -202,10 +237,47 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
         if (name.empty() || path.empty()) return "ERR usage: share-add <name> <path> [ro|rw]\n";
         ShareFolderConfig s{name, path, (mode == "ro")};
         if (file_share_.add_share(s)) {
+            smb2_.add_share(s);
             sync_discovery_advertisement();
             return "OK added share '" + name + "'\n";
         }
         return "ERR failed to add share\n";
+    }
+    if (verb == "portfwd-list") {
+        auto rules = port_forwarder_.list_rules();
+        if (rules.empty()) return "No active port-forwarding rules.\n";
+        std::ostringstream oss;
+        for (const auto& r : rules) {
+            oss << r.id << "  bytes=" << r.bytes_forwarded << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "portfwd-add") {
+        std::string proto, tip;
+        uint16_t lp = 0, tp = 0;
+        if (!(iss >> proto >> lp >> tip >> tp)) {
+            return "ERR usage: portfwd-add <tcp|udp> <listen_port> <target_ip> <target_port>\n";
+        }
+        uint16_t bound = 0;
+        if (port_forwarder_.add_rule(proto, lp, tip, tp, &bound)) {
+            return "OK forwarding " + proto + ":" + std::to_string(bound) + " -> " + tip + ":" + std::to_string(tp) + "\n";
+        }
+        return "ERR failed to bind port forward rule\n";
+    }
+    if (verb == "portfwd-del") {
+        std::string id;
+        iss >> id;
+        return port_forwarder_.remove_rule(id) ? "OK removed rule\n" : "ERR rule not found\n";
+    }
+    if (verb == "clipboard-get") {
+        return file_share_.get_clipboard() + "\n";
+    }
+    if (verb == "clipboard-set") {
+        std::string rest;
+        std::getline(iss, rest);
+        if (!rest.empty() && rest.front() == ' ') rest.erase(rest.begin());
+        file_share_.set_clipboard(rest);
+        return "OK clipboard updated (" + std::to_string(rest.size()) + " bytes)\n";
     }
     if (verb == "devices") {
         auto devs = peripherals_.list_devices();
@@ -227,7 +299,9 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
         return oss.str().empty() ? "No local DNS records.\n" : oss.str();
     }
     if (verb == "reconcile") {
-        ics_->reconcile();
+        auto topo = ics_->reconcile();
+        uint32_t adv_ip = (topo.wan && topo.wan->ipv4_addr != 0) ? topo.wan->ipv4_addr : topo.gateway_ip;
+        win_protocols_.update_ip(adv_ip);
         peripherals_.refresh_devices();
         sync_discovery_advertisement();
         return "OK topology and peripherals reconciled.\n";

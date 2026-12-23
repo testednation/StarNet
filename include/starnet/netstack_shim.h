@@ -39,12 +39,23 @@ STARNET_API void starnet_shim_clear_hosts(void);
 /* Resolve a hostname via in-process cache -> local StarNet DNS -> OS getaddrinfo */
 STARNET_API int starnet_shim_resolve_ipv4(const char* hostname, uint32_t* out_ipv4_host_order);
 
-/* Drop-in getaddrinfo replacement that honors StarNet peer resolution first */
+/* Drop-in getaddrinfo / getnameinfo / connect replacements honoring StarNet peer resolution first */
 STARNET_API int starnet_getaddrinfo(const char* node, const char* service,
                                     const struct addrinfo* hints,
                                     struct addrinfo** res);
 
 STARNET_API void starnet_freeaddrinfo(struct addrinfo* res);
+
+STARNET_API int starnet_getnameinfo(const struct sockaddr* sa, int salen,
+                                    char* host, size_t hostlen,
+                                    char* serv, size_t servlen, int flags);
+
+/* Resolve host via StarNet stack and return a connected TCP socket (or -1 / INVALID_SOCKET) */
+#ifdef _WIN32
+STARNET_API SOCKET starnet_connect_host(const char* hostname, uint16_t port);
+#else
+STARNET_API int starnet_connect_host(const char* hostname, uint16_t port);
+#endif
 
 #ifdef __cplusplus
 }

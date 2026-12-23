@@ -127,6 +127,12 @@ Config Config::load_from_file(const std::string& path) {
         else if (key == "peer_timeout_ms") cfg.peer_timeout_ms = static_cast<uint32_t>(std::stoul(val));
         else if (key == "enable_file_sharing") cfg.enable_file_sharing = parse_bool(val);
         else if (key == "file_share_port") cfg.file_share_port = static_cast<uint16_t>(std::stoul(val));
+        else if (key == "enable_smb2") cfg.enable_smb2 = parse_bool(val);
+        else if (key == "smb2_port") cfg.smb2_port = static_cast<uint16_t>(std::stoul(val));
+        else if (key == "workgroup") cfg.workgroup = val;
+        else if (key == "enable_gateway_proxy") cfg.enable_gateway_proxy = parse_bool(val);
+        else if (key == "gateway_proxy_port") cfg.gateway_proxy_port = static_cast<uint16_t>(std::stoul(val));
+        else if (key == "enable_win_protocols") cfg.enable_win_protocols = parse_bool(val);
         else if (key == "enable_peripheral_sharing") cfg.enable_peripheral_sharing = parse_bool(val);
         else if (key == "peripheral_port") cfg.peripheral_port = static_cast<uint16_t>(std::stoul(val));
         else if (key == "raw_print_port") cfg.raw_print_port = static_cast<uint16_t>(std::stoul(val));

@@ -9,6 +9,9 @@
 #include "starnet/nat_ics_engine.hpp"
 #include "starnet/net_hal.hpp"
 #include "starnet/peripheral_engine.hpp"
+#include "starnet/port_forwarder.hpp"
+#include "starnet/smb2_server.hpp"
+#include "starnet/windows_net_protocols.hpp"
 
 #include <atomic>
 #include <memory>
@@ -34,11 +37,13 @@ public:
     DnsForwarder& dns() { return dns_; }
     NatIcsEngine& ics() { return *ics_; }
     DiscoveryEngine& discovery() { return discovery_; }
+    WindowsNetProtocols& win_protocols() { return win_protocols_; }
+    PortForwarder& port_forwarder() { return port_forwarder_; }
     FileShareEngine& file_share() { return file_share_; }
+    Smb2Server& smb2() { return smb2_; }
     PeripheralEngine& peripherals() { return peripherals_; }
 
 #ifdef _WIN32
-    // Windows Service Control Manager (SCM) helpers
     static bool install_windows_service(const std::string& exe_path, const std::string& config_path);
     static bool uninstall_windows_service();
     static bool start_windows_service();
@@ -56,7 +61,10 @@ private:
     DnsForwarder dns_;
     std::unique_ptr<NatIcsEngine> ics_;
     DiscoveryEngine discovery_;
+    WindowsNetProtocols win_protocols_;
+    PortForwarder port_forwarder_;
     FileShareEngine file_share_;
+    Smb2Server smb2_;
     PeripheralEngine peripherals_;
     IpcServer ipc_;
     std::atomic<bool> running_{false};

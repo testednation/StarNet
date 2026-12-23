@@ -41,10 +41,22 @@ struct Config {
     uint32_t discovery_interval_ms = 2000;
     uint32_t peer_timeout_ms = 12000;
 
-    // Automatic File & Peer Sharing
+    // Automatic File & Peer Sharing (HTTP/WebDAV + native SMB2)
     bool enable_file_sharing = true;
     uint16_t file_share_port = 47891;
+    bool enable_smb2 = true;
+    uint16_t smb2_port = 4450;
     std::vector<ShareFolderConfig> shares;
+
+    // Built-in Gateway Proxy (HTTP CONNECT / SOCKS5) & Windows LAN protocols (NBNS/LLMNR/WSD/SSDP)
+    std::string workgroup = "WORKGROUP";
+    bool enable_gateway_proxy = true;
+    uint16_t gateway_proxy_port = 47893;
+    bool enable_win_protocols = true;
+    uint16_t nbns_port = 137;
+    uint16_t llmnr_port = 5355;
+    uint16_t wsd_port = 3702;
+    uint16_t ssdp_port = 1900;
 
     // Automatic Peripheral & Hardware Sharing (Printers, Serial/COM, USB)
     bool enable_peripheral_sharing = true;

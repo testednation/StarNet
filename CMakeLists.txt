@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StarNet VERSION 1.0.0 LANGUAGES C CXX)
+project(StarNet VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -58,8 +58,11 @@ set(STARNET_CORE_SOURCES
     src/ics/dhcp_server.cpp
     src/ics/dns_forwarder.cpp
     src/ics/nat_ics_engine.cpp
+    src/ics/port_forwarder.cpp
     src/discovery/discovery_engine.cpp
+    src/discovery/windows_net_protocols.cpp
     src/sharing/file_share_engine.cpp
+    src/sharing/smb2_server.cpp
     src/sharing/peripheral_engine.cpp
     src/service/ipc_control.cpp
     src/service/service_host.cpp
@@ -121,7 +124,7 @@ add_executable(starnet
     ${STARNET_XP_COMPAT_OBJS}
     ${STARNET_WIN_RESOURCES}
 )
-target_link_libraries(starnet PRIVATE starnet_core)
+target_link_libraries(starnet PRIVATE starnet_core starnet_ws2_shim)
 
 # Native Win32 System Tray + Drag-and-Drop Device Flyout GUI
 if(WIN32)

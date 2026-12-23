@@ -33,6 +33,10 @@ public:
     std::vector<ShareFolderConfig> list_shares() const;
     std::vector<std::string> share_names() const;
 
+    // Zero-config LAN shared clipboard (exposed at GET/PUT /__starnet/clipboard)
+    std::string get_clipboard() const;
+    void set_clipboard(const std::string& text);
+
 private:
     void accept_loop();
     void handle_client(UniqueSocket client);
@@ -43,6 +47,7 @@ private:
 
     mutable std::mutex mu_;
     std::unordered_map<std::string, ShareFolderConfig> shares_;
+    std::string clipboard_text_;
 
     UniqueSocket listener_;
     std::atomic<bool> running_{false};

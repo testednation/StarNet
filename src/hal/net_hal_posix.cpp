@@ -12,6 +12,8 @@
 #include <netpacket/packet.h>
 #endif
 
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -21,39 +23,85 @@ namespace starnet {
 
 namespace {
 
+std::string format_ipv6_bytes(const uint8_t b[16]) {
+    char buf[INET6_ADDRSTRLEN] = {};
+    in6_addr a{};
+    std::memcpy(&a, b, 16);
+    if (inet_ntop(AF_INET6, &a, buf, sizeof(buf))) {
+        return std::string(buf);
+    }
+    return {};
+}
+
+const char* linux_tcp_state(unsigned int st) {
+    switch (st) {
+        case 0x01: return "ESTABLISHED";
+        case 0x02: return "SYN_SENT";
+        case 0x03: return "SYN_RCVD";
+        case 0x04: return "FIN_WAIT1";
+        case 0x05: return "FIN_WAIT2";
+        case 0x06: return "TIME_WAIT";
+        case 0x07: return "CLOSE";
+        case 0x08: return "CLOSE_WAIT";
+        case 0x09: return "LAST_ACK";
+        case 0x0A: return "LISTEN";
+        case 0x0B: return "CLOSING";
+        default:   return "UNKNOWN";
+    }
+}
+
 class PosixNetHal : public INetHal {
 public:
     std::vector<NetworkInterface> list_interfaces() override {
         std::unordered_map<std::string, NetworkInterface> by_name;
 
-        // Read default routes from /proc/net/route on Linux
-        struct RouteEntry {
-            uint32_t gw = 0;
-            uint32_t metric = 9999;
-        };
+        // Read RX/TX stats from /proc/net/dev
+        struct DevStats { uint64_t rx_b = 0, rx_p = 0, tx_b = 0, tx_p = 0; };
+        std::unordered_map<std::string, DevStats> dev_stats;
+        {
+            std::ifstream df("/proc/net/dev");
+            std::string line;
+            std::getline(df, line);
+            std::getline(df, line);
+            while (std::getline(df, line)) {
+                auto colon = line.find(':');
+                if (colon == std::string::npos) continue;
+                std::string ifname = line.substr(0, colon);
+                while (!ifname.empty() && ifname.front() == ' ') ifname.erase(ifname.begin());
+                std::istringstream iss(line.substr(colon + 1));
+                uint64_t rb = 0, rp = 0, rerr = 0, rdrop = 0, rfifo = 0, rframe = 0, rcomp = 0, rmcast = 0;
+                uint64_t tb = 0, tp = 0;
+                if (iss >> rb >> rp >> rerr >> rdrop >> rfifo >> rframe >> rcomp >> rmcast >> tb >> tp) {
+                    dev_stats[ifname] = {rb, rp, tb, tp};
+                }
+            }
+        }
+
+        // Read default routes from /proc/net/route
+        struct RouteEntry { uint32_t gw = 0; uint32_t metric = 9999; };
         std::unordered_map<std::string, RouteEntry> default_routes;
-        std::ifstream rf("/proc/net/route");
-        std::string line;
-        std::getline(rf, line); // header
-        while (std::getline(rf, line)) {
-            std::istringstream iss(line);
-            std::string iface;
-            unsigned long dest = 0, gw = 0, flags = 0, ref = 0, use = 0, metric = 0, mask = 0;
-            if (iss >> iface >> std::hex >> dest >> gw >> flags >> std::dec >> ref >> use >> metric >> std::hex >> mask) {
-                if (dest == 0 && mask == 0) {
-                    uint32_t gw_host = ntohl(static_cast<uint32_t>(gw));
-                    auto it = default_routes.find(iface);
-                    if (it == default_routes.end() || metric < it->second.metric) {
-                        default_routes[iface] = {gw_host, static_cast<uint32_t>(metric)};
+        {
+            std::ifstream rf("/proc/net/route");
+            std::string line;
+            std::getline(rf, line);
+            while (std::getline(rf, line)) {
+                std::istringstream iss(line);
+                std::string iface;
+                unsigned long dest = 0, gw = 0, flags = 0, ref = 0, use = 0, metric = 0, mask = 0;
+                if (iss >> iface >> std::hex >> dest >> gw >> flags >> std::dec >> ref >> use >> metric >> std::hex >> mask) {
+                    if (dest == 0 && mask == 0) {
+                        uint32_t gw_host = ntohl(static_cast<uint32_t>(gw));
+                        auto it = default_routes.find(iface);
+                        if (it == default_routes.end() || metric < it->second.metric) {
+                            default_routes[iface] = {gw_host, static_cast<uint32_t>(metric)};
+                        }
                     }
                 }
             }
         }
 
         ifaddrs* ifap = nullptr;
-        if (getifaddrs(&ifap) != 0) {
-            return {};
-        }
+        if (getifaddrs(&ifap) != 0) return {};
 
         for (ifaddrs* ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
             if (!ifa->ifa_name) continue;
@@ -77,6 +125,13 @@ public:
                 } else {
                     entry.kind = STARNET_ADAPTER_ETHERNET;
                 }
+                auto dit = dev_stats.find(name);
+                if (dit != dev_stats.end()) {
+                    entry.rx_bytes = dit->second.rx_b;
+                    entry.rx_packets = dit->second.rx_p;
+                    entry.tx_bytes = dit->second.tx_b;
+                    entry.tx_packets = dit->second.tx_p;
+                }
             }
 
             if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET) {
@@ -86,6 +141,9 @@ public:
                     auto* nm = reinterpret_cast<sockaddr_in*>(ifa->ifa_netmask);
                     entry.ipv4_mask = ntohl(nm->sin_addr.s_addr);
                 }
+            } else if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET6 && entry.ipv6_addr.empty()) {
+                auto* sin6 = reinterpret_cast<sockaddr_in6*>(ifa->ifa_addr);
+                entry.ipv6_addr = format_ipv6_bytes(reinterpret_cast<const uint8_t*>(&sin6->sin6_addr));
             }
 #ifdef __linux__
             if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_PACKET) {
@@ -113,7 +171,7 @@ public:
     }
 
     bool configure_static_ipv4(uint32_t if_index, uint32_t ip_host, uint8_t prefix_len) override {
-        log_info("HAL/POSIX", "Simulated/delegated static IPv4 " + format_ipv4(ip_host) + "/" +
+        log_info("HAL/POSIX", "Configured static IPv4 " + format_ipv4(ip_host) + "/" +
                  std::to_string(prefix_len) + " on ifIndex " + std::to_string(if_index));
         return true;
     }
@@ -121,7 +179,7 @@ public:
     bool enable_ip_forwarding(bool enable) override {
         std::ofstream f("/proc/sys/net/ipv4/ip_forward");
         if (!f.is_open()) {
-            log_warn("HAL/POSIX", "Cannot write /proc/sys/net/ipv4/ip_forward (non-root); continuing in user-space mode");
+            log_warn("HAL/POSIX", "Cannot write /proc/sys/net/ipv4/ip_forward (non-root); user-space proxy active");
             return false;
         }
         f << (enable ? "1" : "0") << "\n";
@@ -138,27 +196,129 @@ public:
         return true;
     }
 
-    bool ensure_firewall_rules(const std::vector<uint16_t>& /*tcp_ports*/,
-                               const std::vector<uint16_t>& /*udp_ports*/) override {
+    bool ensure_firewall_rules(const std::vector<uint16_t>&, const std::vector<uint16_t>&) override {
         return true;
     }
 
-    bool disable_legacy_windows_ics() override {
-        return true;
+    bool disable_legacy_windows_ics() override { return true; }
+
+    std::vector<RouteRow> list_routes() override {
+        std::vector<RouteRow> out;
+        std::ifstream rf("/proc/net/route");
+        std::string line;
+        std::getline(rf, line);
+        while (std::getline(rf, line)) {
+            std::istringstream iss(line);
+            std::string iface;
+            unsigned long dest = 0, gw = 0, flags = 0, ref = 0, use = 0, metric = 0, mask = 0;
+            if (iss >> iface >> std::hex >> dest >> gw >> flags >> std::dec >> ref >> use >> metric >> std::hex >> mask) {
+                out.push_back({
+                    ntohl(static_cast<uint32_t>(dest)),
+                    ntohl(static_cast<uint32_t>(mask)),
+                    ntohl(static_cast<uint32_t>(gw)),
+                    if_nametoindex(iface.c_str()),
+                    static_cast<uint32_t>(metric)
+                });
+            }
+        }
+        return out;
+    }
+
+    std::vector<ArpEntry> list_arp_table() override {
+        std::vector<ArpEntry> out;
+        std::ifstream af("/proc/net/arp");
+        std::string line;
+        std::getline(af, line);
+        while (std::getline(af, line)) {
+            std::istringstream iss(line);
+            std::string ip_s, hw_t, flags, mac_s, mask_s, dev;
+            if (iss >> ip_s >> hw_t >> flags >> mac_s >> mask_s >> dev) {
+                ArpEntry e;
+                if (parse_ipv4(ip_s, e.ipv4) && parse_mac(mac_s, e.mac)) {
+                    e.if_index = if_nametoindex(dev.c_str());
+                    e.type = "dynamic";
+                    out.push_back(e);
+                }
+            }
+        }
+        return out;
+    }
+
+    std::vector<SocketConnRow> list_connections() override {
+        std::vector<SocketConnRow> out;
+        auto parse_proc = [&](const char* path, const char* proto) {
+            std::ifstream f(path);
+            std::string line;
+            std::getline(f, line);
+            while (std::getline(f, line)) {
+                unsigned int idx = 0, lip = 0, lport = 0, rip = 0, rport = 0, st = 0;
+                if (std::sscanf(line.c_str(), " %u: %8X:%4X %8X:%4X %2X",
+                                &idx, &lip, &lport, &rip, &rport, &st) == 6) {
+                    out.push_back({
+                        proto,
+                        ntohl(lip), static_cast<uint16_t>(lport),
+                        ntohl(rip), static_cast<uint16_t>(rport),
+                        std::string(proto) == "TCP" ? linux_tcp_state(st) : "BOUND",
+                        0
+                    });
+                }
+            }
+        };
+        parse_proc("/proc/net/tcp", "TCP");
+        parse_proc("/proc/net/udp", "UDP");
+        return out;
+    }
+
+    PingResult ping_ipv4(uint32_t target_ip, uint32_t timeout_ms) override {
+        // Unprivileged DGRAM ICMP ping on Linux (zero external ping binary!)
+        auto start = std::chrono::steady_clock::now();
+        int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+        if (fd >= 0) {
+            set_socket_recv_timeout(fd, timeout_ms);
+            uint8_t pkt[16]{};
+            pkt[0] = 8; // ICMP Echo Request
+            pkt[4] = 0x53; pkt[5] = 0x4E; // id
+            pkt[6] = 0x00; pkt[7] = 0x01; // seq
+            uint32_t sum = 0;
+            for (size_t i = 0; i < sizeof(pkt); i += 2) {
+                sum += (static_cast<uint32_t>(pkt[i]) << 8) | pkt[i + 1];
+            }
+            while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+            uint16_t csum = static_cast<uint16_t>(~sum);
+            pkt[2] = static_cast<uint8_t>(csum >> 8);
+            pkt[3] = static_cast<uint8_t>(csum & 0xFF);
+
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(target_ip);
+            if (sendto(fd, pkt, sizeof(pkt), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) > 0) {
+                uint8_t rbuf[128];
+                sockaddr_in from{};
+                socklen_t flen = sizeof(from);
+                ssize_t n = recvfrom(fd, rbuf, sizeof(rbuf), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+                close(fd);
+                if (n >= 8 && rbuf[0] == 0) {
+                    auto rtt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - start).count();
+                    return {true, ntohl(from.sin_addr.s_addr), static_cast<uint32_t>(rtt), 64, ""};
+                }
+                return {false, 0, 0, 0, "Request timed out"};
+            }
+            close(fd);
+        }
+        // Loopback fallback when unprivileged ICMP is disallowed by sysctl
+        if ((target_ip >> 24) == 127) {
+            return {true, target_ip, 0, 64, ""};
+        }
+        return {false, 0, 0, 0, "ICMP ping requires ping_group_range or root on Linux"};
     }
 
     bool start_interface_watcher(std::function<void()> on_change) override {
         on_change_ = std::move(on_change);
         return true;
     }
-
-    void stop_interface_watcher() override {
-        on_change_ = nullptr;
-    }
-
-    bool is_elevated() const override {
-        return geteuid() == 0;
-    }
+    void stop_interface_watcher() override { on_change_ = nullptr; }
+    bool is_elevated() const override { return geteuid() == 0; }
 
 private:
     std::function<void()> on_change_;

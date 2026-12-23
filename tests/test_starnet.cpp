@@ -9,8 +9,11 @@
 #include "starnet/net_hal.hpp"
 #include "starnet/netstack_shim.h"
 #include "starnet/peripheral_engine.hpp"
+#include "starnet/port_forwarder.hpp"
 #include "starnet/service_host.hpp"
+#include "starnet/smb2_server.hpp"
 #include "starnet/socket_util.hpp"
+#include "starnet/windows_net_protocols.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -455,8 +458,11 @@ void test_full_service_host_and_ipc() {
     cfg.dhcp_port = 0;
     cfg.dns_port = 0;
     cfg.discovery_port = 0;
-    cfg.mdns_port = 0; // disable privileged 5353 in unprivileged test
+    cfg.mdns_port = 0;
     cfg.file_share_port = 0;
+    cfg.smb2_port = 0;
+    cfg.gateway_proxy_port = 0;
+    cfg.enable_win_protocols = false; // tested directly in dedicated unit test
     cfg.peripheral_port = 0;
     cfg.raw_print_port = 0;
 #ifdef _WIN32
@@ -474,14 +480,284 @@ void test_full_service_host_and_ipc() {
     EXPECT_TRUE(hal_ptr->legacy_ics_disabled);
     EXPECT_EQ(hal_ptr->assigned_ips.size(), static_cast<size_t>(1));
 
-    // Verify IPC round-trip
+    // Verify IPC round-trip (status + clipboard)
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     auto status_out = starnet::IpcClient::send_command(cfg.ipc_endpoint, "status");
     EXPECT_TRUE(status_out.has_value());
     EXPECT_TRUE(status_out->find("starnet-test-host.starnet") != std::string::npos);
     EXPECT_TRUE(status_out->find("NAT/ICS:     active") != std::string::npos);
 
+    auto cb_set = starnet::IpcClient::send_command(cfg.ipc_endpoint, "clipboard-set Hello LAN Clipboard");
+    EXPECT_TRUE(cb_set.has_value());
+    auto cb_get = starnet::IpcClient::send_command(cfg.ipc_endpoint, "clipboard-get");
+    EXPECT_TRUE(cb_get.has_value());
+    EXPECT_TRUE(cb_get->find("Hello LAN Clipboard") != std::string::npos);
+
     host.stop();
+}
+
+void test_windows_protocols_and_reverse_dns() {
+    // 1. Reverse PTR + IPv6 AAAA in DnsForwarder
+    starnet::DnsForwarder dns;
+    starnet::DnsConfig dcfg;
+    dcfg.local_domain = "starnet";
+    dns.configure(dcfg);
+    dns.set_local_record("nasbox", starnet_ipv4_make(192, 168, 137, 99));
+    uint8_t v6[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42};
+    dns.set_local_ipv6_record("nasbox", v6);
+
+    auto ptr_q = starnet::DnsForwarder::build_ptr_query(0x1122, starnet_ipv4_make(192, 168, 137, 99));
+    auto ptr_r = dns.handle_query(ptr_q.data(), ptr_q.size(), false);
+    EXPECT_TRUE(ptr_r.has_value());
+    EXPECT_EQ(dns.reverse_lookup(starnet_ipv4_make(192, 168, 137, 99)).value_or(""), std::string("nasbox.starnet"));
+
+    // 2. NBNS (NetBIOS UDP 137), LLMNR (5355), WS-Discovery (3702), SSDP (1900)
+    starnet::WindowsNetProtocols wp;
+    starnet::WindowsNetProtoConfig wcfg;
+    wcfg.hostname = "WINHOST";
+    wcfg.workgroup = "WORKGROUP";
+    wcfg.advertise_ipv4 = starnet_ipv4_make(192, 168, 137, 1);
+    wp.configure(wcfg, [&](const std::string& n) { return dns.resolve_local(n); });
+
+    auto nb_q = starnet::WindowsNetProtocols::build_nbns_query(0x4321, "WINHOST");
+    auto nb_r = wp.handle_nbns_packet(nb_q.data(), nb_q.size());
+    EXPECT_TRUE(nb_r.has_value());
+    EXPECT_EQ(read_be32(nb_r->data() + nb_r->size() - 4), starnet_ipv4_make(192, 168, 137, 1));
+
+    auto llmnr_q = starnet::DnsForwarder::build_a_query(0x7788, "nasbox");
+    auto llmnr_r = wp.handle_llmnr_packet(llmnr_q.data(), llmnr_q.size());
+    EXPECT_TRUE(llmnr_r.has_value());
+    EXPECT_EQ(read_be32(llmnr_r->data() + llmnr_r->size() - 4), starnet_ipv4_make(192, 168, 137, 99));
+
+    std::string wsd_probe = "<soap:Envelope><soap:Header><wsa:MessageID>urn:uuid:abc</wsa:MessageID></soap:Header>"
+                            "<soap:Body><wsd:Probe/></soap:Body></soap:Envelope>";
+    auto wsd_resp = wp.handle_wsd_packet(wsd_probe);
+    EXPECT_TRUE(wsd_resp.has_value());
+    EXPECT_TRUE(wsd_resp->find("ProbeMatches") != std::string::npos);
+    EXPECT_TRUE(wsd_resp->find("WINHOST/WORKGROUP") != std::string::npos);
+
+    auto ssdp_resp = wp.handle_ssdp_packet("M-SEARCH * HTTP/1.1\r\nST: ssdp:all\r\n\r\n");
+    EXPECT_TRUE(ssdp_resp.has_value());
+    EXPECT_TRUE(ssdp_resp->find("upnp:rootdevice") != std::string::npos);
+}
+
+void test_port_forwarder_and_socks5_proxy() {
+    // Spin up a tiny loopback TCP echo server
+    auto echo_listener = starnet::create_tcp_listener(0, starnet_ipv4_make(127, 0, 0, 1));
+    EXPECT_TRUE(echo_listener.valid());
+    uint16_t echo_port = starnet::get_bound_port(echo_listener.get());
+    std::atomic<bool> echo_run{true};
+    std::thread echo_thread([&]() {
+        while (echo_run.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(echo_listener.get(), &rfds);
+            timeval tv{0, 100000};
+            if (select(static_cast<int>(echo_listener.get()) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+            starnet::UniqueSocket c(accept(echo_listener.get(), nullptr, nullptr));
+            if (!c.valid()) continue;
+            char b[64];
+#ifdef _WIN32
+            int n = recv(c.get(), b, sizeof(b), 0);
+#else
+            ssize_t n = recv(c.get(), b, sizeof(b), 0);
+#endif
+            if (n > 0) starnet::send_all(c.get(), b, static_cast<size_t>(n));
+        }
+    });
+
+    starnet::PortForwarder pf;
+    uint16_t fwd_port = 0;
+    EXPECT_TRUE(pf.add_rule("tcp", 0, "127.0.0.1", echo_port, &fwd_port));
+    EXPECT_TRUE(fwd_port > 0);
+
+    // Connect through TCP port forwarder
+    {
+        auto c = starnet::tcp_connect("127.0.0.1", fwd_port);
+        EXPECT_TRUE(c.valid());
+        const char* msg = "PING-FWD";
+        EXPECT_TRUE(starnet::send_all(c.get(), msg, 8));
+        char reply[8]{};
+        EXPECT_TRUE(starnet::recv_exact(c.get(), reply, 8));
+        EXPECT_EQ(std::string(reply, 8), std::string("PING-FWD"));
+    }
+
+    // Connect through built-in SOCKS5 gateway proxy
+    EXPECT_TRUE(pf.start_gateway_proxy(0));
+    uint16_t proxy_port = pf.proxy_bound_port();
+    EXPECT_TRUE(proxy_port > 0);
+    {
+        auto s = starnet::tcp_connect("127.0.0.1", proxy_port);
+        EXPECT_TRUE(s.valid());
+        uint8_t greet[3] = {0x05, 0x01, 0x00};
+        EXPECT_TRUE(starnet::send_all(s.get(), greet, 3));
+        uint8_t gresp[2]{};
+        EXPECT_TRUE(starnet::recv_exact(s.get(), gresp, 2));
+        EXPECT_EQ(static_cast<int>(gresp[0]), 5);
+        EXPECT_EQ(static_cast<int>(gresp[1]), 0);
+
+        uint8_t conn_req[10] = {
+            0x05, 0x01, 0x00, 0x01,
+            127, 0, 0, 1,
+            static_cast<uint8_t>(echo_port >> 8),
+            static_cast<uint8_t>(echo_port & 0xFF)
+        };
+        EXPECT_TRUE(starnet::send_all(s.get(), conn_req, 10));
+        uint8_t crep[10]{};
+        EXPECT_TRUE(starnet::recv_exact(s.get(), crep, 10));
+        EXPECT_EQ(static_cast<int>(crep[1]), 0);
+
+        EXPECT_TRUE(starnet::send_all(s.get(), "SOCKS5OK", 8));
+        char out[8]{};
+        EXPECT_TRUE(starnet::recv_exact(s.get(), out, 8));
+        EXPECT_EQ(std::string(out, 8), std::string("SOCKS5OK"));
+    }
+
+    pf.stop_all();
+    echo_run.store(false);
+    echo_thread.join();
+}
+
+void test_smb2_server_roundtrip() {
+    fs::path tmp_dir = fs::temp_directory_path() / "starnet_smb2_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    starnet::Smb2Server smb;
+    EXPECT_TRUE(smb.start(0, {{"Public", tmp_dir.string(), false}}));
+    uint16_t port = smb.bound_port();
+    EXPECT_TRUE(port > 0);
+
+    auto sock = starnet::tcp_connect("127.0.0.1", port);
+    EXPECT_TRUE(sock.valid());
+
+    auto send_and_recv_smb2 = [&](uint16_t cmd, uint64_t mid, uint32_t tid, uint64_t sid,
+                                  const std::vector<uint8_t>& body) -> std::vector<uint8_t> {
+        std::vector<uint8_t> pkt(64 + body.size(), 0);
+        pkt[0] = 0xFE; pkt[1] = 'S'; pkt[2] = 'M'; pkt[3] = 'B';
+        pkt[4] = 64;
+        pkt[12] = static_cast<uint8_t>(cmd & 0xFF);
+        pkt[13] = static_cast<uint8_t>((cmd >> 8) & 0xFF);
+        for (int i = 0; i < 8; ++i) pkt[24 + i] = static_cast<uint8_t>((mid >> (i * 8)) & 0xFF);
+        for (int i = 0; i < 4; ++i) pkt[36 + i] = static_cast<uint8_t>((tid >> (i * 8)) & 0xFF);
+        for (int i = 0; i < 8; ++i) pkt[40 + i] = static_cast<uint8_t>((sid >> (i * 8)) & 0xFF);
+        if (!body.empty()) std::memcpy(&pkt[64], body.data(), body.size());
+
+        uint32_t sz = static_cast<uint32_t>(pkt.size());
+        uint8_t nb[4] = {0, static_cast<uint8_t>((sz >> 16) & 0xFF),
+                         static_cast<uint8_t>((sz >> 8) & 0xFF), static_cast<uint8_t>(sz & 0xFF)};
+        EXPECT_TRUE(starnet::send_all(sock.get(), nb, 4));
+        EXPECT_TRUE(starnet::send_all(sock.get(), pkt.data(), pkt.size()));
+
+        uint8_t rnb[4]{};
+        EXPECT_TRUE(starnet::recv_exact(sock.get(), rnb, 4));
+        uint32_t rlen = (static_cast<uint32_t>(rnb[1]) << 16) | (static_cast<uint32_t>(rnb[2]) << 8) | rnb[3];
+        std::vector<uint8_t> resp(rlen);
+        EXPECT_TRUE(starnet::recv_exact(sock.get(), resp.data(), rlen));
+        return resp;
+    };
+
+    auto rd32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto rd64 = [&](const uint8_t* p) -> uint64_t {
+        return static_cast<uint64_t>(rd32(p)) | (static_cast<uint64_t>(rd32(p + 4)) << 32);
+    };
+
+    // 1. NEGOTIATE
+    auto neg = send_and_recv_smb2(0x0000, 1, 0, 0, std::vector<uint8_t>(38, 0));
+    EXPECT_EQ(rd32(&neg[8]), 0u);
+
+    // 2. SESSION_SETUP
+    auto ses = send_and_recv_smb2(0x0001, 2, 0, 0, std::vector<uint8_t>(25, 0));
+    EXPECT_EQ(rd32(&ses[8]), 0u);
+    uint64_t sid = rd64(&ses[40]);
+    EXPECT_TRUE(sid != 0);
+
+    // 3. TREE_CONNECT to \\127.0.0.1\Public
+    std::string unc = R"(\\127.0.0.1\Public)";
+    std::vector<uint8_t> tc_body(8 + unc.size() * 2, 0);
+    tc_body[0] = 9;
+    tc_body[4] = 72; // PathOffset
+    tc_body[6] = static_cast<uint8_t>(unc.size() * 2);
+    for (size_t i = 0; i < unc.size(); ++i) tc_body[8 + i * 2] = static_cast<uint8_t>(unc[i]);
+    auto tc = send_and_recv_smb2(0x0003, 3, 0, sid, tc_body);
+    EXPECT_EQ(rd32(&tc[8]), 0u);
+    uint32_t tid = rd32(&tc[36]);
+    EXPECT_TRUE(tid != 0);
+
+    // 4. CREATE "smbtest.txt" (CreateDisposition = 5 OVERWRITE_IF)
+    std::string fname = "smbtest.txt";
+    std::vector<uint8_t> cr_body(56 + fname.size() * 2, 0);
+    cr_body[0] = 57;
+    cr_body[36] = 5;   // CreateDisposition = FILE_OVERWRITE_IF
+    cr_body[44] = 120; // NameOffset (64 + 56)
+    cr_body[46] = static_cast<uint8_t>(fname.size() * 2);
+    for (size_t i = 0; i < fname.size(); ++i) cr_body[56 + i * 2] = static_cast<uint8_t>(fname[i]);
+    auto cr = send_and_recv_smb2(0x0005, 4, tid, sid, cr_body);
+    EXPECT_EQ(rd32(&cr[8]), 0u);
+    uint64_t fid = rd64(&cr[128]);
+    EXPECT_TRUE(fid != 0);
+
+    // 5. WRITE "StarNet-SMB2-OK"
+    const std::string data = "StarNet-SMB2-OK";
+    std::vector<uint8_t> wr_body(48 + data.size(), 0);
+    wr_body[0] = 49;
+    wr_body[2] = 112; // DataOffset (64 + 48)
+    wr_body[4] = static_cast<uint8_t>(data.size());
+    for (int i = 0; i < 8; ++i) wr_body[16 + i] = static_cast<uint8_t>((fid >> (i * 8)) & 0xFF);
+    std::memcpy(&wr_body[48], data.data(), data.size());
+    auto wr = send_and_recv_smb2(0x0009, 5, tid, sid, wr_body);
+    EXPECT_EQ(rd32(&wr[8]), 0u);
+    EXPECT_EQ(rd32(&wr[68]), static_cast<uint32_t>(data.size()));
+
+    // 6. READ back
+    std::vector<uint8_t> rd_body(48, 0);
+    rd_body[0] = 49;
+    rd_body[4] = 64; // Length
+    for (int i = 0; i < 8; ++i) rd_body[16 + i] = static_cast<uint8_t>((fid >> (i * 8)) & 0xFF);
+    auto rd = send_and_recv_smb2(0x0008, 6, tid, sid, rd_body);
+    EXPECT_EQ(rd32(&rd[8]), 0u);
+    uint32_t got_len = rd32(&rd[68]);
+    EXPECT_EQ(got_len, static_cast<uint32_t>(data.size()));
+    std::string got_str(reinterpret_cast<const char*>(&rd[80]), got_len);
+    EXPECT_EQ(got_str, data);
+
+    // 7. CLOSE
+    std::vector<uint8_t> cl_body(24, 0);
+    cl_body[0] = 24;
+    for (int i = 0; i < 8; ++i) cl_body[8 + i] = static_cast<uint8_t>((fid >> (i * 8)) & 0xFF);
+    auto cl = send_and_recv_smb2(0x0006, 7, tid, sid, cl_body);
+    EXPECT_EQ(rd32(&cl[8]), 0u);
+
+    smb.stop();
+    fs::remove_all(tmp_dir, ec);
+}
+
+void test_hal_parity_and_clipboard() {
+    auto hal = starnet::create_platform_net_hal();
+    starnet_mac_t mac{{0x02, 0xaa, 0xbb, 0xcc, 0x12, 0x34}};
+    uint32_t apipa = hal->allocate_apipa_address(1, mac);
+    EXPECT_EQ((apipa >> 16) & 0xFFFFu, static_cast<uint32_t>((169u << 8) | 254u));
+
+    auto ping = hal->ping_ipv4(starnet_ipv4_make(127, 0, 0, 1), 1000);
+    EXPECT_TRUE(ping.success);
+
+    // C shim starnet_getnameinfo test
+    EXPECT_EQ(starnet_shim_init(0), STARNET_OK);
+    EXPECT_EQ(starnet_shim_register_host("alpha.starnet", starnet_ipv4_make(192, 168, 137, 42)), STARNET_OK);
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(4450);
+    sin.sin_addr.s_addr = htonl(starnet_ipv4_make(192, 168, 137, 42));
+    char hbuf[128]{};
+    char sbuf[32]{};
+    EXPECT_EQ(starnet_getnameinfo(reinterpret_cast<sockaddr*>(&sin), sizeof(sin),
+                                  hbuf, sizeof(hbuf), sbuf, sizeof(sbuf), 0), 0);
+    EXPECT_EQ(std::string(hbuf), std::string("alpha.starnet"));
+    starnet_shim_shutdown();
 }
 
 } // namespace
@@ -490,7 +766,7 @@ int main() {
     starnet::Logger::instance().set_level(starnet::LogLevel::Warn);
     starnet::SocketRuntime::init();
 
-    std::cout << "Running StarNet automated test suite...\n";
+    std::cout << "Running StarNet v" << STARNET_VERSION_STR << " automated test suite...\n";
     test_ipv4_and_mac_utils();
     test_dhcp_dora_and_leases();
     test_dns_local_and_wire_queries();
@@ -499,6 +775,10 @@ int main() {
     test_file_share_http_webdav_roundtrip();
     test_peripheral_sharing_end_to_end();
     test_full_service_host_and_ipc();
+    test_windows_protocols_and_reverse_dns();
+    test_port_forwarder_and_socks5_proxy();
+    test_smb2_server_roundtrip();
+    test_hal_parity_and_clipboard();
 
     starnet::SocketRuntime::shutdown();
 

@@ -284,3 +284,67 @@ STARNET_API void starnet_freeaddrinfo(struct addrinfo* res) {
         freeaddrinfo(res);
     }
 }
+
+STARNET_API int starnet_getnameinfo(const struct sockaddr* sa, int salen,
+                                    char* host, size_t hostlen,
+                                    char* serv, size_t servlen, int flags) {
+    if (!sa) return EAI_FAIL;
+    if (sa->sa_family == AF_INET && host && hostlen > 0 && !(flags & NI_NUMERICHOST)) {
+        const struct sockaddr_in* sin = (const struct sockaddr_in*)sa;
+        uint32_t ip_host = ntohl(sin->sin_addr.s_addr);
+        shim_lock();
+        for (int i = 0; i < STARNET_SHIM_MAX_HOSTS; ++i) {
+            if (g_hosts[i].used && g_hosts[i].ipv4_host == ip_host) {
+                snprintf(host, hostlen, "%s", g_hosts[i].name);
+                shim_unlock();
+                if (serv && servlen > 0) {
+                    snprintf(serv, servlen, "%u", (unsigned)ntohs(sin->sin_port));
+                }
+                return 0;
+            }
+        }
+        shim_unlock();
+    }
+#ifdef _WIN32
+    return getnameinfo(sa, salen, host, (DWORD)hostlen, serv, (DWORD)servlen, flags);
+#else
+    return getnameinfo(sa, (socklen_t)salen, host, (socklen_t)hostlen, serv, (socklen_t)servlen, flags);
+#endif
+}
+
+#ifdef _WIN32
+STARNET_API SOCKET starnet_connect_host(const char* hostname, uint16_t port) {
+#else
+STARNET_API int starnet_connect_host(const char* hostname, uint16_t port) {
+#endif
+    uint32_t ip_host = 0;
+    if (starnet_shim_resolve_ipv4(hostname, &ip_host) != STARNET_OK) {
+#ifdef _WIN32
+        return INVALID_SOCKET;
+#else
+        return -1;
+#endif
+    }
+#ifdef _WIN32
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+#else
+    int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s < 0) return -1;
+#endif
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    dst.sin_addr.s_addr = htonl(ip_host);
+    if (connect(s, (struct sockaddr*)&dst, sizeof(dst)) != 0) {
+#ifdef _WIN32
+        closesocket(s);
+        return INVALID_SOCKET;
+#else
+        close(s);
+        return -1;
+#endif
+    }
+    return s;
+}

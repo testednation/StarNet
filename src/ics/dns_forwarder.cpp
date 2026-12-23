@@ -9,8 +9,10 @@ namespace starnet {
 
 namespace {
 
-constexpr uint16_t DNS_TYPE_A   = 1;
-constexpr uint16_t DNS_CLASS_IN = 1;
+constexpr uint16_t DNS_TYPE_A    = 1;
+constexpr uint16_t DNS_TYPE_PTR  = 12;
+constexpr uint16_t DNS_TYPE_AAAA = 28;
+constexpr uint16_t DNS_CLASS_IN  = 1;
 
 uint16_t read_be16(const uint8_t* p) {
     return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
@@ -79,22 +81,16 @@ void encode_qname(std::vector<uint8_t>& out, const std::string& name) {
 std::vector<uint8_t> build_a_response(const uint8_t* query, size_t q_end, uint32_t ipv4_host, uint32_t ttl = 60) {
     std::vector<uint8_t> resp;
     resp.reserve(q_end + 16);
-    // Header (12 bytes)
-    resp.push_back(query[0]); // txid hi
-    resp.push_back(query[1]); // txid lo
-    // Flags: QR=1, AA=1, RD copied, RA=1, RCODE=0
+    resp.push_back(query[0]);
+    resp.push_back(query[1]);
     uint8_t rd = query[2] & 0x01u;
     resp.push_back(static_cast<uint8_t>(0x84u | rd));
     resp.push_back(0x80u);
-    write_be16(resp, 1); // QDCOUNT
-    write_be16(resp, 1); // ANCOUNT
-    write_be16(resp, 0); // NSCOUNT
-    write_be16(resp, 0); // ARCOUNT
-
-    // Echo original question section
+    write_be16(resp, 1);
+    write_be16(resp, 1);
+    write_be16(resp, 0);
+    write_be16(resp, 0);
     resp.insert(resp.end(), query + 12, query + q_end);
-
-    // Answer RR: pointer to offset 12 (0xC00C)
     write_be16(resp, 0xC00Cu);
     write_be16(resp, DNS_TYPE_A);
     write_be16(resp, DNS_CLASS_IN);
@@ -102,6 +98,67 @@ std::vector<uint8_t> build_a_response(const uint8_t* query, size_t q_end, uint32
     write_be16(resp, 4);
     write_be32(resp, ipv4_host);
     return resp;
+}
+
+std::vector<uint8_t> build_aaaa_response(const uint8_t* query, size_t q_end, const std::vector<uint8_t>& ipv6, uint32_t ttl = 60) {
+    std::vector<uint8_t> resp;
+    resp.reserve(q_end + 28);
+    resp.push_back(query[0]);
+    resp.push_back(query[1]);
+    uint8_t rd = query[2] & 0x01u;
+    resp.push_back(static_cast<uint8_t>(0x84u | rd));
+    resp.push_back(0x80u);
+    write_be16(resp, 1);
+    write_be16(resp, 1);
+    write_be16(resp, 0);
+    write_be16(resp, 0);
+    resp.insert(resp.end(), query + 12, query + q_end);
+    write_be16(resp, 0xC00Cu);
+    write_be16(resp, DNS_TYPE_AAAA);
+    write_be16(resp, DNS_CLASS_IN);
+    write_be32(resp, ttl);
+    write_be16(resp, 16);
+    resp.insert(resp.end(), ipv6.begin(), ipv6.begin() + 16);
+    return resp;
+}
+
+std::vector<uint8_t> build_ptr_response(const uint8_t* query, size_t q_end, const std::string& target_fqdn, uint32_t ttl = 60) {
+    std::vector<uint8_t> rdata;
+    encode_qname(rdata, target_fqdn);
+    std::vector<uint8_t> resp;
+    resp.reserve(q_end + 12 + rdata.size());
+    resp.push_back(query[0]);
+    resp.push_back(query[1]);
+    uint8_t rd = query[2] & 0x01u;
+    resp.push_back(static_cast<uint8_t>(0x84u | rd));
+    resp.push_back(0x80u);
+    write_be16(resp, 1);
+    write_be16(resp, 1);
+    write_be16(resp, 0);
+    write_be16(resp, 0);
+    resp.insert(resp.end(), query + 12, query + q_end);
+    write_be16(resp, 0xC00Cu);
+    write_be16(resp, DNS_TYPE_PTR);
+    write_be16(resp, DNS_CLASS_IN);
+    write_be32(resp, ttl);
+    write_be16(resp, static_cast<uint16_t>(rdata.size()));
+    resp.insert(resp.end(), rdata.begin(), rdata.end());
+    return resp;
+}
+
+bool parse_in_addr_arpa(const std::string& qname, uint32_t& out_ip_host) {
+    const std::string suffix = ".in-addr.arpa";
+    if (qname.size() <= suffix.size() ||
+        qname.compare(qname.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        return false;
+    }
+    std::string prefix = qname.substr(0, qname.size() - suffix.size());
+    uint32_t rev = 0;
+    if (!parse_ipv4(prefix, rev)) return false;
+    // Reverse octet order: d.c.b.a -> a.b.c.d
+    out_ip_host = ((rev & 0xFFu) << 24) | (((rev >> 8) & 0xFFu) << 16) |
+                  (((rev >> 16) & 0xFFu) << 8) | ((rev >> 24) & 0xFFu);
+    return true;
 }
 
 std::vector<uint8_t> build_nxdomain_response(const uint8_t* query, size_t q_end) {
@@ -145,14 +202,34 @@ void DnsForwarder::set_local_record(const std::string& hostname, uint32_t ipv4_h
     if (norm.empty()) return;
     local_records_[norm] = ipv4_host;
 
-    // Also register bare name and <name>.<local_domain> and <name>.local
     auto dot = norm.find('.');
     std::string short_name = (dot == std::string::npos) ? norm : norm.substr(0, dot);
     local_records_[short_name] = ipv4_host;
+    std::string fqdn = short_name;
     if (!cfg_.local_domain.empty()) {
-        local_records_[short_name + "." + cfg_.local_domain] = ipv4_host;
+        fqdn = short_name + "." + cfg_.local_domain;
+        local_records_[fqdn] = ipv4_host;
     }
     local_records_[short_name + ".local"] = ipv4_host;
+    if (ipv4_host != 0) {
+        reverse_records_[ipv4_host] = fqdn;
+    }
+}
+
+void DnsForwarder::set_local_ipv6_record(const std::string& hostname, const uint8_t ipv6_bytes[16]) {
+    if (!ipv6_bytes) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string norm = normalize_name(hostname);
+    if (norm.empty()) return;
+    std::vector<uint8_t> v6(ipv6_bytes, ipv6_bytes + 16);
+    auto dot = norm.find('.');
+    std::string short_name = (dot == std::string::npos) ? norm : norm.substr(0, dot);
+    local_ipv6_records_[norm] = v6;
+    local_ipv6_records_[short_name] = v6;
+    if (!cfg_.local_domain.empty()) {
+        local_ipv6_records_[short_name + "." + cfg_.local_domain] = v6;
+    }
+    local_ipv6_records_[short_name + ".local"] = v6;
 }
 
 void DnsForwarder::remove_local_record(const std::string& hostname) {
@@ -160,12 +237,20 @@ void DnsForwarder::remove_local_record(const std::string& hostname) {
     std::string norm = normalize_name(hostname);
     auto dot = norm.find('.');
     std::string short_name = (dot == std::string::npos) ? norm : norm.substr(0, dot);
+    auto it = local_records_.find(short_name);
+    if (it != local_records_.end()) {
+        reverse_records_.erase(it->second);
+    }
     local_records_.erase(norm);
     local_records_.erase(short_name);
+    local_ipv6_records_.erase(norm);
+    local_ipv6_records_.erase(short_name);
     if (!cfg_.local_domain.empty()) {
         local_records_.erase(short_name + "." + cfg_.local_domain);
+        local_ipv6_records_.erase(short_name + "." + cfg_.local_domain);
     }
     local_records_.erase(short_name + ".local");
+    local_ipv6_records_.erase(short_name + ".local");
 }
 
 std::optional<uint32_t> DnsForwarder::resolve_local(const std::string& qname) const {
@@ -173,6 +258,15 @@ std::optional<uint32_t> DnsForwarder::resolve_local(const std::string& qname) co
     std::string norm = normalize_name(qname);
     auto it = local_records_.find(norm);
     if (it != local_records_.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> DnsForwarder::reverse_lookup(uint32_t ipv4_host) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = reverse_records_.find(ipv4_host);
+    if (it != reverse_records_.end()) {
         return it->second;
     }
     return std::nullopt;
@@ -192,13 +286,31 @@ std::vector<std::pair<std::string, uint32_t>> DnsForwarder::list_local_records()
 std::vector<uint8_t> DnsForwarder::build_a_query(uint16_t txid, const std::string& qname) {
     std::vector<uint8_t> pkt;
     write_be16(pkt, txid);
-    write_be16(pkt, 0x0100u); // Standard query, RD=1
-    write_be16(pkt, 1);       // QDCOUNT=1
+    write_be16(pkt, 0x0100u);
+    write_be16(pkt, 1);
     write_be16(pkt, 0);
     write_be16(pkt, 0);
     write_be16(pkt, 0);
     encode_qname(pkt, normalize_name(qname));
     write_be16(pkt, DNS_TYPE_A);
+    write_be16(pkt, DNS_CLASS_IN);
+    return pkt;
+}
+
+std::vector<uint8_t> DnsForwarder::build_ptr_query(uint16_t txid, uint32_t ipv4_host) {
+    std::string rev = std::to_string(ipv4_host & 0xFFu) + "." +
+                      std::to_string((ipv4_host >> 8) & 0xFFu) + "." +
+                      std::to_string((ipv4_host >> 16) & 0xFFu) + "." +
+                      std::to_string((ipv4_host >> 24) & 0xFFu) + ".in-addr.arpa";
+    std::vector<uint8_t> pkt;
+    write_be16(pkt, txid);
+    write_be16(pkt, 0x0100u);
+    write_be16(pkt, 1);
+    write_be16(pkt, 0);
+    write_be16(pkt, 0);
+    write_be16(pkt, 0);
+    encode_qname(pkt, rev);
+    write_be16(pkt, DNS_TYPE_PTR);
     write_be16(pkt, DNS_CLASS_IN);
     return pkt;
 }
@@ -267,11 +379,25 @@ std::optional<std::vector<uint8_t>> DnsForwarder::handle_query(const uint8_t* qu
     size_t q_end = pos + 4;
     std::string norm = normalize_name(qname);
 
-    // 1. Check authoritative local LAN records first
+    // 1. Check authoritative local LAN records first (A, AAAA, and reverse PTR)
     if (qclass == DNS_CLASS_IN && qtype == DNS_TYPE_A) {
         auto local_ip = resolve_local(norm);
         if (local_ip.has_value()) {
             return build_a_response(query, q_end, *local_ip, 30);
+        }
+    } else if (qclass == DNS_CLASS_IN && qtype == DNS_TYPE_AAAA) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = local_ipv6_records_.find(norm);
+        if (it != local_ipv6_records_.end() && it->second.size() == 16) {
+            return build_aaaa_response(query, q_end, it->second, 30);
+        }
+    } else if (qclass == DNS_CLASS_IN && qtype == DNS_TYPE_PTR) {
+        uint32_t rev_ip = 0;
+        if (parse_in_addr_arpa(norm, rev_ip)) {
+            auto host = reverse_lookup(rev_ip);
+            if (host.has_value()) {
+                return build_ptr_response(query, q_end, *host, 30);
+            }
         }
     }
 

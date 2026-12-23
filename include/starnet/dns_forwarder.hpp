@@ -34,17 +34,20 @@ public:
     bool is_running() const { return running_.load(); }
     uint16_t bound_port() const { return bound_port_.load(); }
 
-    // Register/remove local LAN A-record (e.g., "desktop.starnet" or "desktop")
+    // Register/remove local LAN A-record (e.g., "desktop.starnet" or "desktop") and optional AAAA
     void set_local_record(const std::string& hostname, uint32_t ipv4_host);
+    void set_local_ipv6_record(const std::string& hostname, const uint8_t ipv6_bytes[16]);
     void remove_local_record(const std::string& hostname);
     std::optional<uint32_t> resolve_local(const std::string& qname) const;
+    std::optional<std::string> reverse_lookup(uint32_t ipv4_host) const;
     std::vector<std::pair<std::string, uint32_t>> list_local_records() const;
 
     // Pure wire-format query handler (usable directly in unit tests)
     std::optional<std::vector<uint8_t>> handle_query(const uint8_t* query, size_t len, bool allow_upstream = true);
 
-    // Build a standard RFC 1035 A-record query packet (helper for clients & tests)
+    // Build standard RFC 1035 query packets (helpers for clients & tests)
     static std::vector<uint8_t> build_a_query(uint16_t txid, const std::string& qname);
+    static std::vector<uint8_t> build_ptr_query(uint16_t txid, uint32_t ipv4_host);
 
 private:
     struct CacheEntry {
@@ -59,6 +62,8 @@ private:
     DnsConfig cfg_{};
     mutable std::mutex mu_;
     std::unordered_map<std::string, uint32_t> local_records_;
+    std::unordered_map<uint32_t, std::string> reverse_records_;
+    std::unordered_map<std::string, std::vector<uint8_t>> local_ipv6_records_;
     std::unordered_map<std::string, CacheEntry> cache_;
 
     UniqueSocket sock_;
