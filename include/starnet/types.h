@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define STARNET_VERSION_STR "1.1.0"
+#define STARNET_VERSION_STR "1.2.0"
 #define STARNET_DEFAULT_DOMAIN "starnet"
 #define STARNET_DISCOVERY_PORT 47890
 #define STARNET_FILESHARE_PORT 47891

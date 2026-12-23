@@ -33,7 +33,7 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 | **Windows Name Resolution & Discovery** | Native **NetBIOS Name Service (NBNS `UDP 137`)**, **LLMNR (`224.0.0.252:5355`)**, **mDNS (`224.0.0.251:5353`)**, **WS-Discovery (`239.255.255.250:3702`)**, **SSDP/UPnP (`1900`)**, and StarNet UDP mesh beacons (`47890`) |
 | **File, Folder & Clipboard Sharing (`LanmanServer`)** | Native zero-dependency **SMB2 (`0x0202`) Server** (`NEGOTIATE`, `SESSION_SETUP`, `TREE_CONNECT`, `CREATE`, `READ`, `WRITE`, `QUERY_DIRECTORY`, `QUERY_INFO`, `CLOSE`) + **64 KB Streaming HTTP/1.1 & WebDAV (`TCP 47891`)** + **LAN Shared Clipboard (`/__starnet/clipboard`)** |
 | **Peripheral Sharing** | Auto-shared Printers (`EnumPrintersW` / `WritePrinter` + JetDirect `TCP 9100`), Serial/COM TCP bridge (`HARDWARE\DEVICEMAP\SERIALCOMM`), and USB device catalog (`SetupDiGetClassDevsW` / sysfs) |
-| **Drag-and-Drop Device Flyout (`starnet_tray.exe`)** | Native Win32 system tray + floating device drop drawer (`WM_DROPFILES` hit-tested per peer card, recursive folder upload, progress bar, balloon notifications) |
+| **Taskbar Icon, Live Info & 3-Tab Flyout (`starnet_tray.exe`)** | Persistent Windows taskbar tray icon with `TaskbarCreated` recovery, live uplink IP & Down/Up bandwidth hover tooltip, Pin/Unpin auto-dismiss, and a 3-tab flyout: **Devices & Drop** (per-device drag-and-drop + LAN clipboard sync), **Network & Wi-Fi** (adapters, signal bars, hotspot toggle, copy IP, reconcile ICS), and **Info & Stack** (live service diagnostics + DHCP leases) |
 | **Drop-In Winsock2 C Shim (`starnet_ws2_shim.dll`)** | Pure-C `starnet_getaddrinfo`, `starnet_freeaddrinfo`, `starnet_getnameinfo`, `starnet_connect_host`, and `starnet_shim_resolve_ipv4` |
 
 ---
@@ -54,8 +54,8 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 ## Installation
 
 ### Unified Windows Installer (Recommended)
-Download **`StarNet-Setup-1.1.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
-On Windows XP SP3, extract **`StarNet-1.1.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (zero PowerShell required).
+Download **`StarNet-Setup-1.2.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
+On Windows XP SP3, extract **`StarNet-1.2.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (zero PowerShell required).
 
 ---
 
