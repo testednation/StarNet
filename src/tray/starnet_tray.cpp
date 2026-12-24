@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -29,44 +30,57 @@
 namespace {
 
 constexpr UINT WM_STARNET_TRAY      = WM_APP + 1;
-constexpr UINT WM_STARNET_REFRESHED = WM_APP + 2;
-constexpr UINT WM_STARNET_PROGRESS  = WM_APP + 3;
+constexpr UINT WM_STARNET_WIFI_TRAY = WM_APP + 2;
+constexpr UINT WM_STARNET_REFRESHED = WM_APP + 3;
+constexpr UINT WM_STARNET_PROGRESS  = WM_APP + 4;
+constexpr UINT WM_STARNET_EDIT_OK   = WM_APP + 5;
+constexpr UINT WM_STARNET_EDIT_ESC  = WM_APP + 6;
 #ifndef WM_CLIPBOARDUPDATE
 constexpr UINT WM_CLIPBOARDUPDATE   = 0x031D;
 #endif
 
-constexpr UINT ID_TRAY_OPEN_FLYOUT  = 1001;
-constexpr UINT ID_TRAY_TAB_NETWORK  = 1002;
-constexpr UINT ID_TRAY_TAB_INFO     = 1003;
+constexpr UINT ID_TRAY_OPEN_WIFI    = 1000;
+constexpr UINT ID_TRAY_OPEN_DEVICES = 1001;
+constexpr UINT ID_TRAY_OPEN_ADAPTER = 1002;
+constexpr UINT ID_TRAY_OPEN_STACK   = 1003;
 constexpr UINT ID_TRAY_OPEN_SHARE   = 1004;
 constexpr UINT ID_TRAY_COPY_IP      = 1005;
 constexpr UINT ID_TRAY_CLIP_SYNC    = 1006;
 constexpr UINT ID_TRAY_AUTO_CLIP    = 1007;
-constexpr UINT ID_TRAY_WIFI_RESCUE  = 1008;
-constexpr UINT ID_TRAY_WIFI_HARDEN  = 1009;
-constexpr UINT ID_TRAY_DNS_CF       = 1010;
-constexpr UINT ID_TRAY_DNS_Q9       = 1011;
-constexpr UINT ID_TRAY_DNS_AUTO     = 1012;
-constexpr UINT ID_TRAY_NET_RESET    = 1013;
-constexpr UINT ID_TRAY_RECONCILE    = 1014;
-constexpr UINT ID_TRAY_TOGGLE_PIN   = 1015;
-constexpr UINT ID_TRAY_EXIT         = 1016;
+constexpr UINT ID_TRAY_WIFI_SCAN    = 1008;
+constexpr UINT ID_TRAY_WIFI_HIDDEN  = 1009;
+constexpr UINT ID_TRAY_WIFI_DISCONN = 1010;
+constexpr UINT ID_TRAY_WIFI_QR      = 1011;
+constexpr UINT ID_TRAY_WIFI_RESCUE  = 1012;
+constexpr UINT ID_TRAY_WIFI_HARDEN  = 1013;
+constexpr UINT ID_TRAY_HOTSPOT      = 1014;
+constexpr UINT ID_TRAY_DNS_CF       = 1015;
+constexpr UINT ID_TRAY_DNS_Q9       = 1016;
+constexpr UINT ID_TRAY_DNS_AUTO     = 1017;
+constexpr UINT ID_TRAY_NET_RESET    = 1018;
+constexpr UINT ID_TRAY_RECONCILE    = 1019;
+constexpr UINT ID_TRAY_TOGGLE_PIN   = 1020;
+constexpr UINT ID_TRAY_EXIT         = 1021;
+
+constexpr UINT IDC_INLINE_SSID      = 2001;
+constexpr UINT IDC_INLINE_PASS      = 2002;
 
 constexpr UINT_PTR TIMER_POLL_STATE = 1;
 
 // Base 96-DPI design metrics (scaled dynamically via S(px) for Per-Monitor DPI!)
-constexpr int BASE_FLYOUT_W = 436;
-constexpr int BASE_FLYOUT_H = 620;
-constexpr int BASE_HEADER_H = 84;
+constexpr int BASE_FLYOUT_W = 420;
+constexpr int BASE_FLYOUT_H = 612;
+constexpr int BASE_HEADER_H = 82;
 constexpr int BASE_TABBAR_H = 34;
 constexpr int BASE_CARD_H   = 74;
 constexpr int BASE_CARD_GAP = 8;
-constexpr int BASE_FOOTER_H = 104;
+constexpr int BASE_FOOTER_H = 92;
 
 enum class FlyoutTab {
-    Devices = 0,
-    Network = 1,
-    Info    = 2
+    Wifi     = 0,
+    Devices  = 1,
+    Adapters = 2,
+    Stack    = 3
 };
 
 struct TrayPeer {
@@ -90,17 +104,35 @@ struct CardLayout {
 struct WifiRowLayout {
     size_t wifi_index = 0;
     RECT row_rect{};
-    RECT primary_btn{}; // Connect or Disconnect
-    RECT aux_btn{};     // QR (if connected) or Forget (if saved)
+    RECT header_rect{};
+    RECT primary_btn{}; // Connect / Disconnect
+    RECT aux_btn{};     // QR / Forget / Enter New Key
+    RECT aux2_btn{};    // Secondary Forget when connected or saved
+    RECT show_btn{};    // Show/Hide password toggle
+    RECT cancel_btn{};  // Cancel inline entry
+    RECT pass_edit_rc{};
+    bool expanded = false;
+    bool has_password_input = false;
 };
 
 struct AppState {
     HWND hwnd = nullptr;
+    HWND edit_ssid = nullptr;
+    HWND edit_pass = nullptr;
+    WNDPROC orig_edit_ssid_proc = nullptr;
+    WNDPROC orig_edit_pass_proc = nullptr;
+    HBRUSH edit_bg_brush = nullptr;
+
     UINT wm_taskbar_created = 0;
+    UINT wm_open_wifi_flyout = 0;
     int dpi = 96;
+
     HICON icon_online = nullptr;
     HICON icon_standby = nullptr;
     HICON icon_large = nullptr;
+    HICON icon_wifi_current = nullptr;
+    int last_wifi_icon_key = -999;
+
     HFONT font_title = nullptr;
     HFONT font_bold = nullptr;
     HFONT font_regular = nullptr;
@@ -112,8 +144,8 @@ struct AppState {
     starnet::DiscoveryEngine fallback_discovery;
 
     std::mutex mu;
-    FlyoutTab active_tab = FlyoutTab::Devices;
-    bool pinned = true;
+    FlyoutTab active_tab = FlyoutTab::Wifi;
+    bool pinned = false; // Auto-dismisses like Win11 taskbar flyout unless user pins it!
     bool dialog_open = false;
     bool auto_clipboard_sync = false;
     std::string last_synced_clip;
@@ -135,9 +167,16 @@ struct AppState {
 
     std::vector<starnet::NetworkInterface> interfaces;
     std::vector<starnet::WifiNetwork> wifi_networks;
-    std::string wifi_diag_alert; // Non-empty when Win11 Wi-Fi bug / fault detected!
+    std::string wifi_diag_alert;
     bool wifi_hardened = false;
+    bool wifi_scanning = false;
     int wifi_scroll = 0;
+
+    // Inline Wi-Fi Connect state (Win11-style expandable card inside taskbar flyout!)
+    std::string expanded_ssid;
+    bool expanded_force_key = false;
+    bool joining_hidden = false;
+    bool show_password = false;
 
     std::vector<TrayPeer> peers;
     std::vector<std::string> status_lines;
@@ -146,7 +185,8 @@ struct AppState {
 
     int selected_index = 0;
     int hover_index = -1;
-    std::string status_text = "Drag & drop files onto any device below";
+    int hover_wifi_index = -1;
+    std::string status_text = "Click any Wi-Fi network above to connect";
     int progress_pct = 0;
     bool transferring = false;
     std::atomic<bool> polling{false};
@@ -156,15 +196,24 @@ struct AppState {
     RECT btn_refresh{};
     RECT btn_local_share{};
     RECT btn_close{};
-    RECT tab_rects[3]{};
+    RECT tab_rects[4]{};
     RECT btn_clipboard{};
     RECT btn_auto_clip{};
-    RECT btn_wifi_rescue{};
+    RECT btn_wifi_scan{};
     RECT btn_wifi_hidden{};
+    RECT btn_wifi_rescue{};
+    RECT btn_wifi_rescue_bar{};
     RECT btn_wifi_harden{};
     RECT btn_hotspot{};
+    RECT btn_hidden_connect{};
+    RECT btn_hidden_cancel{};
+    RECT btn_hidden_show{};
+    RECT btn_dns_cf{};
+    RECT btn_dns_q9{};
+    RECT btn_dns_auto{};
     RECT btn_copy_ip{};
     RECT btn_reconcile{};
+    RECT btn_net_reset{};
     RECT btn_console{};
     RECT drop_zone{};
     std::vector<CardLayout> cards;
@@ -180,13 +229,12 @@ int S(int px) {
 void enable_dpi_awareness() {
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (!u32) return;
-    // Dynamically load SetProcessDpiAwarenessContext (Win10 1703+) -> fallback SetProcessDPIAware (Vista+)
     typedef BOOL (WINAPI *SetCtxFn)(HANDLE);
     FARPROC p_ctx = GetProcAddress(u32, "SetProcessDpiAwarenessContext");
     if (p_ctx) {
         SetCtxFn fn = nullptr;
         std::memcpy(&fn, &p_ctx, sizeof(fn));
-        if (fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) return; // PER_MONITOR_AWARE_V2
+        if (fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) return;
     }
     typedef BOOL (WINAPI *SetAwareFn)(void);
     FARPROC p_aw = GetProcAddress(u32, "SetProcessDPIAware");
@@ -300,6 +348,109 @@ std::vector<std::string> split_lines(const std::string& text) {
     return out;
 }
 
+// ============================================================================
+// Crisp Anti-Aliased 32-bit ARGB Wi-Fi Signal Taskbar Icon (Pure GDI, XP-Win11)
+// ============================================================================
+
+HICON create_wifi_signal_icon(int lit_arcs, bool connected, bool fault) {
+    const int sz = 32;
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = sz;
+    bi.bV5Height = -sz; // top-down
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask   = 0x00FF0000u;
+    bi.bV5GreenMask = 0x0000FF00u;
+    bi.bV5BlueMask  = 0x000000FFu;
+    bi.bV5AlphaMask = 0xFF000000u;
+
+    void* bits = nullptr;
+    HDC screen_dc = GetDC(nullptr);
+    HBITMAP color_bmp = CreateDIBSection(screen_dc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen_dc);
+    if (!color_bmp || !bits) {
+        if (color_bmp) DeleteObject(color_bmp);
+        return LoadIconW(nullptr, IDI_APPLICATION);
+    }
+
+    auto* px = static_cast<uint32_t*>(bits);
+    std::memset(px, 0, static_cast<size_t>(sz * sz) * sizeof(uint32_t));
+
+    auto blend_px = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, double alpha) {
+        if (x < 0 || y < 0 || x >= sz || y >= sz || alpha <= 0.0) return;
+        uint8_t a = static_cast<uint8_t>(std::clamp(alpha, 0.0, 1.0) * 255.0);
+        // Premultiplied BGRA
+        uint8_t pr = static_cast<uint8_t>((r * a) / 255);
+        uint8_t pg = static_cast<uint8_t>((g * a) / 255);
+        uint8_t pb = static_cast<uint8_t>((b * a) / 255);
+        px[y * sz + x] = (static_cast<uint32_t>(a) << 24) |
+                         (static_cast<uint32_t>(pr) << 16) |
+                         (static_cast<uint32_t>(pg) << 8) | pb;
+    };
+
+    const double cx = 15.5;
+    const double cy = 24.5;
+    const double radii[3] = {7.2, 12.6, 18.0};
+
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            double dx = static_cast<double>(x) - cx;
+            double dy = static_cast<double>(y) - cy;
+            double dist = std::sqrt(dx * dx + dy * dy);
+
+            // Bottom Wi-Fi dot
+            if (dist <= 3.1) {
+                double cov = std::clamp(3.1 - dist, 0.0, 1.0);
+                if (fault) blend_px(x, y, 251, 146, 60, cov);
+                else if (connected) blend_px(x, y, 96, 205, 255, cov);
+                else blend_px(x, y, 160, 178, 204, cov * 0.9);
+                continue;
+            }
+
+            // Upper 96-degree fan for the 3 concentric Wi-Fi arcs
+            if (dy < 0.0 && std::abs(dx) <= -dy * 1.12) {
+                for (int a = 0; a < 3; ++a) {
+                    double d_ring = std::abs(dist - radii[a]);
+                    if (d_ring < 1.95) {
+                        double cov = std::clamp(1.95 - d_ring, 0.0, 1.0);
+                        bool is_lit = connected && (a < lit_arcs);
+                        if (fault) {
+                            blend_px(x, y, 245, 158, 11, cov * 0.92);
+                        } else if (is_lit) {
+                            blend_px(x, y, 96, 205, 255, cov);
+                        } else {
+                            blend_px(x, y, 148, 168, 198, cov * 0.42);
+                        }
+                    }
+                }
+            }
+
+            // Amber/Red alert badge dot in bottom-right when Win11 Wi-Fi bug detected!
+            if (fault) {
+                double bdx = static_cast<double>(x) - 25.0;
+                double bdy = static_cast<double>(y) - 24.0;
+                double bd = std::sqrt(bdx * bdx + bdy * bdy);
+                if (bd <= 5.5) {
+                    double cov = std::clamp(5.5 - bd, 0.0, 1.0);
+                    blend_px(x, y, 239, 68, 68, cov);
+                }
+            }
+        }
+    }
+
+    HBITMAP mask_bmp = CreateBitmap(sz, sz, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmMask = mask_bmp;
+    ii.hbmColor = color_bmp;
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(color_bmp);
+    DeleteObject(mask_bmp);
+    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
 HICON create_fallback_starnet_icon(COLORREF dot_color) {
     const int sz = 16;
     HDC screen_dc = GetDC(nullptr);
@@ -339,10 +490,14 @@ HICON create_fallback_starnet_icon(COLORREF dot_color) {
     return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
 }
 
-void add_or_update_tray_icon(DWORD action) {
+void add_or_update_tray_icons(DWORD action) {
     if (!g_app.hwnd) return;
-    std::wstring tip;
+    std::wstring main_tip;
+    std::wstring wifi_tip;
     bool online = false;
+    bool wifi_conn = false;
+    bool wifi_fault = false;
+    int wifi_arcs = 0;
     {
         std::lock_guard<std::mutex> lk(g_app.mu);
         online = g_app.daemon_connected || (g_app.wan_ip != "0.0.0.0");
@@ -351,9 +506,38 @@ void add_or_update_tray_icon(DWORD action) {
             << "Peers: " << g_app.peers.size()
             << " | Down " << format_rate(g_app.rx_kbps)
             << " Up " << format_rate(g_app.tx_kbps);
-        tip = utf8_to_wide(oss.str());
+        main_tip = utf8_to_wide(oss.str());
+
+        wifi_fault = !g_app.wifi_diag_alert.empty();
+        std::string conn_ssid, conn_band;
+        uint32_t conn_sig = 0;
+        for (const auto& wn : g_app.wifi_networks) {
+            if (wn.connected) {
+                wifi_conn = true;
+                conn_ssid = wn.ssid;
+                conn_sig = wn.signal_quality;
+                conn_band = wn.band;
+                break;
+            }
+        }
+        if (wifi_conn) {
+            wifi_arcs = (conn_sig >= 75) ? 3 : (conn_sig >= 40 ? 2 : 1);
+            std::ostringstream wos;
+            wos << "StarNet Wi-Fi: " << conn_ssid << " (" << conn_sig << "%"
+                << (conn_band.empty() ? "" : (" " + conn_band)) << ")\n"
+                << "IP: " << g_app.wan_ip << " - Click to connect/switch Wi-Fi";
+            wifi_tip = utf8_to_wide(wos.str());
+        } else if (wifi_fault) {
+            wifi_tip = L"StarNet Wi-Fi: Win11 Wi-Fi Bug Detected!\nClick to Revive & Connect Wi-Fi";
+        } else {
+            std::ostringstream wos;
+            wos << "StarNet Wi-Fi: Not connected (" << g_app.wifi_networks.size() << " networks)\n"
+                << "Click to open Wi-Fi flyout";
+            wifi_tip = utf8_to_wide(wos.str());
+        }
     }
 
+    // 1. Main StarNet Taskbar Icon (uID = 1)
     NOTIFYICONDATAW nid{};
     nid.cbSize = NOTIFYICONDATAW_V2_SIZE;
     nid.hWnd = g_app.hwnd;
@@ -361,16 +545,35 @@ void add_or_update_tray_icon(DWORD action) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_STARNET_TRAY;
     nid.hIcon = online ? g_app.icon_online : g_app.icon_standby;
-    copy_wstr(nid.szTip, 128, tip);
+    copy_wstr(nid.szTip, 128, main_tip);
     Shell_NotifyIconW(action, &nid);
+
+    // 2. Dedicated Wi-Fi Signal Taskbar Icon (uID = 2) — always available even when Win11 hides Wi-Fi!
+    int icon_key = (wifi_fault ? 100 : 0) + (wifi_conn ? (10 + wifi_arcs) : 0);
+    if (!g_app.icon_wifi_current || icon_key != g_app.last_wifi_icon_key) {
+        HICON next_icon = create_wifi_signal_icon(wifi_arcs, wifi_conn, wifi_fault);
+        if (g_app.icon_wifi_current) DestroyIcon(g_app.icon_wifi_current);
+        g_app.icon_wifi_current = next_icon;
+        g_app.last_wifi_icon_key = icon_key;
+    }
+
+    NOTIFYICONDATAW wid{};
+    wid.cbSize = NOTIFYICONDATAW_V2_SIZE;
+    wid.hWnd = g_app.hwnd;
+    wid.uID = 2;
+    wid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    wid.uCallbackMessage = WM_STARNET_WIFI_TRAY;
+    wid.hIcon = g_app.icon_wifi_current;
+    copy_wstr(wid.szTip, 128, wifi_tip);
+    Shell_NotifyIconW(action, &wid);
 }
 
-void show_tray_balloon(const std::wstring& title, const std::wstring& text) {
+void show_tray_balloon(const std::wstring& title, const std::wstring& text, UINT icon_id = 2) {
     if (!g_app.hwnd) return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = NOTIFYICONDATAW_V2_SIZE;
     nid.hWnd = g_app.hwnd;
-    nid.uID = 1;
+    nid.uID = icon_id;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
     copy_wstr(nid.szInfoTitle, 64, title);
@@ -413,132 +616,51 @@ std::string get_win32_clipboard_text() {
 }
 
 // ============================================================================
-// Native Win32 Wi-Fi Password / Hidden SSID Modal (Zero external dependencies)
+// Subclassed Inline EDIT Controls (Enter = Connect, Esc = Collapse, Tab = Next)
 // ============================================================================
 
-struct WifiPromptData {
-    std::string ssid;
-    std::string passphrase;
-    std::string auth;
-    bool hidden = false;
-    bool allow_edit_ssid = false;
-    bool accepted = false;
-    HWND edit_ssid = nullptr;
-    HWND edit_pass = nullptr;
-    HWND chk_show = nullptr;
-    HWND chk_hidden = nullptr;
-};
-
-LRESULT CALLBACK wifi_prompt_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* d = reinterpret_cast<WifiPromptData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    switch (msg) {
-        case WM_CREATE: {
-            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            d = reinterpret_cast<WifiPromptData*>(cs->lpCreateParams);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(d));
-
-            HFONT f = g_app.font_regular ? g_app.font_regular : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-            auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, int id) {
-                HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style,
-                                         S(x), S(y), S(w), S(h), hwnd,
-                                         reinterpret_cast<HMENU>(static_cast<intptr_t>(id)), nullptr, nullptr);
-                SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
-                return c;
-            };
-            mk(L"STATIC", L"Wi-Fi Network Name (SSID):", 0, 14, 12, 290, 18, 0);
-            d->edit_ssid = mk(L"EDIT", utf8_to_wide(d->ssid).c_str(),
-                              WS_BORDER | ES_AUTOHSCROLL | (d->allow_edit_ssid ? 0 : ES_READONLY),
-                              14, 32, 310, 24, 101);
-            mk(L"STATIC", L"Password (leave empty for Open / Saved):", 0, 14, 64, 290, 18, 0);
-            d->edit_pass = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD,
-                              14, 84, 310, 24, 102);
-            d->chk_show = mk(L"BUTTON", L"Show password", BS_AUTOCHECKBOX, 14, 114, 140, 20, 103);
-            d->chk_hidden = mk(L"BUTTON", L"Hidden network", BS_AUTOCHECKBOX, 170, 114, 140, 20, 104);
-            if (d->hidden) SendMessageW(d->chk_hidden, BM_SETCHECK, BST_CHECKED, 0);
-
-            mk(L"BUTTON", L"Connect", BS_DEFPUSHBUTTON, 150, 146, 84, 28, IDOK);
-            mk(L"BUTTON", L"Cancel", BS_PUSHBUTTON, 240, 146, 84, 28, IDCANCEL);
-            SetFocus(d->allow_edit_ssid ? d->edit_ssid : d->edit_pass);
+LRESULT CALLBACK inline_edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    bool is_ssid = (hwnd == g_app.edit_ssid);
+    WNDPROC orig = is_ssid ? g_app.orig_edit_ssid_proc : g_app.orig_edit_pass_proc;
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN) {
+            PostMessageW(g_app.hwnd, WM_STARNET_EDIT_OK, 0, 0);
             return 0;
         }
-        case WM_COMMAND: {
-            int id = LOWORD(wp);
-            if (id == 103 && d && d->edit_pass) {
-                bool show = (SendMessageW(d->chk_show, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                SendMessageW(d->edit_pass, EM_SETPASSWORDCHAR, show ? 0 : L'*', 0);
-                InvalidateRect(d->edit_pass, nullptr, TRUE);
-                return 0;
-            }
-            if (id == IDOK && d) {
-                wchar_t sb[128]{}, pb[256]{};
-                GetWindowTextW(d->edit_ssid, sb, 128);
-                GetWindowTextW(d->edit_pass, pb, 256);
-                d->ssid = wide_to_utf8(sb);
-                d->passphrase = wide_to_utf8(pb);
-                d->hidden = (SendMessageW(d->chk_hidden, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                d->accepted = !d->ssid.empty();
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            if (id == IDCANCEL) {
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            break;
-        }
-        case WM_CLOSE:
-            DestroyWindow(hwnd);
+        if (wp == VK_ESCAPE) {
+            PostMessageW(g_app.hwnd, WM_STARNET_EDIT_ESC, 0, 0);
             return 0;
+        }
+        if (wp == VK_TAB && g_app.edit_ssid && g_app.edit_pass && IsWindowVisible(g_app.edit_ssid)) {
+            SetFocus(is_ssid ? g_app.edit_pass : g_app.edit_ssid);
+            return 0;
+        }
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    if (msg == WM_CHAR && (wp == '\r' || wp == '\n' || wp == '\t' || wp == 27)) {
+        return 0; // Suppress system beep on Enter/Esc/Tab
+    }
+    return CallWindowProcW(orig, hwnd, msg, wp, lp);
 }
 
-bool show_wifi_connect_modal(HWND owner, WifiPromptData& data) {
-    static bool s_reg = false;
-    if (!s_reg) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = wifi_prompt_proc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"StarNetWifiPromptClass";
-        RegisterClassExW(&wc);
-        s_reg = true;
-    }
+void hide_inline_inputs() {
+    if (g_app.edit_ssid && IsWindowVisible(g_app.edit_ssid)) ShowWindow(g_app.edit_ssid, SW_HIDE);
+    if (g_app.edit_pass && IsWindowVisible(g_app.edit_pass)) ShowWindow(g_app.edit_pass, SW_HIDE);
+}
+
+void collapse_inline_wifi_editor() {
     {
         std::lock_guard<std::mutex> lk(g_app.mu);
-        g_app.dialog_open = true;
+        g_app.expanded_ssid.clear();
+        g_app.expanded_force_key = false;
+        g_app.joining_hidden = false;
+        g_app.show_password = false;
     }
-
-    RECT rc{};
-    GetWindowRect(owner, &rc);
-    int w = S(354), h = S(222);
-    int x = rc.left + ((rc.right - rc.left) - w) / 2;
-    int y = rc.top + ((rc.bottom - rc.top) - h) / 2;
-
-    HWND dlg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
-                               L"StarNetWifiPromptClass",
-                               L"StarNet Wi-Fi Connect (Bypass Win11)",
-                               WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                               x, y, w, h, owner, nullptr, GetModuleHandleW(nullptr), &data);
-    if (dlg) {
-        EnableWindow(owner, FALSE);
-        MSG m{};
-        while (IsWindow(dlg) && GetMessageW(&m, nullptr, 0, 0) > 0) {
-            if (!IsDialogMessageW(dlg, &m)) {
-                TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
-        }
-        EnableWindow(owner, TRUE);
-        SetForegroundWindow(owner);
+    if (g_app.edit_ssid) SetWindowTextW(g_app.edit_ssid, L"");
+    if (g_app.edit_pass) {
+        SetWindowTextW(g_app.edit_pass, L"");
+        SendMessageW(g_app.edit_pass, EM_SETPASSWORDCHAR, L'*', 0);
     }
-    {
-        std::lock_guard<std::mutex> lk(g_app.mu);
-        g_app.dialog_open = false;
-    }
-    return data.accepted;
+    hide_inline_inputs();
 }
 
 // ============================================================================
@@ -637,30 +759,72 @@ void show_wifi_qr_popup(HWND owner, const std::string& ssid, const std::string& 
 }
 
 // ============================================================================
-// Flyout Positioning, Polling & Actions
+// Smart Taskbar-Edge Flyout Positioning (Multi-Monitor + Any Taskbar Edge)
 // ============================================================================
 
-void position_flyout_near_tray(HWND hwnd) {
+void position_flyout_near_tray(HWND hwnd, bool use_cursor_monitor = true) {
+    POINT cur{};
+    GetCursorPos(&cur);
+
     RECT work{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = use_cursor_monitor ? MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST)
+                                      : MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    }
+
     int fw = S(BASE_FLYOUT_W);
     int fh = S(BASE_FLYOUT_H);
-    int x = work.right - fw - S(12);
-    int y = work.bottom - fh - S(12);
-    if (x < work.left + 8) x = work.left + 8;
-    if (y < work.top + 8) y = work.top + 8;
+    int margin = S(10);
+
+    // Anchor horizontally near tray icon (right-aligned for bottom/top taskbar)
+    int x = work.right - fw - margin;
+    int y = work.bottom - fh - margin;
+
+    if (use_cursor_monitor && mon) {
+        // Detect top/left taskbar edges cleanly
+        if (mi.rcWork.top > mi.rcMonitor.top) {
+            y = work.top + margin; // Top taskbar
+        } else if (mi.rcWork.left > mi.rcMonitor.left) {
+            x = work.left + margin; // Left taskbar
+        } else if (cur.x >= work.left && cur.x <= work.right) {
+            // Center-bias toward clicked tray icon while clamping to right edge
+            int centered = cur.x - fw / 2;
+            if (centered > work.right - fw - margin) centered = work.right - fw - margin;
+            if (centered < work.left + margin) centered = work.left + margin;
+            x = centered;
+        }
+    }
+
+    if (x < work.left + margin) x = work.left + margin;
+    if (y < work.top + margin) y = work.top + margin;
+    if (x + fw > work.right - margin) x = std::max(static_cast<int>(work.left), static_cast<int>(work.right) - fw - margin);
+    if (y + fh > work.bottom - margin) y = std::max(static_cast<int>(work.top), static_cast<int>(work.bottom) - fh - margin);
+
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, fw, fh, SWP_NOACTIVATE);
 }
 
-void toggle_flyout(HWND hwnd, bool force_show = false, FlyoutTab* select_tab = nullptr) {
+void open_or_toggle_flyout(HWND hwnd, bool force_show, FlyoutTab* select_tab, bool near_cursor = true) {
+    bool tab_changed = false;
     if (select_tab) {
         std::lock_guard<std::mutex> lk(g_app.mu);
-        g_app.active_tab = *select_tab;
+        if (g_app.active_tab != *select_tab) {
+            g_app.active_tab = *select_tab;
+            tab_changed = true;
+        }
     }
-    if (IsWindowVisible(hwnd) && !force_show && !select_tab) {
+    if (tab_changed) {
+        hide_inline_inputs();
+    }
+    if (IsWindowVisible(hwnd) && !force_show && !tab_changed) {
+        hide_inline_inputs();
         ShowWindow(hwnd, SW_HIDE);
     } else {
-        position_flyout_near_tray(hwnd);
+        position_flyout_near_tray(hwnd, near_cursor);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -669,6 +833,10 @@ void toggle_flyout(HWND hwnd, bool force_show = false, FlyoutTab* select_tab = n
 
 void poll_state_once(bool include_wifi) {
     if (g_app.polling.exchange(true)) return;
+    if (include_wifi) {
+        std::lock_guard<std::mutex> lk(g_app.mu);
+        g_app.wifi_scanning = true;
+    }
 
     // 1. Live OS adapters & 64-bit throughput delta
     auto ifaces = g_app.hal ? g_app.hal->list_interfaces() : std::vector<starnet::NetworkInterface>{};
@@ -715,12 +883,8 @@ void poll_state_once(bool include_wifi) {
                 fetched_peers.push_back(std::move(p));
             }
         }
-        if (auto s = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "status")) {
-            st_lines = split_lines(*s);
-        }
-        if (auto l = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "leases")) {
-            ls_lines = split_lines(*l);
-        }
+        if (auto s = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "status")) st_lines = split_lines(*s);
+        if (auto l = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "leases")) ls_lines = split_lines(*l);
     } else {
         for (const auto& dp : g_app.fallback_discovery.list_peers()) {
             TrayPeer p;
@@ -736,65 +900,58 @@ void poll_state_once(bool include_wifi) {
         }
     }
 
-    // 3. Poll Wi-Fi & Win11 Health Diagnostics via StarNetService IPC first (bypasses 24H2 Location Lockout!)
+    // 3. Always keep Wi-Fi list & Win11 diagnostics fresh (via LocalSystem IPC first!)
     std::vector<starnet::WifiNetwork> wifi;
     std::string diag_alert;
     bool hardened = false;
-    bool scan_wifi_now = include_wifi;
-    {
-        std::lock_guard<std::mutex> lk(g_app.mu);
-        if (g_app.active_tab == FlyoutTab::Network) scan_wifi_now = true;
-    }
-    if (scan_wifi_now) {
-        bool got_via_ipc = false;
-        if (connected) {
-            std::string wcmd = include_wifi ? "wifi-scan-raw active" : "wifi-scan-raw";
-            if (auto wr = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, wcmd)) {
-                got_via_ipc = true;
-                for (const auto& line : split_lines(*wr)) {
-                    std::vector<std::string> p;
-                    std::stringstream ss(line);
-                    std::string tok;
-                    while (std::getline(ss, tok, '|')) p.push_back(tok);
-                    if (p.size() >= 10) {
-                        starnet::WifiNetwork w;
-                        w.ssid = starnet::ipc_hex_decode(p[0]);
-                        try { w.signal_quality = static_cast<uint32_t>(std::stoul(p[1])); } catch (...) {}
-                        w.auth = p[2];
-                        w.cipher = p[3];
-                        w.secured = (p[4] == "1");
-                        w.connected = (p[5] == "1");
-                        w.has_profile = (p[6] == "1");
-                        w.band = p[7];
-                        try { w.channel = static_cast<uint32_t>(std::stoul(p[8])); } catch (...) {}
-                        w.bssid = p[9];
-                        wifi.push_back(std::move(w));
-                    }
+    bool got_via_ipc = false;
+    if (connected) {
+        std::string wcmd = include_wifi ? "wifi-scan-raw active" : "wifi-scan-raw";
+        if (auto wr = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, wcmd)) {
+            got_via_ipc = true;
+            for (const auto& line : split_lines(*wr)) {
+                std::vector<std::string> p;
+                std::stringstream ss(line);
+                std::string tok;
+                while (std::getline(ss, tok, '|')) p.push_back(tok);
+                if (p.size() >= 10) {
+                    starnet::WifiNetwork w;
+                    w.ssid = starnet::ipc_hex_decode(p[0]);
+                    try { w.signal_quality = static_cast<uint32_t>(std::stoul(p[1])); } catch (...) {}
+                    w.auth = p[2];
+                    w.cipher = p[3];
+                    w.secured = (p[4] == "1");
+                    w.connected = (p[5] == "1");
+                    w.has_profile = (p[6] == "1");
+                    w.band = p[7];
+                    try { w.channel = static_cast<uint32_t>(std::stoul(p[8])); } catch (...) {}
+                    w.bssid = p[9];
+                    wifi.push_back(std::move(w));
                 }
             }
-            if (auto dr = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-diag-raw")) {
-                for (const auto& line : split_lines(*dr)) {
-                    std::vector<std::string> p;
-                    std::stringstream ss(line);
-                    std::string tok;
-                    while (std::getline(ss, tok, '|')) p.push_back(tok);
-                    if (p.size() >= 8) {
-                        if (p[5] == "1") hardened = true;
-                        if (p[7] != "Healthy" && diag_alert.empty()) {
-                            diag_alert = p[0] + ": " + p[7];
-                        }
+        }
+        if (auto dr = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-diag-raw")) {
+            for (const auto& line : split_lines(*dr)) {
+                std::vector<std::string> p;
+                std::stringstream ss(line);
+                std::string tok;
+                while (std::getline(ss, tok, '|')) p.push_back(tok);
+                if (p.size() >= 8) {
+                    if (p[5] == "1") hardened = true;
+                    if (p[7] != "Healthy" && diag_alert.empty()) {
+                        diag_alert = p[0] + ": " + p[7];
                     }
                 }
             }
         }
-        if (!got_via_ipc && g_app.hal) {
-            if (include_wifi) g_app.hal->trigger_wifi_scan();
-            wifi = g_app.hal->scan_wifi();
-            for (const auto& d : g_app.hal->diagnose_wifi()) {
-                if (d.pnp_power_hardened) hardened = true;
-                if (d.diagnosis != "Healthy" && diag_alert.empty()) {
-                    diag_alert = d.description + ": " + d.diagnosis;
-                }
+    }
+    if (!got_via_ipc && g_app.hal) {
+        if (include_wifi) g_app.hal->trigger_wifi_scan();
+        wifi = g_app.hal->scan_wifi();
+        for (const auto& d : g_app.hal->diagnose_wifi()) {
+            if (d.pnp_power_hardened) hardened = true;
+            if (d.diagnosis != "Healthy" && diag_alert.empty()) {
+                diag_alert = d.description + ": " + d.diagnosis;
             }
         }
     }
@@ -821,12 +978,12 @@ void poll_state_once(bool include_wifi) {
         g_app.has_prev_sample = true;
 
         g_app.interfaces = std::move(ifaces);
-        if (scan_wifi_now) {
-            g_app.wifi_networks = std::move(wifi);
-            g_app.wifi_diag_alert = std::move(diag_alert);
-            g_app.wifi_hardened = hardened;
-            if (g_app.wifi_scroll > static_cast<int>(g_app.wifi_networks.size())) g_app.wifi_scroll = 0;
-        }
+        g_app.wifi_networks = std::move(wifi);
+        g_app.wifi_diag_alert = std::move(diag_alert);
+        g_app.wifi_hardened = hardened;
+        g_app.wifi_scanning = false;
+        if (g_app.wifi_scroll >= static_cast<int>(g_app.wifi_networks.size())) g_app.wifi_scroll = 0;
+
         g_app.daemon_connected = connected;
         g_app.peers = std::move(fetched_peers);
         if (!st_lines.empty()) g_app.status_lines = std::move(st_lines);
@@ -856,6 +1013,7 @@ void poll_state_once(bool include_wifi) {
 
 void trigger_wifi_connect_async(const std::string& ssid, const std::string& pass,
                                 const std::string& auth, bool hidden) {
+    collapse_inline_wifi_editor();
     {
         std::lock_guard<std::mutex> lk(g_app.mu);
         g_app.status_text = "Connecting to Wi-Fi '" + ssid + "'...";
@@ -880,10 +1038,53 @@ void trigger_wifi_connect_async(const std::string& ssid, const std::string& pass
             g_app.status_text = msg;
         }
         PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
-        show_tray_balloon(L"StarNet Wi-Fi", utf8_to_wide(msg));
+        show_tray_balloon(L"StarNet Wi-Fi", utf8_to_wide(msg), 2);
         Sleep(1800);
         poll_state_once(true);
     }).detach();
+}
+
+void submit_inline_wifi_form() {
+    bool is_hidden = false;
+    std::string target_ssid;
+    std::string auth_hint;
+    {
+        std::lock_guard<std::mutex> lk(g_app.mu);
+        is_hidden = g_app.joining_hidden;
+        target_ssid = g_app.expanded_ssid;
+        for (const auto& wn : g_app.wifi_networks) {
+            if (wn.ssid == target_ssid) {
+                auth_hint = wn.auth;
+                break;
+            }
+        }
+    }
+
+    if (is_hidden) {
+        wchar_t sb[128]{}, pb[256]{};
+        if (g_app.edit_ssid) GetWindowTextW(g_app.edit_ssid, sb, 128);
+        if (g_app.edit_pass) GetWindowTextW(g_app.edit_pass, pb, 256);
+        std::string ssid = wide_to_utf8(sb);
+        std::string pass = wide_to_utf8(pb);
+        if (ssid.empty()) {
+            std::lock_guard<std::mutex> lk(g_app.mu);
+            g_app.status_text = "Enter a Hidden Network SSID first.";
+            InvalidateRect(g_app.hwnd, nullptr, FALSE);
+            if (g_app.edit_ssid) SetFocus(g_app.edit_ssid);
+            return;
+        }
+        trigger_wifi_connect_async(ssid, pass, pass.empty() ? "OPEN" : "WPA2-PSK", true);
+        return;
+    }
+
+    if (!target_ssid.empty()) {
+        wchar_t pb[256]{};
+        if (g_app.edit_pass && IsWindowVisible(g_app.edit_pass)) {
+            GetWindowTextW(g_app.edit_pass, pb, 256);
+        }
+        std::string pass = wide_to_utf8(pb);
+        trigger_wifi_connect_async(target_ssid, pass, auth_hint, false);
+    }
 }
 
 void trigger_wifi_rescue_async() {
@@ -907,8 +1108,71 @@ void trigger_wifi_rescue_async() {
             g_app.status_text = summary;
         }
         PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
-        show_tray_balloon(L"StarNet Wi-Fi Rescue", utf8_to_wide(summary));
+        show_tray_balloon(L"StarNet Wi-Fi Rescue", utf8_to_wide(summary), 2);
         poll_state_once(true);
+    }).detach();
+}
+
+void trigger_wifi_disconnect_async() {
+    collapse_inline_wifi_editor();
+    std::thread([]() {
+        if (!starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-disconnect")) {
+            if (g_app.hal) g_app.hal->disconnect_wifi();
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_app.mu);
+            g_app.status_text = "Disconnected from Wi-Fi";
+        }
+        PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
+        poll_state_once(true);
+    }).detach();
+}
+
+void trigger_wifi_qr_for_ssid(HWND hwnd, const std::string& ssid, const std::string& auth) {
+    std::string payload;
+    if (auto r = starnet::IpcClient::send_command(
+            g_app.cfg.ipc_endpoint, "wifi-qr-hex " + (ssid.empty() ? "-" : starnet::ipc_hex_encode(ssid)))) {
+        if (r->rfind("OK ", 0) == 0) {
+            payload = r->substr(3);
+            while (!payload.empty() && (payload.back() == '\n' || payload.back() == '\r')) payload.pop_back();
+        }
+    }
+    if (payload.empty() && !ssid.empty()) {
+        payload = starnet::QrCode::format_wifi_payload(ssid, "", auth, false);
+    }
+    if (!payload.empty()) {
+        show_wifi_qr_popup(hwnd, ssid.empty() ? "Wi-Fi" : ssid, payload);
+    }
+}
+
+void trigger_hotspot_toggle_async() {
+    std::thread([]() {
+        bool next_state = false;
+        { std::lock_guard<std::mutex> lk(g_app.mu); next_state = !g_app.hotspot_active; }
+        bool ok = false;
+        if (next_state) {
+            if (auto r = starnet::IpcClient::send_command(
+                    g_app.cfg.ipc_endpoint,
+                    "hotspot-start-hex " + starnet::ipc_hex_encode("StarNet-Hotspot") + " " +
+                    starnet::ipc_hex_encode("StarNetShare2026"))) {
+                ok = (r->rfind("OK", 0) == 0);
+            } else if (g_app.hal) {
+                ok = g_app.hal->set_wifi_hotspot(true, "StarNet-Hotspot", "StarNetShare2026");
+            }
+        } else {
+            if (auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "hotspot-stop")) {
+                ok = (r->rfind("OK", 0) == 0);
+            } else if (g_app.hal) {
+                ok = g_app.hal->set_wifi_hotspot(false, "", "");
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_app.mu);
+            if (ok) g_app.hotspot_active = next_state;
+            g_app.status_text = ok ? (next_state ? "Mobile Hotspot 'StarNet-Hotspot' started!" : "Hotspot stopped.")
+                                   : "Hotspot toggle failed (requires Wi-Fi adapter / Admin)";
+        }
+        PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
     }).detach();
 }
 
@@ -997,15 +1261,12 @@ void start_upload_files_to_peer(const TrayPeer& peer, std::vector<std::wstring> 
             g_app.status_text = summary;
         }
         PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
-        show_tray_balloon(L"StarNet File Transfer", utf8_to_wide(summary));
+        show_tray_balloon(L"StarNet File Transfer", utf8_to_wide(summary), 1);
     }).detach();
 }
 
 void pick_and_send_files(HWND hwnd, const TrayPeer& peer) {
-    {
-        std::lock_guard<std::mutex> lk(g_app.mu);
-        g_app.dialog_open = true;
-    }
+    { std::lock_guard<std::mutex> lk(g_app.mu); g_app.dialog_open = true; }
     std::vector<wchar_t> buf(32768, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -1017,10 +1278,7 @@ void pick_and_send_files(HWND hwnd, const TrayPeer& peer) {
     ofn.lpstrTitle = L"Select files to stream via StarNet";
 
     BOOL ok = GetOpenFileNameW(&ofn);
-    {
-        std::lock_guard<std::mutex> lk(g_app.mu);
-        g_app.dialog_open = false;
-    }
+    { std::lock_guard<std::mutex> lk(g_app.mu); g_app.dialog_open = false; }
     if (!ok) return;
 
     std::vector<std::wstring> files;
@@ -1065,7 +1323,7 @@ void sync_clipboard_with_selected_peer(bool silent = false) {
                 std::lock_guard<std::mutex> lk(g_app.mu);
                 g_app.status_text = has_peer ? ("Synced clipboard -> " + peer.name) : "Updated local StarNet clipboard";
             }
-            if (!silent) show_tray_balloon(L"StarNet Clipboard", L"Clipboard synced to StarNet mesh.");
+            if (!silent) show_tray_balloon(L"StarNet Clipboard", L"Clipboard synced to StarNet mesh.", 1);
         } else if (has_peer && !silent) {
             int st = 0;
             auto remote = starnet::FileShareClient::http_get(peer.ip, peer.fs_port, "/__starnet/clipboard",
@@ -1092,14 +1350,15 @@ void draw_rounded_box(HDC hdc, const RECT& r, COLORREF fill, COLORREF border, in
     DeleteObject(pn);
 }
 
-void draw_signal_bars(HDC hdc, int x, int y, uint32_t quality) {
+void draw_signal_bars(HDC hdc, int x, int y, uint32_t quality, bool connected) {
     int bars = (quality >= 80) ? 4 : (quality >= 55 ? 3 : (quality >= 30 ? 2 : (quality > 0 ? 1 : 0)));
+    COLORREF lit_col = connected ? RGB(96, 205, 255) : RGB(74, 222, 128);
     for (int i = 0; i < 4; ++i) {
         int bh = S(4 + i * 3);
         int bx = x + i * S(4);
         int by = y + S(14) - bh;
         RECT r{bx, by, bx + S(3), y + S(14)};
-        HBRUSH br = CreateSolidBrush(i < bars ? RGB(74, 222, 128) : RGB(56, 70, 96));
+        HBRUSH br = CreateSolidBrush(i < bars ? lit_col : RGB(56, 70, 96));
         FillRect(hdc, &r, br);
         DeleteObject(br);
     }
@@ -1144,13 +1403,20 @@ void apply_quick_dns(const std::string& csv, const std::string& label) {
             ok = g_app.hal->configure_dns_servers(adapter, ips);
         }
         std::string msg = ok ? ("DNS switched to " + label) : ("DNS switch failed (needs Admin / Service)");
-        {
-            std::lock_guard<std::mutex> lk(g_app.mu);
-            g_app.status_text = msg;
-        }
+        { std::lock_guard<std::mutex> lk(g_app.mu); g_app.status_text = msg; }
         PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
-        show_tray_balloon(L"StarNet DNS", utf8_to_wide(msg));
+        show_tray_balloon(L"StarNet DNS", utf8_to_wide(msg), 1);
     }).detach();
+}
+
+void sync_inline_edit_position(HWND ctrl, const RECT& rc, bool visible) {
+    if (!ctrl) return;
+    if (!visible) {
+        if (IsWindowVisible(ctrl)) ShowWindow(ctrl, SW_HIDE);
+        return;
+    }
+    SetWindowPos(ctrl, HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void paint_flyout(HWND hwnd) {
@@ -1179,16 +1445,17 @@ void paint_flyout(HWND hwnd) {
     DeleteObject(border_pen);
     SetBkMode(mem, TRANSPARENT);
 
-    FlyoutTab tab = FlyoutTab::Devices;
-    bool pinned = true, daemon_ok = false, hotspot_on = false, auto_clip = false, hardened = false;
-    std::string wan_name, wan_ip, wan_ipv6, status_copy, diag_alert;
+    FlyoutTab tab = FlyoutTab::Wifi;
+    bool pinned = false, daemon_ok = false, hotspot_on = false, auto_clip = false;
+    bool hardened = false, scanning = false, join_hidden = false, show_pass = false, force_key = false;
+    std::string wan_name, wan_ip, wan_ipv6, status_copy, diag_alert, exp_ssid;
     double rx_kbps = 0, tx_kbps = 0;
     std::deque<double> rx_hist, tx_hist;
     std::vector<TrayPeer> peers_copy;
     std::vector<starnet::NetworkInterface> ifaces_copy;
     std::vector<starnet::WifiNetwork> wifi_copy;
     std::vector<std::string> status_lines_copy, lease_lines_copy;
-    int selected = 0, hovered = -1, progress = 0, wscroll = 0;
+    int selected = 0, hovered = -1, hover_wifi = -1, progress = 0, wscroll = 0;
     {
         std::lock_guard<std::mutex> lk(g_app.mu);
         tab = g_app.active_tab;
@@ -1206,13 +1473,19 @@ void paint_flyout(HWND hwnd) {
         wifi_copy = g_app.wifi_networks;
         diag_alert = g_app.wifi_diag_alert;
         hardened = g_app.wifi_hardened;
+        scanning = g_app.wifi_scanning;
         wscroll = g_app.wifi_scroll;
+        exp_ssid = g_app.expanded_ssid;
+        force_key = g_app.expanded_force_key;
+        join_hidden = g_app.joining_hidden;
+        show_pass = g_app.show_password;
         status_lines_copy = g_app.status_lines;
         lease_lines_copy = g_app.lease_lines;
         hotspot_on = g_app.hotspot_active;
         auto_clip = g_app.auto_clipboard_sync;
         selected = g_app.selected_index;
         hovered = g_app.hover_index;
+        hover_wifi = g_app.hover_wifi_index;
         status_copy = g_app.status_text;
         progress = g_app.progress_pct;
     }
@@ -1228,27 +1501,26 @@ void paint_flyout(HWND hwnd) {
     DeleteObject(hbr);
 
     if (g_app.icon_large) {
-        DrawIconEx(mem, S(12), S(12), g_app.icon_large, S(28), S(28), 0, nullptr, DI_NORMAL);
+        DrawIconEx(mem, S(12), S(11), g_app.icon_large, S(28), S(28), 0, nullptr, DI_NORMAL);
     }
     SelectObject(mem, g_app.font_title);
     SetTextColor(mem, RGB(242, 248, 255));
-    RECT title_rc{S(48), S(8), S(220), S(30)};
+    RECT title_rc{S(46), S(7), S(220), S(29)};
     DrawTextW(mem, L"StarNet", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(mem, g_app.font_small);
     SetTextColor(mem, daemon_ok ? RGB(74, 222, 128) : RGB(250, 204, 21));
-    RECT sub_rc{S(48), S(30), S(245), S(46)};
-    std::wstring sub = daemon_ok ? L"● Service Active  •  Win11 Wi-Fi Guard" : L"● Direct Mode (Start StarNetService)";
+    RECT sub_rc{S(46), S(29), S(240), S(45)};
+    std::wstring sub = daemon_ok ? L"● Service Active • Win11 Wi-Fi Guard" : L"● Direct Mode (Start StarNetService)";
     DrawTextW(mem, sub.c_str(), -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // Live uplink text + mini RX/TX sparkline bar graph
     SetTextColor(mem, RGB(154, 184, 222));
-    RECT net_rc{S(12), S(54), w - S(106), S(76)};
+    RECT net_rc{S(12), S(52), w - S(104), S(74)};
     std::wstring net_line = utf8_to_wide(wan_name + " (" + wan_ip + ")  ↓" +
                                          format_rate(rx_kbps) + " ↑" + format_rate(tx_kbps));
     DrawTextW(mem, net_line.c_str(), -1, &net_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    RECT spk{w - S(98), S(50), w - S(10), S(76)};
+    RECT spk{w - S(96), S(48), w - S(10), S(74)};
     draw_rounded_box(mem, spk, RGB(14, 20, 32), RGB(44, 60, 86), 4);
     if (!rx_hist.empty()) {
         double max_v = 10.0;
@@ -1268,11 +1540,10 @@ void paint_flyout(HWND hwnd) {
         }
     }
 
-    // Header buttons
-    g_app.btn_pin         = {w - S(182), S(12), w - S(136), S(36)};
-    g_app.btn_refresh     = {w - S(130), S(12), w - S(86),  S(36)};
-    g_app.btn_local_share = {w - S(80),  S(12), w - S(36),  S(36)};
-    g_app.btn_close       = {w - S(30),  S(12), w - S(8),   S(36)};
+    g_app.btn_pin         = {w - S(176), S(11), w - S(132), S(35)};
+    g_app.btn_refresh     = {w - S(126), S(11), w - S(84),  S(35)};
+    g_app.btn_local_share = {w - S(78),  S(11), w - S(36),  S(35)};
+    g_app.btn_close       = {w - S(30),  S(11), w - S(8),   S(35)};
 
     draw_rounded_box(mem, g_app.btn_pin, pinned ? RGB(24, 92, 168) : RGB(36, 46, 66),
                      pinned ? RGB(64, 156, 255) : RGB(64, 82, 114), 6);
@@ -1287,11 +1558,11 @@ void paint_flyout(HWND hwnd) {
     DrawTextW(mem, L"Share", -1, &g_app.btn_local_share, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     DrawTextW(mem, L"X", -1, &g_app.btn_close, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // ---- 3-TAB BAR ----
+    // ---- 4-TAB BAR (Wi-Fi | Devices | Adapters | Stack) ----
     int tab_y = header_h + S(6);
-    int tab_w = (w - S(36)) / 3;
-    const wchar_t* tab_labels[3] = {L"Devices & Drop", L"Network & Wi-Fi", L"Info & Stack"};
-    for (int i = 0; i < 3; ++i) {
+    int tab_w = (w - S(42)) / 4;
+    const wchar_t* tab_labels[4] = {L"Wi-Fi", L"Devices", L"Adapters", L"Stack"};
+    for (int i = 0; i < 4; ++i) {
         g_app.tab_rects[i] = {S(12) + i * (tab_w + S(6)), tab_y, S(12) + i * (tab_w + S(6)) + tab_w, tab_y + tabbar_h - S(6)};
         bool active = (static_cast<int>(tab) == i);
         draw_rounded_box(mem, g_app.tab_rects[i],
@@ -1302,22 +1573,312 @@ void paint_flyout(HWND hwnd) {
         DrawTextW(mem, tab_labels[i], -1, &g_app.tab_rects[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    int content_top = header_h + tabbar_h + S(10);
+    int content_top = header_h + tabbar_h + S(8);
     int content_bottom = h - footer_h - S(8);
+
+    // Clear tab-specific hit-rects
     g_app.cards.clear();
     g_app.wifi_rows.clear();
     g_app.btn_clipboard = {};
     g_app.btn_auto_clip = {};
-    g_app.btn_wifi_rescue = {};
+    g_app.btn_wifi_scan = {};
     g_app.btn_wifi_hidden = {};
+    g_app.btn_wifi_rescue = {};
+    g_app.btn_wifi_rescue_bar = {};
     g_app.btn_wifi_harden = {};
     g_app.btn_hotspot = {};
+    g_app.btn_hidden_connect = {};
+    g_app.btn_hidden_cancel = {};
+    g_app.btn_hidden_show = {};
+    g_app.btn_dns_cf = {};
+    g_app.btn_dns_q9 = {};
+    g_app.btn_dns_auto = {};
     g_app.btn_copy_ip = {};
     g_app.btn_reconcile = {};
+    g_app.btn_net_reset = {};
     g_app.btn_console = {};
 
-    // ---- TAB 1: DEVICES & DRAG-AND-DROP ----
-    if (tab == FlyoutTab::Devices) {
+    RECT desired_ssid_rc{};
+    RECT desired_pass_rc{};
+    bool show_ssid_edit = false;
+    bool show_pass_edit = false;
+
+    // ---- TAB 0: DEDICATED WINDOWS 11-STYLE WI-FI CONNECT FLYOUT ----
+    if (tab == FlyoutTab::Wifi) {
+        int y = content_top;
+
+        // Top Wi-Fi status & Scan / + Hidden controls
+        std::string conn_ssid;
+        for (const auto& wn : wifi_copy) {
+            if (wn.connected) { conn_ssid = wn.ssid; break; }
+        }
+        SelectObject(mem, g_app.font_bold);
+        SetTextColor(mem, conn_ssid.empty() ? RGB(194, 214, 244) : RGB(104, 232, 160));
+        RECT hdr_lbl{S(14), y, w - S(156), y + S(22)};
+        std::wstring wtitle = scanning ? L"Scanning Wi-Fi networks..."
+                             : (!conn_ssid.empty() ? utf8_to_wide("● " + conn_ssid)
+                                                   : utf8_to_wide("Wi-Fi (" + std::to_string(wifi_copy.size()) + " available)"));
+        DrawTextW(mem, wtitle.c_str(), -1, &hdr_lbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        g_app.btn_wifi_scan   = {w - S(152), y, w - S(94), y + S(22)};
+        g_app.btn_wifi_hidden = {w - S(88),  y, w - S(14), y + S(22)};
+        draw_rounded_box(mem, g_app.btn_wifi_scan, RGB(34, 48, 72), RGB(68, 98, 144), 5);
+        draw_rounded_box(mem, g_app.btn_wifi_hidden, join_hidden ? RGB(22, 108, 200) : RGB(34, 48, 72),
+                         join_hidden ? RGB(72, 168, 255) : RGB(68, 98, 144), 5);
+        SelectObject(mem, g_app.font_small);
+        SetTextColor(mem, RGB(224, 238, 255));
+        DrawTextW(mem, scanning ? L"..." : L"Scan", -1, &g_app.btn_wifi_scan, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"+ Hidden", -1, &g_app.btn_wifi_hidden, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        y += S(28);
+
+        // Win11 Disappearing Wi-Fi Diagnostic Banner
+        if (!diag_alert.empty()) {
+            RECT alert_rc{S(14), y, w - S(14), y + S(44)};
+            draw_rounded_box(mem, alert_rc, RGB(74, 42, 18), RGB(245, 158, 11), 7);
+            SelectObject(mem, g_app.font_bold);
+            SetTextColor(mem, RGB(254, 215, 170));
+            RECT at1{S(22), y + S(4), w - S(104), y + S(21)};
+            DrawTextW(mem, L"Win11 Wi-Fi Bug Detected!", -1, &at1, DT_LEFT | DT_SINGLELINE);
+            SelectObject(mem, g_app.font_small);
+            SetTextColor(mem, RGB(255, 237, 213));
+            RECT at2{S(22), y + S(22), w - S(104), y + S(40)};
+            DrawTextW(mem, utf8_to_wide(diag_alert).c_str(), -1, &at2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            g_app.btn_wifi_rescue = {w - S(98), y + S(8), w - S(20), y + S(36)};
+            draw_rounded_box(mem, g_app.btn_wifi_rescue, RGB(217, 119, 6), RGB(251, 191, 36), 6);
+            SetTextColor(mem, RGB(255, 255, 255));
+            DrawTextW(mem, L"Revive", -1, &g_app.btn_wifi_rescue, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            y += S(50);
+        }
+
+        // Inline Hidden Network Card (when "+ Hidden" is active)
+        int list_bottom = content_bottom - S(38);
+        if (join_hidden && y + S(132) <= list_bottom) {
+            RECT hcard{S(14), y, w - S(14), y + S(128)};
+            draw_rounded_box(mem, hcard, RGB(24, 40, 66), RGB(68, 156, 255), 8);
+            SelectObject(mem, g_app.font_bold);
+            SetTextColor(mem, RGB(236, 246, 255));
+            RECT ht{S(24), y + S(6), w - S(24), y + S(24)};
+            DrawTextW(mem, L"Join Hidden Wi-Fi Network", -1, &ht, DT_LEFT | DT_SINGLELINE);
+
+            SelectObject(mem, g_app.font_small);
+            SetTextColor(mem, RGB(170, 196, 230));
+            RECT l1{S(24), y + S(28), S(82), y + S(50)};
+            DrawTextW(mem, L"SSID:", -1, &l1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT l2{S(24), y + S(58), S(82), y + S(80)};
+            DrawTextW(mem, L"Password:", -1, &l2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            desired_ssid_rc = {S(86), y + S(28), w - S(24), y + S(50)};
+            desired_pass_rc = {S(86), y + S(58), w - S(76), y + S(80)};
+            show_ssid_edit = true;
+            show_pass_edit = true;
+
+            g_app.btn_hidden_show = {w - S(70), y + S(58), w - S(24), y + S(80)};
+            draw_rounded_box(mem, g_app.btn_hidden_show, RGB(36, 52, 78), RGB(76, 108, 154), 5);
+            SetTextColor(mem, RGB(220, 236, 255));
+            DrawTextW(mem, show_pass ? L"Hide" : L"Show", -1, &g_app.btn_hidden_show, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            g_app.btn_hidden_connect = {S(24), y + S(90), w - S(112), y + S(118)};
+            g_app.btn_hidden_cancel  = {w - S(104), y + S(90), w - S(24), y + S(118)};
+            draw_rounded_box(mem, g_app.btn_hidden_connect, RGB(22, 118, 214), RGB(72, 168, 255), 6);
+            draw_rounded_box(mem, g_app.btn_hidden_cancel, RGB(40, 50, 68), RGB(76, 94, 122), 6);
+            SelectObject(mem, g_app.font_bold);
+            SetTextColor(mem, RGB(255, 255, 255));
+            DrawTextW(mem, L"Connect Hidden Network", -1, &g_app.btn_hidden_connect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(mem, g_app.font_small);
+            DrawTextW(mem, L"Cancel", -1, &g_app.btn_hidden_cancel, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            y += S(134);
+        }
+
+        // Scrollable Wi-Fi Network Cards (Click to expand inline Win11-style!)
+        if (wifi_copy.empty()) {
+            RECT wr{S(14), y + S(8), w - S(14), y + S(96)};
+            draw_rounded_box(mem, wr, RGB(24, 31, 44), RGB(50, 64, 88), 8);
+            SelectObject(mem, g_app.font_bold);
+            SetTextColor(mem, RGB(214, 228, 248));
+            RECT w1{S(24), y + S(22), w - S(24), y + S(44)};
+            DrawTextW(mem, L"No Wi-Fi networks visible yet", -1, &w1, DT_CENTER | DT_SINGLELINE);
+            SelectObject(mem, g_app.font_small);
+            SetTextColor(mem, RGB(148, 168, 198));
+            RECT w2{S(24), y + S(48), w - S(24), y + S(86)};
+            DrawTextW(mem, L"If Windows 11 hid your Wi-Fi adapter or Code 10/43 occurred,\nclick 'Revive Wi-Fi' below to restore & connect.",
+                      -1, &w2, DT_CENTER | DT_WORDBREAK);
+        } else {
+            size_t start_idx = static_cast<size_t>(std::max(0, wscroll));
+            int list_top = y;
+            int right_edge = (wifi_copy.size() > 7) ? (w - S(22)) : (w - S(14));
+
+            for (size_t i = start_idx; i < wifi_copy.size(); ++i) {
+                const auto& wn = wifi_copy[i];
+                bool is_exp = (!join_hidden && !exp_ssid.empty() && exp_ssid == wn.ssid);
+                bool needs_pass_box = is_exp && !wn.connected && ((wn.secured && !wn.has_profile) || force_key);
+                int row_h = is_exp ? (needs_pass_box ? S(112) : S(84)) : S(42);
+                if (y + row_h > list_bottom) break;
+
+                bool is_hov = (static_cast<int>(i) == hover_wifi);
+                WifiRowLayout wl{};
+                wl.wifi_index = i;
+                wl.expanded = is_exp;
+                wl.has_password_input = needs_pass_box;
+                wl.row_rect = {S(14), y, right_edge, y + row_h - S(4)};
+                wl.header_rect = {S(14), y, right_edge, y + S(38)};
+
+                COLORREF fill = is_exp ? RGB(26, 44, 72)
+                              : (wn.connected ? RGB(22, 46, 68) : (is_hov ? RGB(30, 39, 56) : RGB(24, 31, 44)));
+                COLORREF bdr  = is_exp ? RGB(68, 162, 255)
+                              : (wn.connected ? RGB(56, 152, 255) : RGB(48, 60, 82));
+                draw_rounded_box(mem, wl.row_rect, fill, bdr, 7);
+
+                // Signal bars + SSID + security/band line
+                draw_signal_bars(mem, S(24), y + S(12), wn.signal_quality, wn.connected);
+
+                SelectObject(mem, (wn.connected || is_exp) ? g_app.font_bold : g_app.font_regular);
+                SetTextColor(mem, RGB(240, 246, 255));
+                RECT tr1{S(46), y + S(4), right_edge - S(82), y + S(21)};
+                DrawTextW(mem, utf8_to_wide(wn.ssid).c_str(), -1, &tr1, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                SelectObject(mem, g_app.font_small);
+                SetTextColor(mem, wn.connected ? RGB(104, 232, 160) : RGB(144, 166, 198));
+                std::string meta = std::to_string(wn.signal_quality) + "% • " + wn.auth;
+                if (!wn.band.empty()) meta += " • " + wn.band;
+                if (wn.channel > 0 && is_exp) meta += " Ch" + std::to_string(wn.channel);
+                RECT tr2{S(46), y + S(21), right_edge - S(82), y + S(36)};
+                DrawTextW(mem, utf8_to_wide(meta).c_str(), -1, &tr2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                // Right-side pill badge on collapsed/header row
+                RECT badge{right_edge - S(78), y + S(9), right_edge - S(10), y + S(29)};
+                if (wn.connected) {
+                    draw_rounded_box(mem, badge, RGB(20, 92, 66), RGB(68, 204, 136), 5);
+                    SetTextColor(mem, RGB(220, 255, 234));
+                    DrawTextW(mem, L"Connected", -1, &badge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                } else if (wn.has_profile) {
+                    draw_rounded_box(mem, badge, RGB(34, 48, 70), RGB(70, 98, 140), 5);
+                    SetTextColor(mem, RGB(196, 222, 255));
+                    DrawTextW(mem, L"Saved", -1, &badge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                } else if (wn.secured) {
+                    SetTextColor(mem, RGB(148, 170, 202));
+                    DrawTextW(mem, L"Secured ▾", -1, &badge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                } else {
+                    SetTextColor(mem, RGB(120, 212, 164));
+                    DrawTextW(mem, L"Open ▾", -1, &badge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                }
+
+                // Expanded inline Win11-style action panel
+                if (is_exp) {
+                    if (wn.connected) {
+                        int by = y + S(44);
+                        int uw = (right_edge - S(36)) / 3;
+                        wl.primary_btn = {S(22), by, S(22) + uw, by + S(28)};
+                        wl.aux_btn     = {S(28) + uw, by, S(28) + uw * 2, by + S(28)};
+                        wl.aux2_btn    = {S(34) + uw * 2, by, right_edge - S(10), by + S(28)};
+
+                        draw_rounded_box(mem, wl.primary_btn, RGB(108, 34, 46), RGB(210, 74, 94), 6);
+                        draw_rounded_box(mem, wl.aux_btn, RGB(28, 76, 128), RGB(76, 158, 240), 6);
+                        draw_rounded_box(mem, wl.aux2_btn, RGB(46, 44, 60), RGB(98, 92, 124), 6);
+
+                        SelectObject(mem, g_app.font_small);
+                        SetTextColor(mem, RGB(255, 230, 234));
+                        DrawTextW(mem, L"Disconnect", -1, &wl.primary_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        SetTextColor(mem, RGB(234, 246, 255));
+                        DrawTextW(mem, L"Wi-Fi QR", -1, &wl.aux_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        SetTextColor(mem, RGB(214, 210, 232));
+                        DrawTextW(mem, L"Forget", -1, &wl.aux2_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    } else if (needs_pass_box) {
+                        // Inline Password EDIT + Show + Connect/Cancel!
+                        wl.pass_edit_rc = {S(22), y + S(44), right_edge - S(66), y + S(67)};
+                        desired_pass_rc = wl.pass_edit_rc;
+                        show_pass_edit = true;
+
+                        wl.show_btn = {right_edge - S(60), y + S(44), right_edge - S(10), y + S(67)};
+                        draw_rounded_box(mem, wl.show_btn, RGB(36, 52, 78), RGB(76, 108, 154), 5);
+                        SelectObject(mem, g_app.font_small);
+                        SetTextColor(mem, RGB(220, 236, 255));
+                        DrawTextW(mem, show_pass ? L"Hide" : L"Show", -1, &wl.show_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                        int by = y + S(74);
+                        wl.primary_btn = {S(22), by, right_edge - S(94), by + S(28)};
+                        wl.cancel_btn  = {right_edge - S(88), by, right_edge - S(10), by + S(28)};
+                        draw_rounded_box(mem, wl.primary_btn, RGB(22, 118, 214), RGB(72, 168, 255), 6);
+                        draw_rounded_box(mem, wl.cancel_btn, RGB(40, 50, 68), RGB(76, 94, 122), 6);
+                        SelectObject(mem, g_app.font_bold);
+                        SetTextColor(mem, RGB(255, 255, 255));
+                        DrawTextW(mem, L"Connect", -1, &wl.primary_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        SelectObject(mem, g_app.font_small);
+                        DrawTextW(mem, L"Cancel", -1, &wl.cancel_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    } else {
+                        // Saved or Open network: 1-click Connect + New Key / Forget
+                        int by = y + S(44);
+                        if (wn.has_profile) {
+                            wl.primary_btn = {S(22), by, right_edge - S(150), by + S(28)};
+                            wl.aux_btn     = {right_edge - S(144), by, right_edge - S(72), by + S(28)};
+                            wl.aux2_btn    = {right_edge - S(66), by, right_edge - S(10), by + S(28)};
+                            draw_rounded_box(mem, wl.primary_btn, RGB(22, 118, 214), RGB(72, 168, 255), 6);
+                            draw_rounded_box(mem, wl.aux_btn, RGB(38, 52, 76), RGB(76, 102, 142), 6);
+                            draw_rounded_box(mem, wl.aux2_btn, RGB(52, 42, 62), RGB(112, 86, 126), 6);
+                            SelectObject(mem, g_app.font_bold);
+                            SetTextColor(mem, RGB(255, 255, 255));
+                            DrawTextW(mem, L"Connect", -1, &wl.primary_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            SelectObject(mem, g_app.font_small);
+                            DrawTextW(mem, L"New Key", -1, &wl.aux_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            DrawTextW(mem, L"Forget", -1, &wl.aux2_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        } else {
+                            wl.primary_btn = {S(22), by, right_edge - S(94), by + S(28)};
+                            wl.cancel_btn  = {right_edge - S(88), by, right_edge - S(10), by + S(28)};
+                            draw_rounded_box(mem, wl.primary_btn, RGB(22, 118, 214), RGB(72, 168, 255), 6);
+                            draw_rounded_box(mem, wl.cancel_btn, RGB(40, 50, 68), RGB(76, 94, 122), 6);
+                            SelectObject(mem, g_app.font_bold);
+                            SetTextColor(mem, RGB(255, 255, 255));
+                            DrawTextW(mem, L"Connect (Open)", -1, &wl.primary_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            SelectObject(mem, g_app.font_small);
+                            DrawTextW(mem, L"Cancel", -1, &wl.cancel_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        }
+                    }
+                }
+
+                g_app.wifi_rows.push_back(wl);
+                y += row_h;
+            }
+
+            // Subtle scroll indicator bar when list overflows
+            if (wifi_copy.size() > 7) {
+                int track_h = std::max(S(24), list_bottom - list_top);
+                int thumb_h = std::max(S(24), (track_h * 7) / static_cast<int>(wifi_copy.size()));
+                int max_s = std::max(1, static_cast<int>(wifi_copy.size()) - 1);
+                int thumb_y = list_top + ((track_h - thumb_h) * std::min(wscroll, max_s)) / max_s;
+                RECT track{w - S(18), list_top, w - S(14), list_bottom};
+                RECT thumb{w - S(18), thumb_y, w - S(14), thumb_y + thumb_h};
+                HBRUSH tb = CreateSolidBrush(RGB(28, 36, 50));
+                HBRUSH th = CreateSolidBrush(RGB(72, 112, 168));
+                FillRect(mem, &track, tb);
+                FillRect(mem, &thumb, th);
+                DeleteObject(tb);
+                DeleteObject(th);
+            }
+        }
+
+        // Bottom Wi-Fi Action Strip: Revive Wi-Fi | Harden Win11 | Hotspot
+        int by = content_bottom - S(30);
+        int bw = (w - S(40)) / 3;
+        g_app.btn_wifi_rescue_bar = {S(14), by, S(14) + bw, by + S(28)};
+        g_app.btn_wifi_harden     = {S(20) + bw, by, S(20) + bw * 2, by + S(28)};
+        g_app.btn_hotspot         = {S(26) + bw * 2, by, w - S(14), by + S(28)};
+
+        draw_rounded_box(mem, g_app.btn_wifi_rescue_bar,
+                         diag_alert.empty() ? RGB(64, 46, 24) : RGB(154, 82, 14),
+                         diag_alert.empty() ? RGB(196, 134, 44) : RGB(251, 191, 36), 6);
+        draw_rounded_box(mem, g_app.btn_wifi_harden, hardened ? RGB(22, 112, 74) : RGB(36, 48, 68),
+                         hardened ? RGB(74, 222, 128) : RGB(70, 92, 126), 6);
+        draw_rounded_box(mem, g_app.btn_hotspot, hotspot_on ? RGB(22, 134, 86) : RGB(36, 48, 68),
+                         hotspot_on ? RGB(74, 222, 128) : RGB(70, 92, 126), 6);
+
+        SelectObject(mem, g_app.font_small);
+        SetTextColor(mem, RGB(242, 248, 255));
+        DrawTextW(mem, L"Revive Wi-Fi", -1, &g_app.btn_wifi_rescue_bar, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, hardened ? L"Win11 Guard: ON" : L"Harden Win11", -1, &g_app.btn_wifi_harden, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, hotspot_on ? L"Stop Hotspot" : L"Hotspot", -1, &g_app.btn_hotspot, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // ---- TAB 1: DEVICES & STREAMING DRAG-AND-DROP ----
+    else if (tab == FlyoutTab::Devices) {
         int y = content_top;
         int card_h = S(BASE_CARD_H);
         int card_gap = S(BASE_CARD_GAP);
@@ -1342,15 +1903,13 @@ void paint_flyout(HWND hwnd) {
 
                 CardLayout cl{};
                 cl.card_rect = {S(14), y, w - S(14), y + card_h};
-                if (!p.mac.empty()) {
-                    cl.wake_btn = {w - S(186), y + S(22), w - S(138), y + S(50)};
-                }
+                if (!p.mac.empty()) cl.wake_btn = {w - S(186), y + S(22), w - S(138), y + S(50)};
                 cl.browse_btn = {w - S(132), y + S(22), w - S(78), y + S(50)};
                 cl.send_btn   = {w - S(72),  y + S(22), w - S(22), y + S(50)};
                 g_app.cards.push_back(cl);
 
                 COLORREF fill = is_sel ? RGB(28, 50, 82) : (is_hov ? RGB(30, 40, 56) : RGB(25, 32, 46));
-                COLORREF bdr = is_sel ? RGB(56, 152, 255) : RGB(52, 65, 88);
+                COLORREF bdr  = is_sel ? RGB(56, 152, 255) : RGB(52, 65, 88);
                 draw_rounded_box(mem, cl.card_rect, fill, bdr, 8);
 
                 int text_r = p.mac.empty() ? (w - S(138)) : (w - S(192));
@@ -1385,10 +1944,9 @@ void paint_flyout(HWND hwnd) {
             }
         }
 
-        // Clipboard Sync + Auto-Sync Toggle bar
-        int cby = content_bottom - S(32);
-        g_app.btn_clipboard = {S(14), cby, w - S(124), content_bottom - S(4)};
-        g_app.btn_auto_clip = {w - S(118), cby, w - S(14), content_bottom - S(4)};
+        int cby = content_bottom - S(30);
+        g_app.btn_clipboard = {S(14), cby, w - S(124), content_bottom - S(2)};
+        g_app.btn_auto_clip = {w - S(118), cby, w - S(14), content_bottom - S(2)};
         draw_rounded_box(mem, g_app.btn_clipboard, RGB(30, 42, 62), RGB(66, 94, 136), 6);
         draw_rounded_box(mem, g_app.btn_auto_clip, auto_clip ? RGB(22, 126, 82) : RGB(30, 42, 62),
                          auto_clip ? RGB(74, 222, 128) : RGB(66, 94, 136), 6);
@@ -1398,189 +1956,70 @@ void paint_flyout(HWND hwnd) {
         DrawTextW(mem, auto_clip ? L"Auto: ON" : L"Auto: OFF", -1, &g_app.btn_auto_clip, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // ---- TAB 2: UNBREAKABLE NETWORK & WI-FI MANAGER ----
-    else if (tab == FlyoutTab::Network) {
+    // ---- TAB 2: NETWORK ADAPTERS, QUICK DNS & ICS ----
+    else if (tab == FlyoutTab::Adapters) {
         int y = content_top;
-
-        // Win11 Disappearing Wi-Fi Diagnostic Banner (shown immediately if any Wi-Fi fault detected!)
-        if (!diag_alert.empty()) {
-            RECT alert_rc{S(14), y, w - S(14), y + S(44)};
-            draw_rounded_box(mem, alert_rc, RGB(74, 42, 18), RGB(245, 158, 11), 6);
-            SelectObject(mem, g_app.font_bold);
-            SetTextColor(mem, RGB(254, 215, 170));
-            RECT at1{S(22), y + S(4), w - S(104), y + S(21)};
-            DrawTextW(mem, L"Win11 Wi-Fi Fault Detected!", -1, &at1, DT_LEFT | DT_SINGLELINE);
-            SelectObject(mem, g_app.font_small);
-            SetTextColor(mem, RGB(255, 237, 213));
-            RECT at2{S(22), y + S(22), w - S(104), y + S(40)};
-            DrawTextW(mem, utf8_to_wide(diag_alert).c_str(), -1, &at2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            g_app.btn_wifi_rescue = {w - S(98), y + S(8), w - S(20), y + S(36)};
-            draw_rounded_box(mem, g_app.btn_wifi_rescue, RGB(217, 119, 6), RGB(251, 191, 36), 6);
-            SetTextColor(mem, RGB(255, 255, 255));
-            DrawTextW(mem, L"Revive", -1, &g_app.btn_wifi_rescue, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            y += S(50);
-        }
-
-        // Active Adapters (compact top summary)
         SelectObject(mem, g_app.font_bold);
         SetTextColor(mem, RGB(180, 208, 245));
         RECT h1{S(16), y, w - S(16), y + S(18)};
-        DrawTextW(mem, L"Active Network Adapters", -1, &h1, DT_LEFT | DT_SINGLELINE);
-        y += S(20);
+        DrawTextW(mem, L"Network Adapters (64-bit Counters)", -1, &h1, DT_LEFT | DT_SINGLELINE);
+        y += S(22);
 
         int shown_if = 0;
         for (const auto& iface : ifaces_copy) {
             if (iface.kind == STARNET_ADAPTER_LOOPBACK) continue;
-            if (shown_if >= 2) break;
-            RECT r{S(14), y, w - S(14), y + S(36)};
+            if (shown_if >= 5 || y + S(52) > content_bottom - S(72)) break;
+            RECT r{S(14), y, w - S(14), y + S(46)};
             draw_rounded_box(mem, r, RGB(25, 33, 47),
                              iface.oper_up ? RGB(54, 110, 96) : RGB(54, 62, 76), 6);
             SelectObject(mem, g_app.font_bold);
             SetTextColor(mem, iface.oper_up ? RGB(104, 232, 160) : RGB(150, 160, 175));
-            RECT r1{S(22), y + S(3), w - S(22), y + S(19)};
+            RECT r1{S(22), y + S(4), w - S(22), y + S(21)};
             DrawTextW(mem, utf8_to_wide((iface.oper_up ? "● " : "○ ") + iface.friendly_name +
                                         "  —  " + starnet::format_ipv4(iface.ipv4_addr)).c_str(),
                       -1, &r1, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(mem, g_app.font_small);
             SetTextColor(mem, RGB(148, 172, 206));
-            RECT r2{S(22), y + S(19), w - S(22), y + S(33)};
+            RECT r2{S(22), y + S(24), w - S(22), y + S(41)};
             DrawTextW(mem, utf8_to_wide("GW " + (iface.has_default_gateway ? starnet::format_ipv4(iface.ipv4_gateway) : "-") +
                                         " • RX " + format_bytes_short(iface.rx_bytes) +
                                         " / TX " + format_bytes_short(iface.tx_bytes)).c_str(),
                       -1, &r2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            y += S(40);
+            y += S(52);
             ++shown_if;
         }
 
-        // Scrollable Clickable Wi-Fi Network Manager (bypasses Win11 Quick Settings!)
-        y += S(4);
-        SelectObject(mem, g_app.font_bold);
-        SetTextColor(mem, RGB(180, 208, 245));
-        RECT h2{S(16), y, w - S(140), y + S(18)};
-        std::wstring whdr = L"Wi-Fi Networks (" + std::to_wstring(wifi_copy.size()) + L" — scroll)";
-        DrawTextW(mem, whdr.c_str(), -1, &h2, DT_LEFT | DT_SINGLELINE);
-
-        g_app.btn_wifi_hidden = {w - S(104), y - S(2), w - S(14), y + S(18)};
-        draw_rounded_box(mem, g_app.btn_wifi_hidden, RGB(34, 48, 72), RGB(68, 98, 144), 4);
-        SelectObject(mem, g_app.font_small);
-        SetTextColor(mem, RGB(204, 226, 255));
-        DrawTextW(mem, L"+ Hidden SSID", -1, &g_app.btn_wifi_hidden, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        y += S(22);
-
-        int actions_top = content_bottom - S(68);
-        if (wifi_copy.empty()) {
-            RECT wr{S(14), y, w - S(14), y + S(44)};
-            draw_rounded_box(mem, wr, RGB(24, 31, 44), RGB(48, 60, 82), 6);
-            SelectObject(mem, g_app.font_small);
-            SetTextColor(mem, RGB(154, 174, 204));
-            DrawTextW(mem, L"No Wi-Fi networks visible.\nClick 'Revive Wi-Fi' below if Windows 11 hid your adapter.",
-                      -1, &wr, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
-        } else {
-            int row_h = S(34);
-            size_t start_idx = static_cast<size_t>(std::max(0, wscroll));
-            for (size_t i = start_idx; i < wifi_copy.size(); ++i) {
-                if (y + row_h > actions_top - S(4)) break;
-                const auto& wn = wifi_copy[i];
-
-                WifiRowLayout wl{};
-                wl.wifi_index = i;
-                wl.row_rect = {S(14), y, w - S(14), y + row_h - S(2)};
-                wl.primary_btn = {w - S(86), y + S(5), w - S(20), y + row_h - S(7)};
-                if (wn.connected || wn.has_profile) {
-                    wl.aux_btn = {w - S(128), y + S(5), w - S(90), y + row_h - S(7)};
-                }
-                g_app.wifi_rows.push_back(wl);
-
-                draw_rounded_box(mem, wl.row_rect, wn.connected ? RGB(22, 50, 78) : RGB(24, 31, 44),
-                                 wn.connected ? RGB(56, 152, 255) : RGB(48, 60, 82), 6);
-
-                draw_signal_bars(mem, S(22), y + S(9), wn.signal_quality);
-
-                int text_right = (wn.connected || wn.has_profile) ? (w - S(134)) : (w - S(92));
-                SelectObject(mem, wn.connected ? g_app.font_bold : g_app.font_small);
-                SetTextColor(mem, RGB(236, 244, 255));
-                RECT tr1{S(44), y + S(3), text_right, y + S(18)};
-                DrawTextW(mem, utf8_to_wide(wn.ssid).c_str(), -1, &tr1, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-                SelectObject(mem, g_app.font_small);
-                SetTextColor(mem, wn.connected ? RGB(104, 232, 160) : RGB(144, 166, 198));
-                std::string meta = std::to_string(wn.signal_quality) + "% • " + wn.auth;
-                if (!wn.band.empty()) meta += " • " + wn.band;
-                if (wn.connected) meta += " [Connected]";
-                else if (wn.has_profile) meta += " [Saved]";
-                RECT tr2{S(44), y + S(17), text_right, y + S(30)};
-                DrawTextW(mem, utf8_to_wide(meta).c_str(), -1, &tr2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-                if (wn.connected) {
-                    draw_rounded_box(mem, wl.aux_btn, RGB(34, 62, 92), RGB(76, 148, 220), 5);
-                    SetTextColor(mem, RGB(226, 240, 255));
-                    DrawTextW(mem, L"QR", -1, &wl.aux_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-                    draw_rounded_box(mem, wl.primary_btn, RGB(96, 36, 46), RGB(190, 74, 92), 5);
-                    SetTextColor(mem, RGB(255, 228, 232));
-                    DrawTextW(mem, L"Disconn", -1, &wl.primary_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                } else {
-                    if (wn.has_profile) {
-                        draw_rounded_box(mem, wl.aux_btn, RGB(44, 42, 58), RGB(98, 86, 118), 5);
-                        SetTextColor(mem, RGB(212, 204, 228));
-                        DrawTextW(mem, L"Del", -1, &wl.aux_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    }
-                    draw_rounded_box(mem, wl.primary_btn, RGB(22, 114, 204), RGB(68, 166, 255), 5);
-                    SetTextColor(mem, RGB(242, 248, 255));
-                    DrawTextW(mem, L"Connect", -1, &wl.primary_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-
-                y += row_h;
-            }
-        }
-
-        // Two compact rows of Quick Actions at bottom of Network tab
         int bw = (w - S(40)) / 3;
         int row1_y = content_bottom - S(64);
         int row2_y = content_bottom - S(30);
-
-        if (diag_alert.empty()) {
-            g_app.btn_wifi_rescue = {S(14), row1_y, S(14) + bw, row1_y + S(28)};
-        } else {
-            // Also keep bottom rescue slot active as a second target
-            RECT r_alt = {S(14), row1_y, S(14) + bw, row1_y + S(28)};
-            draw_rounded_box(mem, r_alt, RGB(140, 78, 14), RGB(245, 158, 11), 6);
-            SelectObject(mem, g_app.font_small);
-            SetTextColor(mem, RGB(255, 244, 220));
-            DrawTextW(mem, L"Revive Wi-Fi", -1, &r_alt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        RECT rescue_box = {S(14), row1_y, S(14) + bw, row1_y + S(28)};
-        g_app.btn_wifi_harden = {S(20) + bw, row1_y, S(20) + bw * 2, row1_y + S(28)};
-        g_app.btn_hotspot     = {S(26) + bw * 2, row1_y, w - S(14), row1_y + S(28)};
-
+        g_app.btn_dns_cf    = {S(14), row1_y, S(14) + bw, row1_y + S(28)};
+        g_app.btn_dns_q9    = {S(20) + bw, row1_y, S(20) + bw * 2, row1_y + S(28)};
+        g_app.btn_dns_auto  = {S(26) + bw * 2, row1_y, w - S(14), row1_y + S(28)};
         g_app.btn_copy_ip   = {S(14), row2_y, S(14) + bw, row2_y + S(28)};
-        g_app.btn_reconcile = {S(20) + bw, row2_y, w - S(14), row2_y + S(28)};
+        g_app.btn_reconcile = {S(20) + bw, row2_y, S(20) + bw * 2, row2_y + S(28)};
+        g_app.btn_net_reset = {S(26) + bw * 2, row2_y, w - S(14), row2_y + S(28)};
 
-        if (diag_alert.empty()) {
-            draw_rounded_box(mem, rescue_box, RGB(64, 46, 24), RGB(196, 134, 44), 6);
-        }
-        draw_rounded_box(mem, g_app.btn_wifi_harden, hardened ? RGB(22, 112, 74) : RGB(36, 48, 68),
-                         hardened ? RGB(74, 222, 128) : RGB(70, 92, 126), 6);
-        draw_rounded_box(mem, g_app.btn_hotspot, hotspot_on ? RGB(22, 134, 86) : RGB(36, 48, 68),
-                         hotspot_on ? RGB(74, 222, 128) : RGB(70, 92, 126), 6);
+        draw_rounded_box(mem, g_app.btn_dns_cf, RGB(32, 46, 70), RGB(68, 96, 138), 6);
+        draw_rounded_box(mem, g_app.btn_dns_q9, RGB(32, 46, 70), RGB(68, 96, 138), 6);
+        draw_rounded_box(mem, g_app.btn_dns_auto, RGB(32, 46, 70), RGB(68, 96, 138), 6);
         draw_rounded_box(mem, g_app.btn_copy_ip, RGB(36, 48, 68), RGB(70, 92, 126), 6);
         draw_rounded_box(mem, g_app.btn_reconcile, RGB(22, 108, 200), RGB(64, 162, 255), 6);
+        draw_rounded_box(mem, g_app.btn_net_reset, RGB(88, 42, 34), RGB(184, 90, 74), 6);
 
         SelectObject(mem, g_app.font_small);
         SetTextColor(mem, RGB(238, 246, 255));
-        if (diag_alert.empty()) {
-            DrawTextW(mem, L"Revive Wi-Fi", -1, &rescue_box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        DrawTextW(mem, hardened ? L"Win11 Guard: ON" : L"Harden Win11", -1, &g_app.btn_wifi_harden, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        DrawTextW(mem, hotspot_on ? L"Stop Hotspot" : L"Hotspot", -1, &g_app.btn_hotspot, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"DNS 1.1.1.1", -1, &g_app.btn_dns_cf, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"DNS 9.9.9.9", -1, &g_app.btn_dns_q9, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"DNS Auto", -1, &g_app.btn_dns_auto, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         DrawTextW(mem, L"Copy My IP", -1, &g_app.btn_copy_ip, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        DrawTextW(mem, L"Reconcile ICS & Peripherals", -1, &g_app.btn_reconcile, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"Reconcile ICS", -1, &g_app.btn_reconcile, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"Net Reset", -1, &g_app.btn_net_reset, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     // ---- TAB 3: INFO & STACK DIAGNOSTICS ----
     else {
         int y = content_top;
-        RECT box{S(14), y, w - S(14), content_bottom - S(42)};
+        RECT box{S(14), y, w - S(14), content_bottom - S(40)};
         draw_rounded_box(mem, box, RGB(22, 29, 42), RGB(50, 64, 88), 8);
 
         SelectObject(mem, g_app.font_mono);
@@ -1623,7 +2062,7 @@ void paint_flyout(HWND hwnd) {
             }
         }
 
-        g_app.btn_console = {S(14), content_bottom - S(34), w - S(14), content_bottom - S(6)};
+        g_app.btn_console = {S(14), content_bottom - S(32), w - S(14), content_bottom - S(4)};
         draw_rounded_box(mem, g_app.btn_console, RGB(28, 86, 156), RGB(68, 152, 242), 6);
         SelectObject(mem, g_app.font_small);
         SetTextColor(mem, RGB(240, 248, 255));
@@ -1631,25 +2070,26 @@ void paint_flyout(HWND hwnd) {
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // ---- PERSISTENT FOOTER: DRAG & DROP ZONE + PROGRESS BAR ----
+    // ---- PERSISTENT FOOTER: STATUS + DRAG-DROP + PROGRESS BAR ----
     g_app.drop_zone = {S(14), h - footer_h, w - S(14), h - S(12)};
     draw_rounded_box(mem, g_app.drop_zone, RGB(22, 36, 56), RGB(56, 132, 214), 10);
 
     SelectObject(mem, g_app.font_bold);
     SetTextColor(mem, RGB(164, 212, 255));
-    RECT dz1{S(24), g_app.drop_zone.top + S(8), w - S(24), g_app.drop_zone.top + S(26)};
-    std::wstring drop_title = L"Drop Files Anywhere to Stream";
-    if (!peers_copy.empty() && selected >= 0 && selected < static_cast<int>(peers_copy.size())) {
+    RECT dz1{S(24), g_app.drop_zone.top + S(6), w - S(24), g_app.drop_zone.top + S(23)};
+    std::wstring drop_title = (tab == FlyoutTab::Wifi) ? L"StarNet Taskbar Wi-Fi Flyout"
+                                                       : L"Drop Files Anywhere to Stream";
+    if (tab != FlyoutTab::Wifi && !peers_copy.empty() && selected >= 0 && selected < static_cast<int>(peers_copy.size())) {
         drop_title = L"Drop Files -> " + utf8_to_wide(peers_copy[selected].name);
     }
     DrawTextW(mem, drop_title.c_str(), -1, &dz1, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, g_app.font_small);
     SetTextColor(mem, RGB(210, 224, 242));
-    RECT dz2{S(24), g_app.drop_zone.top + S(28), w - S(24), g_app.drop_zone.top + S(62)};
+    RECT dz2{S(22), g_app.drop_zone.top + S(25), w - S(22), g_app.drop_zone.top + S(56)};
     DrawTextW(mem, utf8_to_wide(status_copy).c_str(), -1, &dz2, DT_CENTER | DT_WORDBREAK);
 
-    RECT bar_bg{S(28), g_app.drop_zone.bottom - S(20), w - S(28), g_app.drop_zone.bottom - S(8)};
+    RECT bar_bg{S(26), g_app.drop_zone.bottom - S(18), w - S(26), g_app.drop_zone.bottom - S(8)};
     draw_rounded_box(mem, bar_bg, RGB(14, 22, 34), RGB(48, 66, 94), 4);
     if (progress > 0) {
         int fill_w = ((bar_bg.right - bar_bg.left) * std::min(100, progress)) / 100;
@@ -1662,37 +2102,100 @@ void paint_flyout(HWND hwnd) {
     DeleteObject(bmp);
     DeleteDC(mem);
     EndPaint(hwnd, &ps);
+
+    // Position or hide inline dark-themed Win32 EDIT controls cleanly
+    sync_inline_edit_position(g_app.edit_ssid, desired_ssid_rc, show_ssid_edit);
+    sync_inline_edit_position(g_app.edit_pass, desired_pass_rc, show_pass_edit);
 }
 
 LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_app.wm_taskbar_created != 0 && msg == g_app.wm_taskbar_created) {
-        add_or_update_tray_icon(NIM_ADD);
+        add_or_update_tray_icons(NIM_ADD);
+        return 0;
+    }
+    if (g_app.wm_open_wifi_flyout != 0 && msg == g_app.wm_open_wifi_flyout) {
+        FlyoutTab t = FlyoutTab::Wifi;
+        open_or_toggle_flyout(hwnd, true, &t, false);
+        std::thread([]() { poll_state_once(true); }).detach();
         return 0;
     }
 
     switch (msg) {
-        case WM_CREATE:
+        case WM_CREATE: {
             DragAcceptFiles(hwnd, TRUE);
             register_clipboard_listener(hwnd);
             SetTimer(hwnd, TIMER_POLL_STATE, 3000, nullptr);
+
+            g_app.edit_bg_brush = CreateSolidBrush(RGB(14, 20, 32));
+            g_app.edit_ssid = CreateWindowExW(
+                WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | ES_AUTOHSCROLL,
+                0, 0, S(120), S(22), hwnd,
+                reinterpret_cast<HMENU>(static_cast<intptr_t>(IDC_INLINE_SSID)), nullptr, nullptr);
+            g_app.edit_pass = CreateWindowExW(
+                WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | ES_AUTOHSCROLL | ES_PASSWORD,
+                0, 0, S(120), S(22), hwnd,
+                reinterpret_cast<HMENU>(static_cast<intptr_t>(IDC_INLINE_PASS)), nullptr, nullptr);
+            if (g_app.edit_ssid) {
+                SendMessageW(g_app.edit_ssid, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.font_regular), TRUE);
+                g_app.orig_edit_ssid_proc = reinterpret_cast<WNDPROC>(
+                    SetWindowLongPtrW(g_app.edit_ssid, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(inline_edit_subclass_proc)));
+            }
+            if (g_app.edit_pass) {
+                SendMessageW(g_app.edit_pass, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.font_regular), TRUE);
+                g_app.orig_edit_pass_proc = reinterpret_cast<WNDPROC>(
+                    SetWindowLongPtrW(g_app.edit_pass, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(inline_edit_subclass_proc)));
+            }
+            return 0;
+        }
+
+        case WM_CTLCOLOREDIT: {
+            HDC ehdc = reinterpret_cast<HDC>(wp);
+            SetTextColor(ehdc, RGB(240, 246, 255));
+            SetBkColor(ehdc, RGB(14, 20, 32));
+            return reinterpret_cast<LRESULT>(g_app.edit_bg_brush);
+        }
+
+        case WM_STARNET_EDIT_OK:
+            submit_inline_wifi_form();
+            return 0;
+
+        case WM_STARNET_EDIT_ESC:
+            collapse_inline_wifi_editor();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            SetFocus(hwnd);
+            return 0;
+
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) {
+                bool had_inline = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_app.mu);
+                    had_inline = !g_app.expanded_ssid.empty() || g_app.joining_hidden;
+                }
+                if (had_inline) {
+                    collapse_inline_wifi_editor();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else {
+                    hide_inline_inputs();
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return 0;
+            }
             return 0;
 
         case WM_CLIPBOARDUPDATE: {
             bool auto_sync = false;
-            {
-                std::lock_guard<std::mutex> lk(g_app.mu);
-                auto_sync = g_app.auto_clipboard_sync;
-            }
-            if (auto_sync) {
-                sync_clipboard_with_selected_peer(true);
-            }
+            { std::lock_guard<std::mutex> lk(g_app.mu); auto_sync = g_app.auto_clipboard_sync; }
+            if (auto_sync) sync_clipboard_with_selected_peer(true);
             return 0;
         }
 
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             std::lock_guard<std::mutex> lk(g_app.mu);
-            if (g_app.active_tab == FlyoutTab::Network && !g_app.wifi_networks.empty()) {
+            if (g_app.active_tab == FlyoutTab::Wifi && !g_app.wifi_networks.empty()) {
                 if (delta < 0 && g_app.wifi_scroll + 1 < static_cast<int>(g_app.wifi_networks.size())) {
                     ++g_app.wifi_scroll;
                 } else if (delta > 0 && g_app.wifi_scroll > 0) {
@@ -1710,7 +2213,7 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_STARNET_REFRESHED:
-            add_or_update_tray_icon(NIM_MODIFY);
+            add_or_update_tray_icons(NIM_MODIFY);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
@@ -1720,12 +2223,20 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
+                // Keep flyout open if user clicked into our own inline EDIT controls or modal dialog
+                HWND next_wnd = reinterpret_cast<HWND>(lp);
+                if (next_wnd && (next_wnd == g_app.edit_ssid || next_wnd == g_app.edit_pass || GetParent(next_wnd) == hwnd)) {
+                    return 0;
+                }
                 bool should_hide = false;
                 {
                     std::lock_guard<std::mutex> lk(g_app.mu);
                     should_hide = (!g_app.pinned && !g_app.dialog_open && !g_app.transferring);
                 }
-                if (should_hide) ShowWindow(hwnd, SW_HIDE);
+                if (should_hide) {
+                    hide_inline_inputs();
+                    ShowWindow(hwnd, SW_HIDE);
+                }
             }
             return 0;
 
@@ -1740,18 +2251,17 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
             int new_hover = -1;
             for (size_t i = 0; i < g_app.cards.size(); ++i) {
-                if (PtInRect(&g_app.cards[i].card_rect, pt)) {
-                    new_hover = static_cast<int>(i);
-                    break;
-                }
+                if (PtInRect(&g_app.cards[i].card_rect, pt)) { new_hover = static_cast<int>(i); break; }
+            }
+            int new_whover = -1;
+            for (const auto& wl : g_app.wifi_rows) {
+                if (PtInRect(&wl.row_rect, pt)) { new_whover = static_cast<int>(wl.wifi_index); break; }
             }
             bool changed = false;
             {
                 std::lock_guard<std::mutex> lk(g_app.mu);
-                if (g_app.hover_index != new_hover) {
-                    g_app.hover_index = new_hover;
-                    changed = true;
-                }
+                if (g_app.hover_index != new_hover) { g_app.hover_index = new_hover; changed = true; }
+                if (g_app.hover_wifi_index != new_whover) { g_app.hover_wifi_index = new_whover; changed = true; }
             }
             if (changed) InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1759,110 +2269,162 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_LBUTTONDOWN: {
             POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
-            if (PtInRect(&g_app.btn_close, pt)) { ShowWindow(hwnd, SW_HIDE); return 0; }
+            if (PtInRect(&g_app.btn_close, pt)) { hide_inline_inputs(); ShowWindow(hwnd, SW_HIDE); return 0; }
             if (PtInRect(&g_app.btn_pin, pt)) {
                 { std::lock_guard<std::mutex> lk(g_app.mu); g_app.pinned = !g_app.pinned; }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            if (PtInRect(&g_app.btn_refresh, pt)) {
+            if (PtInRect(&g_app.btn_refresh, pt) || PtInRect(&g_app.btn_wifi_scan, pt)) {
                 std::thread([]() { poll_state_once(true); }).detach();
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             if (PtInRect(&g_app.btn_local_share, pt)) { open_local_share_folder(); return 0; }
 
-            for (int i = 0; i < 3; ++i) {
+            // 4-Tab switching
+            for (int i = 0; i < 4; ++i) {
                 if (PtInRect(&g_app.tab_rects[i], pt)) {
+                    collapse_inline_wifi_editor();
                     {
                         std::lock_guard<std::mutex> lk(g_app.mu);
                         g_app.active_tab = static_cast<FlyoutTab>(i);
                     }
-                    if (i == 1) std::thread([]() { poll_state_once(true); }).detach();
+                    if (i == 0) std::thread([]() { poll_state_once(true); }).detach();
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
             }
 
-            if (PtInRect(&g_app.btn_clipboard, pt)) { sync_clipboard_with_selected_peer(false); return 0; }
-            if (PtInRect(&g_app.btn_auto_clip, pt)) {
+            // Hidden Wi-Fi toggle & inline Hidden form buttons
+            if (PtInRect(&g_app.btn_wifi_hidden, pt)) {
+                bool next_h = false;
                 {
                     std::lock_guard<std::mutex> lk(g_app.mu);
-                    g_app.auto_clipboard_sync = !g_app.auto_clipboard_sync;
-                    g_app.status_text = g_app.auto_clipboard_sync ? "Auto-Clipboard Sync ENABLED" : "Auto-Clipboard Sync disabled";
+                    next_h = !g_app.joining_hidden;
+                    g_app.joining_hidden = next_h;
+                    g_app.expanded_ssid.clear();
+                    g_app.expanded_force_key = false;
+                    g_app.show_password = false;
+                }
+                if (g_app.edit_ssid) SetWindowTextW(g_app.edit_ssid, L"");
+                if (g_app.edit_pass) {
+                    SetWindowTextW(g_app.edit_pass, L"");
+                    SendMessageW(g_app.edit_pass, EM_SETPASSWORDCHAR, L'*', 0);
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                UpdateWindow(hwnd);
+                if (next_h && g_app.edit_ssid) SetFocus(g_app.edit_ssid);
+                return 0;
+            }
+            if (PtInRect(&g_app.btn_hidden_show, pt)) {
+                bool sp = false;
+                { std::lock_guard<std::mutex> lk(g_app.mu); g_app.show_password = !g_app.show_password; sp = g_app.show_password; }
+                if (g_app.edit_pass) {
+                    SendMessageW(g_app.edit_pass, EM_SETPASSWORDCHAR, sp ? 0 : L'*', 0);
+                    InvalidateRect(g_app.edit_pass, nullptr, TRUE);
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (PtInRect(&g_app.btn_hidden_connect, pt)) { submit_inline_wifi_form(); return 0; }
+            if (PtInRect(&g_app.btn_hidden_cancel, pt))  { collapse_inline_wifi_editor(); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
 
-            // Wi-Fi Network Row Actions (Connect / Disconnect / QR / Forget)
+            // Inline Expandable Wi-Fi Network Rows
             std::vector<starnet::WifiNetwork> wifi_copy;
-            {
-                std::lock_guard<std::mutex> lk(g_app.mu);
-                wifi_copy = g_app.wifi_networks;
-            }
+            { std::lock_guard<std::mutex> lk(g_app.mu); wifi_copy = g_app.wifi_networks; }
             for (const auto& wl : g_app.wifi_rows) {
                 if (wl.wifi_index >= wifi_copy.size()) continue;
                 const auto& wn = wifi_copy[wl.wifi_index];
-                if (PtInRect(&wl.aux_btn, pt)) {
-                    if (wn.connected) {
-                        std::string ssid = wn.ssid;
-                        std::string payload;
-                        if (auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-qr-hex " + starnet::ipc_hex_encode(ssid))) {
-                            if (r->rfind("OK ", 0) == 0) {
-                                payload = r->substr(3);
-                                while (!payload.empty() && (payload.back() == '\n' || payload.back() == '\r')) payload.pop_back();
-                            }
+
+                if (wl.expanded) {
+                    if (PtInRect(&wl.show_btn, pt)) {
+                        bool sp = false;
+                        { std::lock_guard<std::mutex> lk(g_app.mu); g_app.show_password = !g_app.show_password; sp = g_app.show_password; }
+                        if (g_app.edit_pass) {
+                            SendMessageW(g_app.edit_pass, EM_SETPASSWORDCHAR, sp ? 0 : L'*', 0);
+                            InvalidateRect(g_app.edit_pass, nullptr, TRUE);
                         }
-                        if (payload.empty()) payload = starnet::QrCode::format_wifi_payload(ssid, "", wn.auth, false);
-                        show_wifi_qr_popup(hwnd, ssid, payload);
-                    } else if (wn.has_profile) {
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&wl.cancel_btn, pt)) {
+                        collapse_inline_wifi_editor();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    if (PtInRect(&wl.primary_btn, pt)) {
+                        if (wn.connected) {
+                            trigger_wifi_disconnect_async();
+                        } else if (wl.has_password_input) {
+                            submit_inline_wifi_form();
+                        } else {
+                            trigger_wifi_connect_async(wn.ssid, "", wn.auth, false);
+                        }
+                        return 0;
+                    }
+                    if (PtInRect(&wl.aux_btn, pt)) {
+                        if (wn.connected) {
+                            trigger_wifi_qr_for_ssid(hwnd, wn.ssid, wn.auth);
+                        } else if (wn.has_profile) {
+                            {
+                                std::lock_guard<std::mutex> lk(g_app.mu);
+                                g_app.expanded_force_key = true;
+                                g_app.show_password = false;
+                            }
+                            if (g_app.edit_pass) {
+                                SetWindowTextW(g_app.edit_pass, L"");
+                                SendMessageW(g_app.edit_pass, EM_SETPASSWORDCHAR, L'*', 0);
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            UpdateWindow(hwnd);
+                            if (g_app.edit_pass) SetFocus(g_app.edit_pass);
+                        }
+                        return 0;
+                    }
+                    if (PtInRect(&wl.aux2_btn, pt)) {
                         std::string ssid = wn.ssid;
+                        collapse_inline_wifi_editor();
                         std::thread([ssid]() {
                             if (!starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-forget-hex " + starnet::ipc_hex_encode(ssid))) {
                                 if (g_app.hal) g_app.hal->forget_wifi_profile(ssid);
                             }
-                            { std::lock_guard<std::mutex> lk(g_app.mu); g_app.status_text = "Forgot profile '" + ssid + "'"; }
+                            { std::lock_guard<std::mutex> lk(g_app.mu); g_app.status_text = "Forgot Wi-Fi profile '" + ssid + "'"; }
                             poll_state_once(true);
                         }).detach();
+                        return 0;
                     }
+                    if (PtInRect(&wl.header_rect, pt)) {
+                        collapse_inline_wifi_editor();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                } else if (PtInRect(&wl.row_rect, pt)) {
+                    // Expand clicked Wi-Fi network card inline!
+                    bool will_need_pass = (!wn.connected && wn.secured && !wn.has_profile);
+                    {
+                        std::lock_guard<std::mutex> lk(g_app.mu);
+                        g_app.joining_hidden = false;
+                        g_app.expanded_ssid = wn.ssid;
+                        g_app.expanded_force_key = false;
+                        g_app.show_password = false;
+                        g_app.status_text = will_need_pass
+                            ? ("Enter password for '" + wn.ssid + "' and press Enter")
+                            : (wn.connected ? ("Connected to '" + wn.ssid + "'") : ("Click Connect to join '" + wn.ssid + "'"));
+                    }
+                    if (g_app.edit_pass) {
+                        SetWindowTextW(g_app.edit_pass, L"");
+                        SendMessageW(g_app.edit_pass, EM_SETPASSWORDCHAR, L'*', 0);
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    UpdateWindow(hwnd);
+                    if (will_need_pass && g_app.edit_pass) SetFocus(g_app.edit_pass);
                     return 0;
-                }
-                if (PtInRect(&wl.primary_btn, pt) || PtInRect(&wl.row_rect, pt)) {
-                    if (wn.connected && PtInRect(&wl.primary_btn, pt)) {
-                        std::thread([]() {
-                            if (!starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-disconnect")) {
-                                if (g_app.hal) g_app.hal->disconnect_wifi();
-                            }
-                            { std::lock_guard<std::mutex> lk(g_app.mu); g_app.status_text = "Disconnected from Wi-Fi"; }
-                            poll_state_once(true);
-                        }).detach();
-                        return 0;
-                    }
-                    if (!wn.connected) {
-                        if (!wn.secured || wn.has_profile) {
-                            trigger_wifi_connect_async(wn.ssid, "", wn.auth, false);
-                        } else {
-                            WifiPromptData pd;
-                            pd.ssid = wn.ssid;
-                            pd.auth = wn.auth;
-                            pd.allow_edit_ssid = false;
-                            if (show_wifi_connect_modal(hwnd, pd)) {
-                                trigger_wifi_connect_async(pd.ssid, pd.passphrase, pd.auth, pd.hidden);
-                            }
-                        }
-                        return 0;
-                    }
                 }
             }
 
-            if (PtInRect(&g_app.btn_wifi_rescue, pt)) { trigger_wifi_rescue_async(); return 0; }
-            if (PtInRect(&g_app.btn_wifi_hidden, pt)) {
-                WifiPromptData pd;
-                pd.allow_edit_ssid = true;
-                pd.hidden = true;
-                if (show_wifi_connect_modal(hwnd, pd)) {
-                    trigger_wifi_connect_async(pd.ssid, pd.passphrase, "WPA2-PSK", pd.hidden);
-                }
+            if (PtInRect(&g_app.btn_wifi_rescue, pt) || PtInRect(&g_app.btn_wifi_rescue_bar, pt)) {
+                trigger_wifi_rescue_async();
                 return 0;
             }
             if (PtInRect(&g_app.btn_wifi_harden, pt)) {
@@ -1884,6 +2446,20 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }).detach();
                 return 0;
             }
+            if (PtInRect(&g_app.btn_hotspot, pt)) { trigger_hotspot_toggle_async(); return 0; }
+            if (PtInRect(&g_app.btn_clipboard, pt)) { sync_clipboard_with_selected_peer(false); return 0; }
+            if (PtInRect(&g_app.btn_auto_clip, pt)) {
+                {
+                    std::lock_guard<std::mutex> lk(g_app.mu);
+                    g_app.auto_clipboard_sync = !g_app.auto_clipboard_sync;
+                    g_app.status_text = g_app.auto_clipboard_sync ? "Auto-Clipboard Sync ENABLED" : "Auto-Clipboard Sync disabled";
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (PtInRect(&g_app.btn_dns_cf, pt))   { apply_quick_dns("1.1.1.1,1.0.0.1", "Cloudflare 1.1.1.1"); return 0; }
+            if (PtInRect(&g_app.btn_dns_q9, pt))   { apply_quick_dns("9.9.9.9,149.112.112.112", "Quad9 9.9.9.9"); return 0; }
+            if (PtInRect(&g_app.btn_dns_auto, pt)) { apply_quick_dns("auto", "Automatic (DHCP)"); return 0; }
             if (PtInRect(&g_app.btn_copy_ip, pt)) {
                 std::string ip;
                 {
@@ -1902,34 +2478,13 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }).detach();
                 return 0;
             }
-            if (PtInRect(&g_app.btn_hotspot, pt)) {
+            if (PtInRect(&g_app.btn_net_reset, pt)) {
                 std::thread([]() {
-                    bool next_state = false;
-                    { std::lock_guard<std::mutex> lk(g_app.mu); next_state = !g_app.hotspot_active; }
-                    bool ok = false;
-                    if (next_state) {
-                        if (auto r = starnet::IpcClient::send_command(
-                                g_app.cfg.ipc_endpoint,
-                                "hotspot-start-hex " + starnet::ipc_hex_encode("StarNet-Hotspot") + " " +
-                                starnet::ipc_hex_encode("StarNetShare2026"))) {
-                            ok = (r->rfind("OK", 0) == 0);
-                        } else if (g_app.hal) {
-                            ok = g_app.hal->set_wifi_hotspot(true, "StarNet-Hotspot", "StarNetShare2026");
-                        }
-                    } else {
-                        if (auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "hotspot-stop")) {
-                            ok = (r->rfind("OK", 0) == 0);
-                        } else if (g_app.hal) {
-                            ok = g_app.hal->set_wifi_hotspot(false, "", "");
-                        }
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(g_app.mu);
-                        if (ok) g_app.hotspot_active = next_state;
-                        g_app.status_text = ok ? (next_state ? "Mobile Hotspot 'StarNet-Hotspot' started!" : "Hotspot stopped.")
-                                               : "Hotspot toggle failed (requires Wi-Fi adapter / Admin)";
-                    }
+                    auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "net-reset");
+                    if (!r && g_app.hal) g_app.hal->network_nuclear_reset();
+                    { std::lock_guard<std::mutex> lk(g_app.mu); g_app.status_text = "Flushed DNS/ARP, renewed DHCP & verified Wi-Fi"; }
                     PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
+                    poll_state_once(true);
                 }).detach();
                 return 0;
             }
@@ -1956,10 +2511,7 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ShellExecuteW(nullptr, L"open", utf8_to_wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     return 0;
                 }
-                if (PtInRect(&g_app.cards[i].send_btn, pt)) {
-                    pick_and_send_files(hwnd, peers_copy[i]);
-                    return 0;
-                }
+                if (PtInRect(&g_app.cards[i].send_btn, pt)) { pick_and_send_files(hwnd, peers_copy[i]); return 0; }
                 if (PtInRect(&g_app.cards[i].card_rect, pt)) {
                     { std::lock_guard<std::mutex> lk(g_app.mu); g_app.selected_index = static_cast<int>(i); }
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -2018,12 +2570,95 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        // Dedicated Wi-Fi Signal Taskbar Tray Icon (uID = 2)
+        case WM_STARNET_WIFI_TRAY: {
+            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+                FlyoutTab t = FlyoutTab::Wifi;
+                open_or_toggle_flyout(hwnd, false, &t, true);
+                if (IsWindowVisible(hwnd)) {
+                    std::thread([]() { poll_state_once(true); }).detach();
+                }
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                std::string conn_ssid, conn_auth;
+                bool hotspot_on = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_app.mu);
+                    hotspot_on = g_app.hotspot_active;
+                    for (const auto& wn : g_app.wifi_networks) {
+                        if (wn.connected) { conn_ssid = wn.ssid; conn_auth = wn.auth; break; }
+                    }
+                }
+                HMENU menu = CreatePopupMenu();
+                std::wstring hdr_s = conn_ssid.empty() ? L"StarNet Wi-Fi (Disconnected)"
+                                                       : utf8_to_wide("StarNet Wi-Fi: " + conn_ssid);
+                AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, hdr_s.c_str());
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_WIFI, L"Open Wi-Fi Connect Flyout");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_SCAN, L"Scan for Wi-Fi Networks");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_HIDDEN, L"Join Hidden Wi-Fi Network...");
+                if (!conn_ssid.empty()) {
+                    AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_QR, L"Show Connected Wi-Fi QR Code");
+                    AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_DISCONN, L"Disconnect Wi-Fi");
+                }
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_RESCUE, L"Revive Disappeared Wi-Fi (Win11 Fix)");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_HARDEN, L"Harden Win11 Wi-Fi Power Management");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_HOTSPOT, hotspot_on ? L"Stop Mobile Hotspot" : L"Start Mobile Hotspot");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit StarNet Taskbar");
+
+                POINT cur{};
+                GetCursorPos(&cur);
+                SetForegroundWindow(hwnd);
+                UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
+                                          cur.x, cur.y, 0, hwnd, nullptr);
+                DestroyMenu(menu);
+
+                if (cmd == ID_TRAY_OPEN_WIFI) {
+                    FlyoutTab t = FlyoutTab::Wifi;
+                    open_or_toggle_flyout(hwnd, true, &t, true);
+                    std::thread([]() { poll_state_once(true); }).detach();
+                } else if (cmd == ID_TRAY_WIFI_SCAN) {
+                    FlyoutTab t = FlyoutTab::Wifi;
+                    open_or_toggle_flyout(hwnd, true, &t, true);
+                    std::thread([]() { poll_state_once(true); }).detach();
+                } else if (cmd == ID_TRAY_WIFI_HIDDEN) {
+                    FlyoutTab t = FlyoutTab::Wifi;
+                    open_or_toggle_flyout(hwnd, true, &t, true);
+                    { std::lock_guard<std::mutex> lk(g_app.mu); g_app.joining_hidden = true; g_app.expanded_ssid.clear(); }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    UpdateWindow(hwnd);
+                    if (g_app.edit_ssid) SetFocus(g_app.edit_ssid);
+                } else if (cmd == ID_TRAY_WIFI_QR) {
+                    trigger_wifi_qr_for_ssid(hwnd, conn_ssid, conn_auth);
+                } else if (cmd == ID_TRAY_WIFI_DISCONN) {
+                    trigger_wifi_disconnect_async();
+                } else if (cmd == ID_TRAY_WIFI_RESCUE) {
+                    trigger_wifi_rescue_async();
+                } else if (cmd == ID_TRAY_WIFI_HARDEN) {
+                    std::thread([]() {
+                        auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-harden on");
+                        if (!r && g_app.hal) g_app.hal->harden_wifi_power_management(true);
+                        show_tray_balloon(L"StarNet Wi-Fi Guard", L"Hardened Wi-Fi adapter against Win11 dropouts.", 2);
+                        poll_state_once(true);
+                    }).detach();
+                } else if (cmd == ID_TRAY_HOTSPOT) {
+                    trigger_hotspot_toggle_async();
+                } else if (cmd == ID_TRAY_EXIT) {
+                    DestroyWindow(hwnd);
+                }
+            }
+            return 0;
+        }
+
+        // Main StarNet Taskbar Icon (uID = 1)
         case WM_STARNET_TRAY: {
             if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
-                toggle_flyout(hwnd);
+                open_or_toggle_flyout(hwnd, false, nullptr, true);
+                if (IsWindowVisible(hwnd)) std::thread([]() { poll_state_once(true); }).detach();
             } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
                 std::wstring header_line;
-                bool is_pinned = true, is_auto_clip = false;
+                bool is_pinned = false, is_auto_clip = false;
                 {
                     std::lock_guard<std::mutex> lk(g_app.mu);
                     header_line = utf8_to_wide("StarNet v" + std::string(STARNET_VERSION_STR) + " (" + g_app.wan_name + ": " + g_app.wan_ip + ")");
@@ -2034,9 +2669,10 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HMENU menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, header_line.c_str());
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_FLYOUT, L"Devices & Drag-Drop Flyout");
-                AppendMenuW(menu, MF_STRING, ID_TRAY_TAB_NETWORK, L"Wi-Fi Manager & Adapters (Bypass Win11)");
-                AppendMenuW(menu, MF_STRING, ID_TRAY_TAB_INFO, L"Stack Info & DHCP Leases");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_WIFI, L"Wi-Fi Connect Flyout (Bypass Win11)");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_DEVICES, L"Devices & Drag-Drop Flyout");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_ADAPTER, L"Adapters, DNS & ICS");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_STACK, L"Stack Info & DHCP Leases");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_RESCUE, L"Revive Disappeared Wi-Fi (Win11 Fix)");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_HARDEN, L"Harden Wi-Fi Against Win11 Dropouts");
@@ -2062,37 +2698,38 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                           cur.x, cur.y, 0, hwnd, nullptr);
                 DestroyMenu(menu);
 
-                if (cmd == ID_TRAY_OPEN_FLYOUT) { FlyoutTab t = FlyoutTab::Devices; toggle_flyout(hwnd, true, &t); }
-                else if (cmd == ID_TRAY_TAB_NETWORK) {
-                    FlyoutTab t = FlyoutTab::Network;
-                    toggle_flyout(hwnd, true, &t);
+                if (cmd == ID_TRAY_OPEN_WIFI) {
+                    FlyoutTab t = FlyoutTab::Wifi;
+                    open_or_toggle_flyout(hwnd, true, &t, true);
                     std::thread([]() { poll_state_once(true); }).detach();
-                } else if (cmd == ID_TRAY_TAB_INFO) { FlyoutTab t = FlyoutTab::Info; toggle_flyout(hwnd, true, &t); }
-                else if (cmd == ID_TRAY_WIFI_RESCUE) { trigger_wifi_rescue_async(); }
+                } else if (cmd == ID_TRAY_OPEN_DEVICES) { FlyoutTab t = FlyoutTab::Devices;  open_or_toggle_flyout(hwnd, true, &t, true); }
+                else if (cmd == ID_TRAY_OPEN_ADAPTER)   { FlyoutTab t = FlyoutTab::Adapters; open_or_toggle_flyout(hwnd, true, &t, true); }
+                else if (cmd == ID_TRAY_OPEN_STACK)     { FlyoutTab t = FlyoutTab::Stack;    open_or_toggle_flyout(hwnd, true, &t, true); }
+                else if (cmd == ID_TRAY_WIFI_RESCUE)    { trigger_wifi_rescue_async(); }
                 else if (cmd == ID_TRAY_WIFI_HARDEN) {
                     std::thread([]() {
                         auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-harden on");
                         if (!r && g_app.hal) g_app.hal->harden_wifi_power_management(true);
-                        show_tray_balloon(L"StarNet Wi-Fi Guard", L"Hardened Wi-Fi adapter against Win11 power-off dropouts.");
+                        show_tray_balloon(L"StarNet Wi-Fi Guard", L"Hardened Wi-Fi adapter against Win11 dropouts.", 2);
                         poll_state_once(true);
                     }).detach();
                 } else if (cmd == ID_TRAY_NET_RESET) {
                     std::thread([]() {
                         auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "net-reset");
                         if (!r && g_app.hal) g_app.hal->network_nuclear_reset();
-                        show_tray_balloon(L"StarNet Network Reset", L"Flushed DNS/ARP, renewed DHCP & verified Wi-Fi.");
+                        show_tray_balloon(L"StarNet Network Reset", L"Flushed DNS/ARP, renewed DHCP & verified Wi-Fi.", 1);
                         poll_state_once(true);
                     }).detach();
                 }
-                else if (cmd == ID_TRAY_DNS_CF)   { apply_quick_dns("1.1.1.1,1.0.0.1", "Cloudflare 1.1.1.1"); }
-                else if (cmd == ID_TRAY_DNS_Q9)   { apply_quick_dns("9.9.9.9,149.112.112.112", "Quad9 9.9.9.9"); }
-                else if (cmd == ID_TRAY_DNS_AUTO) { apply_quick_dns("auto", "Automatic (DHCP)"); }
-                else if (cmd == ID_TRAY_OPEN_SHARE) { open_local_share_folder(); }
+                else if (cmd == ID_TRAY_DNS_CF)    { apply_quick_dns("1.1.1.1,1.0.0.1", "Cloudflare 1.1.1.1"); }
+                else if (cmd == ID_TRAY_DNS_Q9)    { apply_quick_dns("9.9.9.9,149.112.112.112", "Quad9 9.9.9.9"); }
+                else if (cmd == ID_TRAY_DNS_AUTO)  { apply_quick_dns("auto", "Automatic (DHCP)"); }
+                else if (cmd == ID_TRAY_OPEN_SHARE){ open_local_share_folder(); }
                 else if (cmd == ID_TRAY_COPY_IP) {
                     std::string ip;
                     { std::lock_guard<std::mutex> lk(g_app.mu); ip = g_app.wan_ip; }
                     set_win32_clipboard_text(ip);
-                    show_tray_balloon(L"StarNet", utf8_to_wide("Copied IP: " + ip));
+                    show_tray_balloon(L"StarNet", utf8_to_wide("Copied IP: " + ip), 1);
                 } else if (cmd == ID_TRAY_CLIP_SYNC) { sync_clipboard_with_selected_peer(false); }
                 else if (cmd == ID_TRAY_AUTO_CLIP) {
                     std::lock_guard<std::mutex> lk(g_app.mu);
@@ -2115,11 +2752,13 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_CLOSE:
+            hide_inline_inputs();
             ShowWindow(hwnd, SW_HIDE);
             return 0;
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_POLL_STATE);
+            if (g_app.edit_bg_brush) { DeleteObject(g_app.edit_bg_brush); g_app.edit_bg_brush = nullptr; }
             PostQuitMessage(0);
             return 0;
     }
@@ -2130,13 +2769,19 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR cmdline, int) {
     enable_dpi_awareness();
+    UINT wm_open_wifi = RegisterWindowMessageW(L"StarNetOpenWifiFlyout");
+    bool open_wifi_arg = (cmdline && std::strstr(cmdline, "--wifi") != nullptr);
 
     HANDLE single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\StarNetTraySingleInstance");
     if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"StarNetFlyoutClass", nullptr);
         if (existing) {
-            ShowWindow(existing, SW_SHOW);
-            SetForegroundWindow(existing);
+            if (open_wifi_arg && wm_open_wifi) {
+                PostMessageW(existing, wm_open_wifi, 0, 0);
+            } else {
+                ShowWindow(existing, SW_SHOW);
+                SetForegroundWindow(existing);
+            }
         }
         CloseHandle(single_mutex);
         return 0;
@@ -2146,6 +2791,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR cmdline, int) {
     g_app.cfg = starnet::Config::load_default();
     g_app.hal = starnet::create_platform_net_hal();
     g_app.wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    g_app.wm_open_wifi_flyout = wm_open_wifi;
     g_app.dpi = query_window_dpi(nullptr);
 
     starnet::DiscoveryConfig dcfg;
@@ -2194,14 +2840,18 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR cmdline, int) {
     DWORD ex_style = WS_EX_TOPMOST | WS_EX_ACCEPTFILES | (show_taskbar_btn ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW);
 
     g_app.hwnd = CreateWindowExW(
-        ex_style, L"StarNetFlyoutClass", L"StarNet Network & Wi-Fi Flyout", WS_POPUP,
+        ex_style, L"StarNetFlyoutClass", L"StarNet Wi-Fi & Network Flyout",
+        WS_POPUP | WS_CLIPCHILDREN,
         0, 0, S(BASE_FLYOUT_W), S(BASE_FLYOUT_H), nullptr, nullptr, hinst, nullptr);
 
-    add_or_update_tray_icon(NIM_ADD);
+    add_or_update_tray_icons(NIM_ADD);
     std::thread([]() { poll_state_once(true); }).detach();
 
     bool start_minimized = (cmdline && std::strstr(cmdline, "--minimized") != nullptr);
-    if (!start_minimized) toggle_flyout(g_app.hwnd, true);
+    if (!start_minimized || open_wifi_arg) {
+        FlyoutTab t = FlyoutTab::Wifi;
+        open_or_toggle_flyout(g_app.hwnd, true, &t, false);
+    }
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -2209,13 +2859,16 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR cmdline, int) {
         DispatchMessageW(&msg);
     }
 
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = NOTIFYICONDATAW_V2_SIZE;
-    nid.hWnd = g_app.hwnd;
-    nid.uID = 1;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
+    for (UINT uid : {1u, 2u}) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = NOTIFYICONDATAW_V2_SIZE;
+        nid.hWnd = g_app.hwnd;
+        nid.uID = uid;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
 
     g_app.fallback_discovery.stop();
+    if (g_app.icon_wifi_current) DestroyIcon(g_app.icon_wifi_current);
     if (g_app.font_title) DeleteObject(g_app.font_title);
     if (g_app.font_bold) DeleteObject(g_app.font_bold);
     if (g_app.font_regular) DeleteObject(g_app.font_regular);

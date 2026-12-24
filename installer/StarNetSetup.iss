@@ -97,10 +97,11 @@ Source: "..\scripts\install-xp.bat";      DestDir: "{app}\scripts"; Flags: ignor
 Source: "..\scripts\uninstall-xp.bat";    DestDir: "{app}\scripts"; Flags: ignoreversion
 
 [Icons]
+Name: "{group}\StarNet Wi-Fi Flyout"; Filename: "{app}\starnet_tray.exe"; Parameters: "--wifi"
 Name: "{group}\StarNet Device Flyout"; Filename: "{app}\starnet_tray.exe"
 Name: "{group}\StarNet Status Console"; Filename: "{cmd}"; Parameters: "/k """"{app}\starnet.exe"" status && ""{app}\starnet.exe"" doctor"""
 Name: "{group}\Uninstall StarNet"; Filename: "{uninstallexe}"
-Name: "{commondesktop}\StarNet Device Flyout"; Filename: "{app}\starnet_tray.exe"; Tasks: desktopicon
+Name: "{commondesktop}\StarNet Wi-Fi & Device Flyout"; Filename: "{app}\starnet_tray.exe"; Parameters: "--wifi"; Tasks: desktopicon
 
 [Registry]
 ; Auto-launch drag-and-drop tray flyout on logon
