@@ -253,6 +253,13 @@ void DnsForwarder::remove_local_record(const std::string& hostname) {
     local_ipv6_records_.erase(short_name + ".local");
 }
 
+size_t DnsForwarder::flush_cache() {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t count = cache_.size();
+    cache_.clear();
+    return count;
+}
+
 std::optional<uint32_t> DnsForwarder::resolve_local(const std::string& qname) const {
     std::lock_guard<std::mutex> lk(mu_);
     std::string norm = normalize_name(qname);

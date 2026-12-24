@@ -448,6 +448,10 @@ SwapResult DllSwapManager::apply_swap(const std::string& target_path,
         res.message = "Failed to compute SHA-256 checksums";
         return res;
     }
+    if (*orig_hash == *proxy_hash) {
+        res.message = "Target already matches proxy DLL SHA-256 (refusing to overwrite original backup): " + target_path;
+        return res;
+    }
 
     if (!ensure_dir(state_dir_) || !ensure_dir(backups_dir())) {
         res.message = "Cannot create StarNet backup directory: " + backups_dir();
@@ -593,6 +597,68 @@ std::vector<SwapResult> DllSwapManager::restore_all() {
     results.reserve(records.size());
     for (const auto& rec : records) {
         results.push_back(restore_one(rec.target_path));
+    }
+    return results;
+}
+
+std::vector<SwapResult> DllSwapManager::verify_and_repair(bool repair) {
+    auto records = list_swaps();
+    std::vector<SwapResult> results;
+    bool manifest_dirty = false;
+
+    for (auto& rec : records) {
+        SwapResult r;
+        r.record = rec;
+        auto cur_hash = sha256_file(rec.target_path);
+        if (cur_hash.has_value() && *cur_hash == rec.proxy_sha256) {
+            r.ok = true;
+            r.message = "OK (ACTIVE_PROXY): " + rec.target_path;
+            results.push_back(std::move(r));
+            continue;
+        }
+        if (!repair) {
+            r.ok = false;
+            r.message = cur_hash.has_value()
+                ? ("DRIFT (Windows Update / modified): " + rec.target_path)
+                : ("MISSING: " + rec.target_path);
+            results.push_back(std::move(r));
+            continue;
+        }
+        // Repair: back up the newly updated Windows DLL as the new renamed original, then re-install proxy
+        if (!file_exists(rec.proxy_source_path)) {
+            r.ok = false;
+            r.message = "Cannot repair (proxy source missing): " + rec.proxy_source_path;
+            results.push_back(std::move(r));
+            continue;
+        }
+        if (cur_hash.has_value() && *cur_hash != rec.original_sha256) {
+            std::string new_bak = backups_dir() + kSep + path_base(rec.target_path) + "." + cur_hash->substr(0, 12) + ".bak";
+            if (copy_file_binary(rec.target_path, new_bak)) {
+                rec.backup_copy_path = new_bak;
+                rec.original_sha256 = *cur_hash;
+                grant_file_write_access(rec.target_path);
+                move_or_rename_file(rec.target_path, rec.renamed_orig_path);
+            }
+        } else if (file_exists(rec.target_path)) {
+            grant_file_write_access(rec.target_path);
+            remove_or_defer_file(rec.target_path);
+        }
+        if (copy_file_binary(rec.proxy_source_path, rec.target_path)) {
+            auto ph = sha256_file(rec.target_path);
+            if (ph.has_value()) rec.proxy_sha256 = *ph;
+            r.ok = true;
+            r.record = rec;
+            r.message = "REPAIRED (re-applied proxy after update): " + rec.target_path;
+            manifest_dirty = true;
+        } else {
+            r.ok = false;
+            r.message = "FAILED to repair: " + rec.target_path;
+        }
+        results.push_back(std::move(r));
+    }
+
+    if (manifest_dirty) {
+        save_manifest(records);
     }
     return results;
 }

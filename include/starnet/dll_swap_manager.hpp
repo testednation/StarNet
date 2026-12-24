@@ -51,6 +51,9 @@ public:
     // List all currently active tracked swaps
     std::vector<SwapRecord> list_swaps() const;
 
+    // Verify all active swaps (detect Windows Update / SFC overwrites) and optionally re-apply
+    std::vector<SwapResult> verify_and_repair(bool repair = false);
+
     // Resolve standard networking DLL name (e.g., "wlanapi.dll") to System32 or custom dir
     static std::string resolve_target_path(const std::string& dll_name_or_path,
                                            const std::string& override_dir = "");

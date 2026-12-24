@@ -15,9 +15,15 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace starnet {
+
+// Shared hex helpers for safe IPC transport of arbitrary SSIDs / passphrases
+std::string ipc_hex_encode(const std::string& raw);
+std::string ipc_hex_decode(const std::string& hex);
 
 class ServiceHost {
 public:
@@ -30,6 +36,9 @@ public:
 
     // Execute a control command (also exposed over IPC)
     std::string handle_control_command(const std::string& cmd);
+
+    // Triggered automatically on Windows Modern Standby / Sleep resume (PBT_APMRESUMEAUTOMATIC)
+    void on_system_resume();
 
     // Direct accessors for inspection & testing
     INetHal& hal() { return *hal_; }
@@ -54,6 +63,7 @@ public:
 private:
     void sync_discovery_advertisement();
     std::string format_status_report() const;
+    void watchdog_loop();
 
     Config cfg_;
     std::unique_ptr<INetHal> hal_;
@@ -68,6 +78,9 @@ private:
     PeripheralEngine peripherals_;
     IpcServer ipc_;
     std::atomic<bool> running_{false};
+    std::thread watchdog_thread_;
+    mutable std::mutex state_mu_;
+    std::string last_wifi_ssid_;
 };
 
 } // namespace starnet

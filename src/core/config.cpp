@@ -139,6 +139,10 @@ Config Config::load_from_file(const std::string& path) {
         else if (key == "auto_share_printers") cfg.auto_share_printers = parse_bool(val);
         else if (key == "auto_share_serial") cfg.auto_share_serial = parse_bool(val);
         else if (key == "auto_share_usb") cfg.auto_share_usb = parse_bool(val);
+        else if (key == "pairing_pin") cfg.pairing_pin = val;
+        else if (key == "wifi_auto_rescue") cfg.wifi_auto_rescue = parse_bool(val);
+        else if (key == "auto_wan_failover") cfg.auto_wan_failover = parse_bool(val);
+        else if (key == "last_wifi_ssid") cfg.last_wifi_ssid = val;
         else if (key == "ipc_endpoint") cfg.ipc_endpoint = val;
         else if (key == "share") {
             // Format: name|path|ro_or_rw
@@ -216,7 +220,12 @@ bool Config::save_to_file(const std::string& path) const {
     out << "raw_print_port = " << raw_print_port << "\n";
     out << "auto_share_printers = " << (auto_share_printers ? "true" : "false") << "\n";
     out << "auto_share_serial = " << (auto_share_serial ? "true" : "false") << "\n";
-    out << "auto_share_usb = " << (auto_share_usb ? "true" : "false") << "\n";
+    out << "auto_share_usb = " << (auto_share_usb ? "true" : "false") << "\n\n";
+    out << "[resilience]\n";
+    if (!pairing_pin.empty()) out << "pairing_pin = " << pairing_pin << "\n";
+    out << "wifi_auto_rescue = " << (wifi_auto_rescue ? "true" : "false") << "\n";
+    out << "auto_wan_failover = " << (auto_wan_failover ? "true" : "false") << "\n";
+    if (!last_wifi_ssid.empty()) out << "last_wifi_ssid = " << last_wifi_ssid << "\n";
     return true;
 }
 

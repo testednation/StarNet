@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <fstream>
 #include <sstream>
 
@@ -176,8 +177,11 @@ void send_http_response(starnet_socket_t fd, int code, const std::string& status
     }
 }
 
-bool read_http_request(starnet_socket_t fd, std::string& method, std::string& path,
-                       std::unordered_map<std::string, std::string>& headers, std::string& body) {
+// Read HTTP request headers only, leaving any already-read body prefix in `initial_body`
+// so large PUT bodies can be streamed directly to disk without memory caps!
+bool read_http_headers(starnet_socket_t fd, std::string& method, std::string& path,
+                       std::unordered_map<std::string, std::string>& headers,
+                       uint64_t& content_length, std::string& initial_body) {
     std::string raw;
     char chunk[4096];
     size_t hdr_end = std::string::npos;
@@ -195,7 +199,7 @@ bool read_http_request(starnet_socket_t fd, std::string& method, std::string& pa
     if (hdr_end == std::string::npos) return false;
 
     std::string hdr_block = raw.substr(0, hdr_end);
-    body = raw.substr(hdr_end + 4);
+    initial_body = raw.substr(hdr_end + 4);
 
     std::istringstream iss(hdr_block);
     std::string request_line;
@@ -206,8 +210,8 @@ bool read_http_request(starnet_socket_t fd, std::string& method, std::string& pa
     std::string version;
     if (!(rls >> method >> path >> version)) return false;
 
+    content_length = 0;
     std::string line;
-    size_t content_length = 0;
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         auto colon = line.find(':');
@@ -220,16 +224,21 @@ bool read_http_request(starnet_socket_t fd, std::string& method, std::string& pa
         headers[k] = v;
         if (k == "content-length") {
             try {
-                content_length = static_cast<size_t>(std::stoull(v));
+                content_length = std::stoull(v);
             } catch (...) {
                 content_length = 0;
             }
         }
     }
+    return true;
+}
 
-    if (content_length > 64u * 1024u * 1024u) return false;
+bool read_remaining_body(starnet_socket_t fd, uint64_t content_length, uint64_t max_bytes,
+                         std::string& body) {
+    if (content_length > max_bytes) return false;
+    char chunk[16384];
     while (body.size() < content_length) {
-        size_t need = std::min(sizeof(chunk), content_length - body.size());
+        size_t need = static_cast<size_t>(std::min<uint64_t>(sizeof(chunk), content_length - body.size()));
 #ifdef _WIN32
         int n = recv(fd, chunk, static_cast<int>(need), 0);
 #else
@@ -238,8 +247,53 @@ bool read_http_request(starnet_socket_t fd, std::string& method, std::string& pa
         if (n <= 0) return false;
         body.append(chunk, static_cast<size_t>(n));
     }
-    if (body.size() > content_length && content_length > 0) {
-        body.resize(content_length);
+    if (content_length > 0 && body.size() > content_length) {
+        body.resize(static_cast<size_t>(content_length));
+    }
+    return true;
+}
+
+bool stream_body_to_file(starnet_socket_t fd, uint64_t content_length,
+                         const std::string& initial_body, std::ofstream& out) {
+    uint64_t written = 0;
+    if (!initial_body.empty()) {
+        size_t take = (content_length > 0)
+                          ? static_cast<size_t>(std::min<uint64_t>(initial_body.size(), content_length))
+                          : initial_body.size();
+        out.write(initial_body.data(), static_cast<std::streamsize>(take));
+        if (!out.good()) return false;
+        written += take;
+    }
+    char buf[65536];
+    while (written < content_length) {
+        size_t need = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), content_length - written));
+#ifdef _WIN32
+        int n = recv(fd, buf, static_cast<int>(need), 0);
+#else
+        ssize_t n = recv(fd, buf, need, 0);
+#endif
+        if (n <= 0) return false;
+        out.write(buf, static_cast<std::streamsize>(n));
+        if (!out.good()) return false;
+        written += static_cast<uint64_t>(n);
+    }
+    return true;
+}
+
+bool drain_body(starnet_socket_t fd, uint64_t content_length, const std::string& initial_body, uint64_t& total_read) {
+    total_read = (content_length > 0)
+                     ? std::min<uint64_t>(initial_body.size(), content_length)
+                     : initial_body.size();
+    char buf[65536];
+    while (total_read < content_length) {
+        size_t need = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), content_length - total_read));
+#ifdef _WIN32
+        int n = recv(fd, buf, static_cast<int>(need), 0);
+#else
+        ssize_t n = recv(fd, buf, need, 0);
+#endif
+        if (n <= 0) return false;
+        total_read += static_cast<uint64_t>(n);
     }
     return true;
 }
@@ -314,6 +368,16 @@ std::vector<std::string> FileShareEngine::share_names() const {
     return out;
 }
 
+void FileShareEngine::set_pairing_pin(const std::string& pin) {
+    std::lock_guard<std::mutex> lk(mu_);
+    pairing_pin_ = pin;
+}
+
+std::string FileShareEngine::pairing_pin() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pairing_pin_;
+}
+
 std::string FileShareEngine::get_clipboard() const {
     std::lock_guard<std::mutex> lk(mu_);
     return clipboard_text_;
@@ -322,6 +386,16 @@ std::string FileShareEngine::get_clipboard() const {
 void FileShareEngine::set_clipboard(const std::string& text) {
     std::lock_guard<std::mutex> lk(mu_);
     clipboard_text_ = text;
+}
+
+std::string FileShareEngine::get_clipboard_image() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return clipboard_image_;
+}
+
+void FileShareEngine::set_clipboard_image(const std::string& png_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    clipboard_image_ = png_bytes;
 }
 
 std::optional<std::string> FileShareEngine::resolve_safe_path(const std::string& share_name,
@@ -337,7 +411,6 @@ std::optional<std::string> FileShareEngine::resolve_safe_path(const std::string&
     out_read_only = cfg.read_only;
 
 #ifdef STARNET_WINXP
-    // XP-safe strict lexical path containment (no Vista+ GetFinalPathNameByHandleW)
     std::string root = xp_normalize_win_path(cfg.path);
     std::vector<std::string> segs;
     std::string cur;
@@ -345,7 +418,7 @@ std::optional<std::string> FileShareEngine::resolve_safe_path(const std::string&
         if (ch == '/' || ch == '\\') {
             if (!cur.empty()) {
                 if (cur == "..") {
-                    if (segs.empty()) return std::nullopt; // traversal escape rejected
+                    if (segs.empty()) return std::nullopt;
                     segs.pop_back();
                 } else if (cur != ".") {
                     if (cur.find(':') != std::string::npos) return std::nullopt;
@@ -417,36 +490,126 @@ void FileShareEngine::accept_loop() {
         starnet_socket_t cfd = accept(lfd, reinterpret_cast<sockaddr*>(&peer), &plen);
         if (cfd == STARNET_INVALID_SOCKET) continue;
         UniqueSocket client(cfd);
-        set_socket_recv_timeout(client.get(), 10000);
+        set_socket_recv_timeout(client.get(), 30000);
         std::thread(&FileShareEngine::handle_client, this, std::move(client)).detach();
     }
 }
 
 void FileShareEngine::handle_client(UniqueSocket client) {
-    std::string method, raw_path, body;
+    std::string method, raw_path, initial_body;
     std::unordered_map<std::string, std::string> headers;
-    if (!read_http_request(client.get(), method, raw_path, headers, body)) {
+    uint64_t content_length = 0;
+    if (!read_http_headers(client.get(), method, raw_path, headers, content_length, initial_body)) {
         return;
     }
 
     auto qpos = raw_path.find('?');
+    std::string query_str = (qpos == std::string::npos) ? "" : raw_path.substr(qpos + 1);
     std::string url_path = url_decode(qpos == std::string::npos ? raw_path : raw_path.substr(0, qpos));
 
     if (method == "OPTIONS") {
         send_http_response(client.get(), 200, "OK", "text/plain", "",
-                           "Allow: OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND\r\n");
+                           "Allow: OPTIONS, GET, HEAD, PUT, POST, DELETE, MKCOL, PROPFIND\r\n");
         return;
     }
 
-    // Zero-config LAN Shared Clipboard endpoint
+    // Optional LAN Pairing PIN verification for mutating & clipboard endpoints
+    std::string req_pin = pairing_pin();
+    auto check_pin = [&]() -> bool {
+        if (req_pin.empty()) return true;
+        auto it = headers.find("x-starnet-pin");
+        return it != headers.end() && it->second == req_pin;
+    };
+
+    // Built-in LAN Speedtest endpoint (/__starnet/speedtest?mb=16)
+    if (url_path == "/__starnet/speedtest") {
+        if (method == "GET") {
+            uint32_t mb = 8;
+            auto pos = query_str.find("mb=");
+            if (pos != std::string::npos) {
+                try { mb = static_cast<uint32_t>(std::stoul(query_str.substr(pos + 3))); } catch (...) {}
+            }
+            mb = std::clamp<uint32_t>(mb, 1, 256);
+            uint64_t total_bytes = static_cast<uint64_t>(mb) * 1024ull * 1024ull;
+            std::ostringstream hdr;
+            hdr << "HTTP/1.1 200 OK\r\n"
+                << "Server: StarNet/" << STARNET_VERSION_STR << "\r\n"
+                << "Content-Type: application/octet-stream\r\n"
+                << "Content-Length: " << total_bytes << "\r\n"
+                << "Connection: close\r\n\r\n";
+            std::string hstr = hdr.str();
+            if (!send_all(client.get(), hstr.data(), hstr.size())) return;
+            std::vector<char> block(65536, 'S');
+            uint64_t sent = 0;
+            while (sent < total_bytes) {
+                size_t chunk = static_cast<size_t>(std::min<uint64_t>(block.size(), total_bytes - sent));
+                if (!send_all(client.get(), block.data(), chunk)) break;
+                sent += chunk;
+            }
+            return;
+        }
+        if (method == "PUT" || method == "POST") {
+            if (!check_pin()) {
+                send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
+                return;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            uint64_t got = 0;
+            if (!drain_body(client.get(), content_length, initial_body, got)) return;
+            double secs = std::max(0.0001, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            double mbps = (static_cast<double>(got) * 8.0) / (secs * 1000000.0);
+            std::ostringstream msg;
+            msg << "OK bytes=" << got << " mbps=" << mbps << "\n";
+            send_http_response(client.get(), 200, "OK", "text/plain", msg.str());
+            return;
+        }
+    }
+
+    // Zero-config LAN Shared Text Clipboard
     if (url_path == "/__starnet/clipboard") {
+        if (!check_pin()) {
+            send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
+            return;
+        }
         if (method == "GET") {
             send_http_response(client.get(), 200, "OK", "text/plain; charset=utf-8", get_clipboard());
             return;
         }
         if (method == "PUT" || method == "POST") {
-            set_clipboard(body);
+            if (!read_remaining_body(client.get(), content_length, 4u * 1024u * 1024u, initial_body)) {
+                send_http_response(client.get(), 413, "Payload Too Large", "text/plain", "Clipboard too large\n");
+                return;
+            }
+            set_clipboard(initial_body);
             send_http_response(client.get(), 200, "OK", "text/plain", "Clipboard updated\n");
+            return;
+        }
+        send_http_response(client.get(), 405, "Method Not Allowed", "text/plain", "Use GET or PUT\n");
+        return;
+    }
+
+    // Zero-config LAN Shared Image Clipboard (PNG/BMP up to 16 MB)
+    if (url_path == "/__starnet/clipboard_image") {
+        if (!check_pin()) {
+            send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
+            return;
+        }
+        if (method == "GET") {
+            std::string img = get_clipboard_image();
+            if (img.empty()) {
+                send_http_response(client.get(), 204, "No Content", "application/octet-stream", "");
+                return;
+            }
+            send_http_response(client.get(), 200, "OK", "image/png", img);
+            return;
+        }
+        if (method == "PUT" || method == "POST") {
+            if (!read_remaining_body(client.get(), content_length, 16u * 1024u * 1024u, initial_body)) {
+                send_http_response(client.get(), 413, "Payload Too Large", "text/plain", "Image too large (max 16 MB)\n");
+                return;
+            }
+            set_clipboard_image(initial_body);
+            send_http_response(client.get(), 200, "OK", "text/plain", "Image clipboard updated\n");
             return;
         }
         send_http_response(client.get(), 405, "Method Not Allowed", "text/plain", "Use GET or PUT\n");
@@ -618,6 +781,10 @@ void FileShareEngine::handle_client(UniqueSocket client) {
     }
 
     if (method == "PUT") {
+        if (!check_pin()) {
+            send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
+            return;
+        }
         if (read_only) {
             send_http_response(client.get(), 403, "Forbidden", "text/plain", "Share is read-only\n");
             return;
@@ -633,13 +800,21 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             send_http_response(client.get(), 500, "Internal Server Error", "text/plain", "Write failed\n");
             return;
         }
-        f.write(body.data(), static_cast<std::streamsize>(body.size()));
+        if (!stream_body_to_file(client.get(), content_length, initial_body, f)) {
+            f.close();
+            send_http_response(client.get(), 500, "Internal Server Error", "text/plain", "Stream interrupted\n");
+            return;
+        }
         f.close();
         send_http_response(client.get(), 201, "Created", "text/plain", "Created\n");
         return;
     }
 
     if (method == "MKCOL") {
+        if (!check_pin()) {
+            send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
+            return;
+        }
         if (read_only) {
             send_http_response(client.get(), 403, "Forbidden", "text/plain", "Share is read-only\n");
             return;
@@ -658,6 +833,10 @@ void FileShareEngine::handle_client(UniqueSocket client) {
     }
 
     if (method == "DELETE") {
+        if (!check_pin()) {
+            send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
+            return;
+        }
         if (read_only) {
             send_http_response(client.get(), 403, "Forbidden", "text/plain", "Share is read-only\n");
             return;
@@ -679,20 +858,22 @@ void FileShareEngine::handle_client(UniqueSocket client) {
 }
 
 std::optional<std::string> FileShareClient::http_get(const std::string& host_ip, uint16_t port,
-                                                     const std::string& url_path, int& out_status) {
+                                                     const std::string& url_path, int& out_status,
+                                                     const std::string& pin) {
     out_status = 0;
     auto sock = tcp_connect(host_ip, port);
     if (!sock.valid()) return std::nullopt;
-    set_socket_recv_timeout(sock.get(), 5000);
+    set_socket_recv_timeout(sock.get(), 10000);
 
     std::ostringstream req;
-    req << "GET " << url_path << " HTTP/1.1\r\nHost: " << host_ip << ":" << port
-        << "\r\nConnection: close\r\n\r\n";
+    req << "GET " << url_path << " HTTP/1.1\r\nHost: " << host_ip << ":" << port << "\r\n";
+    if (!pin.empty()) req << "X-StarNet-Pin: " << pin << "\r\n";
+    req << "Connection: close\r\n\r\n";
     std::string rstr = req.str();
     if (!send_all(sock.get(), rstr.data(), rstr.size())) return std::nullopt;
 
     std::string raw;
-    char buf[4096];
+    char buf[8192];
     for (;;) {
 #ifdef _WIN32
         int n = recv(sock.get(), buf, sizeof(buf), 0);
@@ -711,15 +892,18 @@ std::optional<std::string> FileShareClient::http_get(const std::string& host_ip,
 }
 
 bool FileShareClient::http_put(const std::string& host_ip, uint16_t port,
-                               const std::string& url_path, const std::string& body, int& out_status) {
+                               const std::string& url_path, const std::string& body, int& out_status,
+                               const std::string& pin) {
     out_status = 0;
     auto sock = tcp_connect(host_ip, port);
     if (!sock.valid()) return false;
-    set_socket_recv_timeout(sock.get(), 5000);
+    set_socket_recv_timeout(sock.get(), 10000);
 
     std::ostringstream req;
     req << "PUT " << url_path << " HTTP/1.1\r\nHost: " << host_ip << ":" << port
-        << "\r\nContent-Length: " << body.size() << "\r\nConnection: close\r\n\r\n";
+        << "\r\nContent-Length: " << body.size() << "\r\n";
+    if (!pin.empty()) req << "X-StarNet-Pin: " << pin << "\r\n";
+    req << "Connection: close\r\n\r\n";
     std::string hdr = req.str();
     if (!send_all(sock.get(), hdr.data(), hdr.size())) return false;
     if (!body.empty() && !send_all(sock.get(), body.data(), body.size())) return false;
@@ -739,6 +923,199 @@ bool FileShareClient::http_put(const std::string& host_ip, uint16_t port,
     std::string http_ver;
     iss >> http_ver >> out_status;
     return out_status >= 200 && out_status < 300;
+}
+
+bool FileShareClient::http_put_file(const std::string& host_ip, uint16_t port,
+                                    const std::string& url_path, const std::string& local_path,
+                                    int& out_status, ProgressCallback progress_cb,
+                                    const std::string& pin) {
+    out_status = 0;
+    std::ifstream in(local_path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return false;
+    std::streamoff sz_off = in.tellg();
+    if (sz_off < 0) return false;
+    uint64_t total_size = static_cast<uint64_t>(sz_off);
+    in.seekg(0, std::ios::beg);
+
+    auto sock = tcp_connect(host_ip, port);
+    if (!sock.valid()) return false;
+    set_socket_recv_timeout(sock.get(), 30000);
+
+    std::ostringstream req;
+    req << "PUT " << url_path << " HTTP/1.1\r\nHost: " << host_ip << ":" << port
+        << "\r\nContent-Length: " << total_size << "\r\n";
+    if (!pin.empty()) req << "X-StarNet-Pin: " << pin << "\r\n";
+    req << "Connection: close\r\n\r\n";
+    std::string hdr = req.str();
+    if (!send_all(sock.get(), hdr.data(), hdr.size())) return false;
+
+    char buf[65536];
+    uint64_t sent = 0;
+    while (in.good() && sent < total_size) {
+        in.read(buf, sizeof(buf));
+        std::streamsize n = in.gcount();
+        if (n <= 0) break;
+        if (!send_all(sock.get(), buf, static_cast<size_t>(n))) return false;
+        sent += static_cast<uint64_t>(n);
+        if (progress_cb) progress_cb(sent, total_size);
+    }
+
+    std::string raw;
+    char rbuf[1024];
+    for (;;) {
+#ifdef _WIN32
+        int n = recv(sock.get(), rbuf, sizeof(rbuf), 0);
+#else
+        ssize_t n = recv(sock.get(), rbuf, sizeof(rbuf), 0);
+#endif
+        if (n <= 0) break;
+        raw.append(rbuf, static_cast<size_t>(n));
+    }
+    std::istringstream iss(raw);
+    std::string http_ver;
+    iss >> http_ver >> out_status;
+    return out_status >= 200 && out_status < 300;
+}
+
+bool FileShareClient::http_get_to_file(const std::string& host_ip, uint16_t port,
+                                       const std::string& url_path, const std::string& local_path,
+                                       int& out_status, uint64_t* out_bytes,
+                                       const std::string& pin) {
+    out_status = 0;
+    if (out_bytes) *out_bytes = 0;
+    auto sock = tcp_connect(host_ip, port);
+    if (!sock.valid()) return false;
+    set_socket_recv_timeout(sock.get(), 30000);
+
+    std::ostringstream req;
+    req << "GET " << url_path << " HTTP/1.1\r\nHost: " << host_ip << ":" << port << "\r\n";
+    if (!pin.empty()) req << "X-StarNet-Pin: " << pin << "\r\n";
+    req << "Connection: close\r\n\r\n";
+    std::string rstr = req.str();
+    if (!send_all(sock.get(), rstr.data(), rstr.size())) return false;
+
+    std::string hdr_buf;
+    char buf[65536];
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos && hdr_buf.size() < 65536) {
+#ifdef _WIN32
+        int n = recv(sock.get(), buf, sizeof(buf), 0);
+#else
+        ssize_t n = recv(sock.get(), buf, sizeof(buf), 0);
+#endif
+        if (n <= 0) return false;
+        hdr_buf.append(buf, static_cast<size_t>(n));
+        hdr_end = hdr_buf.find("\r\n\r\n");
+    }
+    if (hdr_end == std::string::npos) return false;
+    {
+        std::istringstream iss(hdr_buf.substr(0, hdr_end));
+        std::string ver;
+        iss >> ver >> out_status;
+    }
+    if (out_status != 200) return false;
+
+    std::ofstream out(local_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+    std::string first = hdr_buf.substr(hdr_end + 4);
+    uint64_t total = 0;
+    if (!first.empty()) {
+        out.write(first.data(), static_cast<std::streamsize>(first.size()));
+        total += first.size();
+    }
+    for (;;) {
+#ifdef _WIN32
+        int n = recv(sock.get(), buf, sizeof(buf), 0);
+#else
+        ssize_t n = recv(sock.get(), buf, sizeof(buf), 0);
+#endif
+        if (n <= 0) break;
+        out.write(buf, static_cast<std::streamsize>(n));
+        total += static_cast<uint64_t>(n);
+    }
+    if (out_bytes) *out_bytes = total;
+    return out.good();
+}
+
+SpeedtestResult FileShareClient::run_speedtest(const std::string& host_ip, uint16_t port,
+                                               uint32_t megabytes, const std::string& pin) {
+    SpeedtestResult res;
+    megabytes = std::clamp<uint32_t>(megabytes, 1, 256);
+    uint64_t total_bytes = static_cast<uint64_t>(megabytes) * 1024ull * 1024ull;
+
+    // 1. Download test
+    {
+        auto sock = tcp_connect(host_ip, port);
+        if (!sock.valid()) {
+            res.error = "Failed to connect to " + host_ip + ":" + std::to_string(port);
+            return res;
+        }
+        set_socket_recv_timeout(sock.get(), 30000);
+        std::ostringstream req;
+        req << "GET /__starnet/speedtest?mb=" << megabytes << " HTTP/1.1\r\nHost: " << host_ip << ":" << port << "\r\n";
+        if (!pin.empty()) req << "X-StarNet-Pin: " << pin << "\r\n";
+        req << "Connection: close\r\n\r\n";
+        std::string rstr = req.str();
+        if (!send_all(sock.get(), rstr.data(), rstr.size())) {
+            res.error = "Download request failed";
+            return res;
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        char buf[65536];
+        uint64_t got = 0;
+        for (;;) {
+#ifdef _WIN32
+            int n = recv(sock.get(), buf, sizeof(buf), 0);
+#else
+            ssize_t n = recv(sock.get(), buf, sizeof(buf), 0);
+#endif
+            if (n <= 0) break;
+            got += static_cast<uint64_t>(n);
+        }
+        double secs = std::max(0.0001, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        res.download_mbps = (static_cast<double>(got) * 8.0) / (secs * 1000000.0);
+        res.bytes_transferred += got;
+    }
+
+    // 2. Upload test
+    {
+        auto sock = tcp_connect(host_ip, port);
+        if (!sock.valid()) {
+            res.error = "Upload connection failed";
+            return res;
+        }
+        set_socket_recv_timeout(sock.get(), 30000);
+        std::ostringstream req;
+        req << "PUT /__starnet/speedtest HTTP/1.1\r\nHost: " << host_ip << ":" << port
+            << "\r\nContent-Length: " << total_bytes << "\r\n";
+        if (!pin.empty()) req << "X-StarNet-Pin: " << pin << "\r\n";
+        req << "Connection: close\r\n\r\n";
+        std::string hdr = req.str();
+        auto t0 = std::chrono::steady_clock::now();
+        if (!send_all(sock.get(), hdr.data(), hdr.size())) {
+            res.error = "Upload header failed";
+            return res;
+        }
+        std::vector<char> block(65536, 'U');
+        uint64_t sent = 0;
+        while (sent < total_bytes) {
+            size_t chunk = static_cast<size_t>(std::min<uint64_t>(block.size(), total_bytes - sent));
+            if (!send_all(sock.get(), block.data(), chunk)) break;
+            sent += chunk;
+        }
+        char rbuf[512];
+#ifdef _WIN32
+        recv(sock.get(), rbuf, sizeof(rbuf), 0);
+#else
+        recv(sock.get(), rbuf, sizeof(rbuf), 0);
+#endif
+        double secs = std::max(0.0001, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        res.upload_mbps = (static_cast<double>(sent) * 8.0) / (secs * 1000000.0);
+        res.bytes_transferred += sent;
+    }
+
+    res.ok = true;
+    return res;
 }
 
 } // namespace starnet

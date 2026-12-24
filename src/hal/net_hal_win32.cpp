@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <ole2.h>
 #include <oleauto.h>
+#include <setupapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -42,6 +43,16 @@ std::wstring utf8_to_wide(const std::string& str) {
     std::wstring out(static_cast<size_t>(needed - 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, str.c_str(), -1, out.data(), needed);
     return out;
+}
+
+std::string guid_to_string(const GUID& g) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf),
+                  "{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                  static_cast<unsigned long>(g.Data1), g.Data2, g.Data3,
+                  g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
+                  g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+    return std::string(buf);
 }
 
 // Pure-C XP-safe IPv6 formatter (avoids Vista-only inet_ntop)
@@ -79,12 +90,32 @@ std::string format_ipv6_bytes(const uint8_t b[16]) {
 }
 
 bool contains_ci(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return true;
     auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
                           [](char a, char b) {
                               return std::tolower(static_cast<unsigned char>(a)) ==
                                      std::tolower(static_cast<unsigned char>(b));
                           });
     return it != haystack.end();
+}
+
+bool looks_like_physical_wifi_desc(const std::string& desc) {
+    if (desc.empty()) return false;
+    if (contains_ci(desc, "wan miniport") || contains_ci(desc, "virtual") ||
+        contains_ci(desc, "wi-fi direct") || contains_ci(desc, "bluetooth") ||
+        contains_ci(desc, "hyper-v") || contains_ci(desc, "vmware") ||
+        contains_ci(desc, "loopback") || contains_ci(desc, "tap-windows")) {
+        return false;
+    }
+    return contains_ci(desc, "wi-fi") || contains_ci(desc, "wifi") ||
+           contains_ci(desc, "wireless") || contains_ci(desc, "802.11") ||
+           contains_ci(desc, "wlan") || contains_ci(desc, "ax200") ||
+           contains_ci(desc, "ax201") || contains_ci(desc, "ax210") ||
+           contains_ci(desc, "ax211") || contains_ci(desc, "be200") ||
+           contains_ci(desc, "mt7921") || contains_ci(desc, "mt7922") ||
+           contains_ci(desc, "rtl88") || contains_ci(desc, "rtl818") ||
+           contains_ci(desc, "centrino") || contains_ci(desc, "killer") ||
+           contains_ci(desc, "qualcomm fastconnect") || contains_ci(desc, "atheros");
 }
 
 starnet_adapter_kind_t classify_adapter(DWORD if_type, const std::string& desc, const std::string& friendly) {
@@ -120,6 +151,52 @@ const char* tcp_state_name(DWORD st) {
         case MIB_TCP_STATE_DELETE_TCB: return "DELETE_TCB";
         default:                       return "UNKNOWN";
     }
+}
+
+std::string lookup_process_name(DWORD pid) {
+    if (pid == 0) return "Idle";
+    if (pid == 4) return "System";
+
+    // Dynamically load QueryFullProcessImageNameW (Vista+) or fallback to psapi.dll (XP)
+    typedef BOOL (WINAPI *QueryFullNameFn)(HANDLE, DWORD, LPWSTR, PDWORD);
+    static QueryFullNameFn s_qfn = nullptr;
+    static bool s_checked_qfn = false;
+    if (!s_checked_qfn) {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (k32) {
+            FARPROC p = GetProcAddress(k32, "QueryFullProcessImageNameW");
+            if (p) std::memcpy(&s_qfn, &p, sizeof(s_qfn));
+        }
+        s_checked_qfn = true;
+    }
+
+    HANDLE hp = OpenProcess(0x1000 /*PROCESS_QUERY_LIMITED_INFORMATION*/, FALSE, pid);
+    if (!hp) hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) return "";
+
+    wchar_t path[MAX_PATH]{};
+    DWORD sz = MAX_PATH;
+    bool ok = false;
+    if (s_qfn) {
+        ok = (s_qfn(hp, 0, path, &sz) != FALSE);
+    } else {
+        HMODULE psapi = LoadLibraryW(L"psapi.dll");
+        if (psapi) {
+            typedef DWORD (WINAPI *GetModBaseFn)(HANDLE, HMODULE, LPWSTR, DWORD);
+            GetModBaseFn fn = nullptr;
+            FARPROC p = GetProcAddress(psapi, "GetModuleBaseNameW");
+            if (p) {
+                std::memcpy(&fn, &p, sizeof(fn));
+                ok = (fn(hp, nullptr, path, MAX_PATH) > 0);
+            }
+            FreeLibrary(psapi);
+        }
+    }
+    CloseHandle(hp);
+    if (!ok || path[0] == L'\0') return "";
+    std::string full = wide_to_utf8(path);
+    auto slash = full.find_last_of("\\/");
+    return (slash == std::string::npos) ? full : full.substr(slash + 1);
 }
 
 // ============================================================================
@@ -204,7 +281,6 @@ bool com_add_fw_policy2_rule(const std::wstring& rule_name, LONG proto, const st
     }
     IDispatch* rules = rules_var.pdispVal;
 
-    // Remove existing rule with same name (ignore failure if absent)
     {
         VARIANT vname;
         VariantInit(&vname);
@@ -219,11 +295,11 @@ bool com_add_fw_policy2_rule(const std::wstring& rule_name, LONG proto, const st
     if (rule) {
         disp_put_bstr(rule, L"Name", rule_name);
         disp_put_bstr(rule, L"Description", L"StarNet automatic networking and device sharing");
-        disp_put_i4(rule, L"Protocol", proto);     // 6=TCP, 17=UDP
+        disp_put_i4(rule, L"Protocol", proto);
         disp_put_bstr(rule, L"LocalPorts", ports_csv);
-        disp_put_i4(rule, L"Direction", 1);        // NET_FW_RULE_DIR_IN
-        disp_put_i4(rule, L"Action", 1);           // NET_FW_ACTION_ALLOW
-        disp_put_i4(rule, L"Profiles", 0x7FFFFFFF);// NET_FW_PROFILE2_ALL
+        disp_put_i4(rule, L"Direction", 1);
+        disp_put_i4(rule, L"Action", 1);
+        disp_put_i4(rule, L"Profiles", 0x7FFFFFFF);
         disp_put_bool(rule, L"Enabled", true);
 
         VARIANT vrule;
@@ -261,7 +337,7 @@ bool com_add_xp_fw_port(const std::wstring& rule_name, LONG proto, LONG port) {
             disp_put_bstr(op, L"Name", rule_name);
             disp_put_i4(op, L"Protocol", proto);
             disp_put_i4(op, L"Port", port);
-            disp_put_i4(op, L"Scope", 0); // NET_FW_SCOPE_ALL
+            disp_put_i4(op, L"Scope", 0);
             disp_put_bool(op, L"Enabled", true);
             VARIANT vop;
             VariantInit(&vop);
@@ -328,7 +404,7 @@ bool com_configure_netsharing(const std::wstring& wan_friendly, const std::wstri
                                     VARIANT mode;
                                     VariantInit(&mode);
                                     mode.vt = VT_I4;
-                                    mode.lVal = is_wan ? 0 : 1; // 0=PUBLIC (WAN), 1=PRIVATE (LAN)
+                                    mode.lVal = is_wan ? 0 : 1;
                                     if (SUCCEEDED(disp_invoke(cfg_var.pdispVal, DISPATCH_METHOD,
                                                               L"EnableSharing", &mode, 1))) {
                                         any_configured = true;
@@ -359,23 +435,198 @@ bool com_configure_netsharing(const std::wstring& wan_friendly, const std::wstri
 }
 
 // ============================================================================
+// Pure-C++ Win10/11 WinRT Mobile Hotspot via dynamically loaded combase.dll
+// (Zero WinRT SDK dependency, 100% XP/Win7 safe via GetProcAddress)
+// ============================================================================
+
+struct SnHString__ { int unused; };
+using SnHString = SnHString__*;
+
+struct SnIInspectable : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetIids(ULONG*, IID**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRuntimeClassName(SnHString*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTrustLevel(int*) = 0;
+};
+
+struct SnIAsyncInfo : SnIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Id(UINT32*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Status(int* status) = 0; // 0=Started,1=Completed,2=Canceled,3=Error
+    virtual HRESULT STDMETHODCALLTYPE get_ErrorCode(HRESULT* hr) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Cancel() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Close() = 0;
+};
+
+struct SnINetworkInformationStatics : SnIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE GetConnectionProfiles(void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetInternetConnectionProfile(SnIInspectable** out_profile) = 0;
+};
+
+struct SnITetheringAccessPointConfig : SnIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Ssid(SnHString*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Ssid(SnHString) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Passphrase(SnHString*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Passphrase(SnHString) = 0;
+};
+
+struct SnITetheringManagerStatics : SnIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE GetTetheringCapability(SnHString, int*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateFromNetworkAccountId(SnHString, SnIInspectable**) = 0;
+};
+
+struct SnITetheringManagerStatics2 : SnIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE GetTetheringCapabilityFromConnectionProfile(SnIInspectable*, int*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateFromConnectionProfile(SnIInspectable* profile, SnIInspectable** out_mgr) = 0;
+};
+
+struct SnITetheringManager : SnIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_ClientCount(UINT32*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_MaxClientCount(UINT32*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTetheringClients(void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_TetheringOperationalState(int*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCurrentAccessPointConfiguration(SnITetheringAccessPointConfig** cfg) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ConfigureAccessPointAsync(SnITetheringAccessPointConfig* cfg, SnIInspectable** op) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StartTetheringAsync(SnIInspectable** op) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StopTetheringAsync(SnIInspectable** op) = 0;
+};
+
+bool wait_winrt_async(SnIInspectable* async_obj, DWORD max_ms = 6000) {
+    if (!async_obj) return false;
+    static const IID kIAsyncInfo = {0x00000036, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+    SnIAsyncInfo* info = nullptr;
+    if (FAILED(async_obj->QueryInterface(kIAsyncInfo, reinterpret_cast<void**>(&info))) || !info) {
+        return false;
+    }
+    DWORD waited = 0;
+    int status = 0;
+    while (waited < max_ms) {
+        if (FAILED(info->get_Status(&status))) break;
+        if (status != 0) break;
+        Sleep(100);
+        waited += 100;
+    }
+    info->Release();
+    return status == 1; // AsyncStatus::Completed
+}
+
+bool try_win10_winrt_hotspot(bool enable, const std::string& ssid, const std::string& passphrase) {
+    HMODULE combase = LoadLibraryW(L"combase.dll");
+    if (!combase) return false;
+
+    typedef HRESULT (WINAPI *RoInitializeFn)(int);
+    typedef VOID    (WINAPI *RoUninitializeFn)(void);
+    typedef HRESULT (WINAPI *RoGetActivationFactoryFn)(SnHString, REFIID, void**);
+    typedef HRESULT (WINAPI *WinCreateStrFn)(LPCWSTR, UINT32, SnHString*);
+    typedef HRESULT (WINAPI *WinDeleteStrFn)(SnHString);
+
+    RoInitializeFn fn_ro_init = nullptr;
+    RoUninitializeFn fn_ro_uninit = nullptr;
+    RoGetActivationFactoryFn fn_ro_fact = nullptr;
+    WinCreateStrFn fn_hstr_new = nullptr;
+    WinDeleteStrFn fn_hstr_del = nullptr;
+
+    auto bind = [&](const char* name, auto& fn) {
+        FARPROC p = GetProcAddress(combase, name);
+        if (p) std::memcpy(&fn, &p, sizeof(fn));
+        return p != nullptr;
+    };
+
+    bool ok = false;
+    if (bind("RoInitialize", fn_ro_init) && bind("RoUninitialize", fn_ro_uninit) &&
+        bind("RoGetActivationFactory", fn_ro_fact) && bind("WindowsCreateString", fn_hstr_new) &&
+        bind("WindowsDeleteString", fn_hstr_del)) {
+        HRESULT hr_init = fn_ro_init(1 /*RO_INIT_MULTITHREADED*/);
+        bool did_init = (hr_init == S_OK || hr_init == S_FALSE);
+
+        auto make_hstr = [&](const std::wstring& s) -> SnHString {
+            SnHString h = nullptr;
+            fn_hstr_new(s.c_str(), static_cast<UINT32>(s.size()), &h);
+            return h;
+        };
+
+        // IIDs for Windows.Networking.Connectivity.INetworkInformationStatics &
+        // Windows.Networking.NetworkOperators.INetworkOperatorTetheringManagerStatics2
+        static const IID kINetInfoStatics =
+            {0x5074F851, 0x950D, 0x4165, {0x9C, 0x15, 0x36, 0x56, 0x19, 0x48, 0x1E, 0xEA}};
+        static const IID kITetherStatics2 =
+            {0xE0248292, 0xF787, 0x496A, {0x9D, 0x52, 0x26, 0x98, 0xDF, 0x56, 0x8F, 0xB8}};
+        static const IID kITetherMgr =
+            {0xD45A8DA0, 0x0E86, 0x4D98, {0x8B, 0xA4, 0xDD, 0x70, 0xD4, 0xB7, 0x64, 0xD3}};
+
+        SnHString cls_net = make_hstr(L"Windows.Networking.Connectivity.NetworkInformation");
+        SnINetworkInformationStatics* net_statics = nullptr;
+        if (cls_net && SUCCEEDED(fn_ro_fact(cls_net, kINetInfoStatics, reinterpret_cast<void**>(&net_statics))) && net_statics) {
+            SnIInspectable* profile = nullptr;
+            if (SUCCEEDED(net_statics->GetInternetConnectionProfile(&profile)) && profile) {
+                SnHString cls_tether = make_hstr(L"Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager");
+                SnITetheringManagerStatics2* tether_statics = nullptr;
+                if (cls_tether && SUCCEEDED(fn_ro_fact(cls_tether, kITetherStatics2, reinterpret_cast<void**>(&tether_statics))) && tether_statics) {
+                    SnIInspectable* mgr_raw = nullptr;
+                    if (SUCCEEDED(tether_statics->CreateFromConnectionProfile(profile, &mgr_raw)) && mgr_raw) {
+                        SnITetheringManager* mgr = nullptr;
+                        if (SUCCEEDED(mgr_raw->QueryInterface(kITetherMgr, reinterpret_cast<void**>(&mgr))) && mgr) {
+                            if (enable && (!ssid.empty() || passphrase.size() >= 8)) {
+                                SnITetheringAccessPointConfig* ap_cfg = nullptr;
+                                if (SUCCEEDED(mgr->GetCurrentAccessPointConfiguration(&ap_cfg)) && ap_cfg) {
+                                    if (!ssid.empty()) {
+                                        SnHString hs = make_hstr(utf8_to_wide(ssid));
+                                        if (hs) { ap_cfg->put_Ssid(hs); fn_hstr_del(hs); }
+                                    }
+                                    if (passphrase.size() >= 8) {
+                                        SnHString hp = make_hstr(utf8_to_wide(passphrase));
+                                        if (hp) { ap_cfg->put_Passphrase(hp); fn_hstr_del(hp); }
+                                    }
+                                    SnIInspectable* cfg_op = nullptr;
+                                    if (SUCCEEDED(mgr->ConfigureAccessPointAsync(ap_cfg, &cfg_op)) && cfg_op) {
+                                        wait_winrt_async(cfg_op, 4000);
+                                        cfg_op->Release();
+                                    }
+                                    ap_cfg->Release();
+                                }
+                            }
+                            SnIInspectable* op = nullptr;
+                            HRESULT hr_op = enable ? mgr->StartTetheringAsync(&op) : mgr->StopTetheringAsync(&op);
+                            if (SUCCEEDED(hr_op) && op) {
+                                ok = wait_winrt_async(op, 6000);
+                                op->Release();
+                            }
+                            mgr->Release();
+                        }
+                        mgr_raw->Release();
+                    }
+                    tether_statics->Release();
+                }
+                if (cls_tether) fn_hstr_del(cls_tether);
+                profile->Release();
+            }
+            net_statics->Release();
+        }
+        if (cls_net) fn_hstr_del(cls_net);
+        if (did_init) fn_ro_uninit();
+    }
+    FreeLibrary(combase);
+    return ok;
+}
+
+// ============================================================================
 // Dynamic Native ICMP Echo (iphlpapi.dll / icmp.dll — zero ping.exe)
 // ============================================================================
 
-struct IcmpEchoReply32 {
+struct StarIpOptionInfo {
+    UCHAR Ttl;
+    UCHAR Tos;
+    UCHAR Flags;
+    UCHAR OptionsSize;
+    PUCHAR OptionsData;
+};
+
+struct IcmpEchoReplyNative {
     ULONG Address;
     ULONG Status;
     ULONG RoundTripTime;
     USHORT DataSize;
     USHORT Reserved;
     PVOID Data;
-    struct {
-        UCHAR Ttl;
-        UCHAR Tos;
-        UCHAR Flags;
-        UCHAR OptionsSize;
-        PUCHAR OptionsData;
-    } Options;
+    StarIpOptionInfo Options;
 };
 
 // ============================================================================
@@ -423,6 +674,67 @@ struct StarWlanAvailableNetworkList {
     StarWlanAvailableNetwork Network[1];
 };
 
+struct StarWlanRateSet {
+    ULONG uRateSetLength;
+    USHORT usRateSet[126];
+};
+
+struct StarWlanBssEntry {
+    StarDot11Ssid dot11Ssid;
+    ULONG uPhyId;
+    UCHAR dot11Bssid[6];
+    DWORD dot11BssType;
+    DWORD dot11BssPhyType;
+    LONG lRssi;
+    ULONG uLinkQuality;
+    BOOLEAN bInRegDomain;
+    USHORT usBeaconPeriod;
+    ULONGLONG ullTimestamp;
+    ULONGLONG ullHostTimestamp;
+    USHORT usCapabilityInformation;
+    ULONG ulChCenterFrequency;
+    StarWlanRateSet wlanRateSet;
+    ULONG ulIeOffset;
+    ULONG ulIeSize;
+};
+
+struct StarWlanBssList {
+    DWORD dwTotalSize;
+    DWORD dwNumberOfItems;
+    StarWlanBssEntry wlanBssEntries[1];
+};
+
+struct StarWlanConnectionParams {
+    DWORD wlanConnectionMode; // 0=profile
+    LPCWSTR strProfile;
+    StarDot11Ssid* pDot11Ssid;
+    PVOID pDesiredBssidList;
+    DWORD dot11BssType;       // 1=infrastructure, 3=any
+    DWORD dwFlags;            // 1=hidden
+};
+
+struct StarWlanProfileInfo {
+    WCHAR strProfileName[256];
+    DWORD dwFlags;
+};
+
+struct StarWlanProfileInfoList {
+    DWORD dwNumberOfItems;
+    DWORD dwIndex;
+    StarWlanProfileInfo ProfileInfo[1];
+};
+
+struct StarWlanPhyRadioState {
+    DWORD dwPhyIndex;
+    DWORD dot11SoftwareRadioState; // 1=on, 2=off
+    DWORD dot11HardwareRadioState; // 1=on, 2=off
+};
+
+struct StarWlanRadioState {
+    DWORD dwNumberOfPhys;
+    StarWlanPhyRadioState PhyRadioState[64];
+};
+
 struct StarWlanHostedNetSettings {
     StarDot11Ssid hostedNetworkSSID;
     DWORD dwMaxNumberOfPeers;
@@ -436,10 +748,206 @@ const char* dot11_auth_name(DWORD a) {
         case 4: return "WPA-PSK";
         case 6: return "WPA2";
         case 7: return "WPA2-PSK";
+        case 8: return "WPA3";
         case 9: return "WPA3-SAE";
+        case 10: return "OWE";
         default: return "SECURED";
     }
 }
+
+const char* dot11_cipher_name(DWORD c) {
+    switch (c) {
+        case 0: return "NONE";
+        case 1: return "WEP40";
+        case 2: return "TKIP";
+        case 4: return "AES";
+        case 5: return "WEP104";
+        case 8: return "GCMP";
+        case 9: return "GCMP-256";
+        default: return "AUTO";
+    }
+}
+
+void freq_khz_to_band_channel(ULONG freq_khz, std::string& band, uint32_t& channel) {
+    uint32_t mhz = freq_khz / 1000u;
+    if (mhz >= 2412 && mhz <= 2484) {
+        band = "2.4GHz";
+        channel = (mhz == 2484) ? 14 : ((mhz - 2407) / 5);
+    } else if (mhz >= 5160 && mhz <= 5885) {
+        band = "5GHz";
+        channel = (mhz - 5000) / 5;
+    } else if (mhz >= 5955 && mhz <= 7115) {
+        band = "6GHz";
+        channel = (mhz - 5950) / 5;
+    } else {
+        band.clear();
+        channel = 0;
+    }
+}
+
+std::string extract_xml_tag(const std::string& xml, const std::string& tag) {
+    std::string open = "<" + tag + ">";
+    std::string close = "</" + tag + ">";
+    auto p1 = xml.find(open);
+    if (p1 == std::string::npos) return {};
+    p1 += open.size();
+    auto p2 = xml.find(close, p1);
+    if (p2 == std::string::npos) return {};
+    return xml.substr(p1, p2 - p1);
+}
+
+constexpr GUID kGuidDevClassNet = {0x4d36e972u, 0xe325u, 0x11ceu, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+
+// ============================================================================
+// Dynamic CfgMgr32 helpers (zero Vista+ static imports, works XP - Win11)
+// ============================================================================
+
+struct CfgMgrApi {
+    HMODULE mod = nullptr;
+    typedef DWORD (WINAPI *GetDevNodeStatusFn)(PULONG, PULONG, DWORD, ULONG);
+    typedef DWORD (WINAPI *DisableDevNodeFn)(DWORD, ULONG);
+    typedef DWORD (WINAPI *EnableDevNodeFn)(DWORD, ULONG);
+    typedef DWORD (WINAPI *GetParentFn)(PDWORD, DWORD, ULONG);
+    typedef DWORD (WINAPI *ReenumerateFn)(DWORD, ULONG);
+    typedef DWORD (WINAPI *GetDeviceIdFn)(DWORD, PWSTR, ULONG, ULONG);
+
+    GetDevNodeStatusFn get_status = nullptr;
+    DisableDevNodeFn disable_node = nullptr;
+    EnableDevNodeFn enable_node = nullptr;
+    GetParentFn get_parent = nullptr;
+    ReenumerateFn reenumerate = nullptr;
+    GetDeviceIdFn get_device_id = nullptr;
+
+    CfgMgrApi() {
+        mod = LoadLibraryW(L"cfgmgr32.dll");
+        if (!mod) mod = LoadLibraryW(L"setupapi.dll");
+        if (!mod) return;
+        auto bind = [&](const char* name, auto& fn) {
+            FARPROC p = GetProcAddress(mod, name);
+            if (p) std::memcpy(&fn, &p, sizeof(fn));
+        };
+        bind("CM_Get_DevNode_Status", get_status);
+        bind("CM_Disable_DevNode", disable_node);
+        bind("CM_Enable_DevNode", enable_node);
+        bind("CM_Get_Parent", get_parent);
+        bind("CM_Reenumerate_DevNode", reenumerate);
+        bind("CM_Get_Device_IDW", get_device_id);
+    }
+    ~CfgMgrApi() {
+        if (mod) FreeLibrary(mod);
+    }
+    bool valid() const { return get_status && disable_node && enable_node; }
+};
+
+bool ensure_windows_service_running(const wchar_t* svc_name, bool force_restart, bool configure_recovery) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    DWORD access = SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | SERVICE_CHANGE_CONFIG;
+    SC_HANDLE svc = OpenServiceW(scm, svc_name, access);
+    if (!svc) {
+        svc = OpenServiceW(scm, svc_name, SERVICE_QUERY_STATUS | SERVICE_START);
+    }
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return false;
+    }
+
+    if (configure_recovery) {
+        SC_ACTION actions[3]{};
+        actions[0] = {SC_ACTION_RESTART, 2000};
+        actions[1] = {SC_ACTION_RESTART, 5000};
+        actions[2] = {SC_ACTION_RESTART, 10000};
+        SERVICE_FAILURE_ACTIONSW fa{};
+        fa.dwResetPeriod = 86400;
+        fa.cActions = 3;
+        fa.lpsaActions = actions;
+        ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
+    }
+
+    SERVICE_STATUS st{};
+    bool ok = false;
+    if (QueryServiceStatus(svc, &st)) {
+        if (force_restart && st.dwCurrentState == SERVICE_RUNNING) {
+            ControlService(svc, SERVICE_CONTROL_STOP, &st);
+            for (int i = 0; i < 20; ++i) {
+                Sleep(150);
+                if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED) break;
+            }
+        }
+        if (st.dwCurrentState != SERVICE_RUNNING) {
+            if (StartServiceW(svc, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+                for (int i = 0; i < 25; ++i) {
+                    Sleep(150);
+                    if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_RUNNING) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            ok = true;
+        }
+    }
+
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+bool is_windows_service_running(const wchar_t* svc_name) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, svc_name, SERVICE_QUERY_STATUS);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return false;
+    }
+    SERVICE_STATUS st{};
+    bool running = (QueryServiceStatus(svc, &st) != FALSE) && (st.dwCurrentState == SERVICE_RUNNING);
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return running;
+}
+
+bool check_wifi_pnp_power_hardened() {
+    HKEY cls = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}",
+                      0, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, &cls) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool any_wifi = false;
+    bool all_hardened = true;
+    for (DWORD idx = 0; ; ++idx) {
+        wchar_t subname[64]{};
+        DWORD sublen = 64;
+        if (RegEnumKeyExW(cls, idx, subname, &sublen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        HKEY sub = nullptr;
+        if (RegOpenKeyExW(cls, subname, 0, KEY_QUERY_VALUE, &sub) != ERROR_SUCCESS) continue;
+        wchar_t desc[256]{};
+        DWORD dsz = sizeof(desc);
+        DWORD dtype = 0;
+        if (RegQueryValueExW(sub, L"DriverDesc", nullptr, &dtype, reinterpret_cast<BYTE*>(desc), &dsz) == ERROR_SUCCESS &&
+            dtype == REG_SZ) {
+            if (looks_like_physical_wifi_desc(wide_to_utf8(desc))) {
+                any_wifi = true;
+                DWORD pnp_cap = 0, psz = sizeof(pnp_cap), ptype = 0;
+                if (RegQueryValueExW(sub, L"PnPCapabilities", nullptr, &ptype,
+                                     reinterpret_cast<BYTE*>(&pnp_cap), &psz) != ERROR_SUCCESS ||
+                    (pnp_cap & 0x18u) != 0x18u) {
+                    all_hardened = false;
+                }
+            }
+        }
+        RegCloseKey(sub);
+    }
+    RegCloseKey(cls);
+    return any_wifi && all_hardened;
+}
+
+// ============================================================================
+// Win32NetHal implementation
+// ============================================================================
 
 class Win32NetHal : public INetHal {
 public:
@@ -478,26 +986,63 @@ public:
             }
         }
 
-        // 3. Interface RX/TX throughput & packet counters from GetIfTable (XP–11)
+        // 3. Interface RX/TX throughput & packet counters:
+        //    Use 64-bit GetIfTable2 dynamically on Vista–Win11 (eliminates 4 GiB wraparound!),
+        //    falling back to 32-bit GetIfTable on Windows XP.
         struct IfStats {
             uint64_t rx_bytes = 0, tx_bytes = 0, rx_pkts = 0, tx_pkts = 0, speed = 0;
             uint32_t mtu = 1500;
         };
         std::unordered_map<uint32_t, IfStats> if_stats;
-        ULONG ift_size = 0;
-        if (GetIfTable(nullptr, &ift_size, FALSE) == ERROR_INSUFFICIENT_BUFFER && ift_size > 0) {
-            std::vector<uint8_t> ibuf(ift_size);
-            auto* table = reinterpret_cast<MIB_IFTABLE*>(ibuf.data());
-            if (GetIfTable(table, &ift_size, FALSE) == NO_ERROR) {
-                for (DWORD i = 0; i < table->dwNumEntries; ++i) {
-                    const auto& row = table->table[i];
-                    if_stats[row.dwIndex] = {
-                        row.dwInOctets, row.dwOutOctets,
-                        static_cast<uint64_t>(row.dwInUcastPkts) + row.dwInNUcastPkts,
-                        static_cast<uint64_t>(row.dwOutUcastPkts) + row.dwOutNUcastPkts,
-                        row.dwSpeed,
-                        row.dwMtu
-                    };
+        bool got_64bit_stats = false;
+#ifndef STARNET_WINXP
+        {
+            typedef NETIO_STATUS (WINAPI *GetIfTable2Fn)(PMIB_IF_TABLE2*);
+            typedef VOID         (WINAPI *FreeMibTableFn)(PVOID);
+            HMODULE iphlp = GetModuleHandleW(L"iphlpapi.dll");
+            if (iphlp) {
+                GetIfTable2Fn fn_get2 = nullptr;
+                FreeMibTableFn fn_free = nullptr;
+                FARPROC p1 = GetProcAddress(iphlp, "GetIfTable2");
+                FARPROC p2 = GetProcAddress(iphlp, "FreeMibTable");
+                if (p1 && p2) {
+                    std::memcpy(&fn_get2, &p1, sizeof(fn_get2));
+                    std::memcpy(&fn_free, &p2, sizeof(fn_free));
+                    PMIB_IF_TABLE2 tbl2 = nullptr;
+                    if (fn_get2(&tbl2) == NO_ERROR && tbl2) {
+                        for (ULONG i = 0; i < tbl2->NumEntries; ++i) {
+                            const auto& row = tbl2->Table[i];
+                            if_stats[row.InterfaceIndex] = {
+                                row.InOctets, row.OutOctets,
+                                row.InUcastPkts + row.InNUcastPkts,
+                                row.OutUcastPkts + row.OutNUcastPkts,
+                                row.TransmitLinkSpeed,
+                                row.Mtu
+                            };
+                        }
+                        fn_free(tbl2);
+                        got_64bit_stats = true;
+                    }
+                }
+            }
+        }
+#endif
+        if (!got_64bit_stats) {
+            ULONG ift_size = 0;
+            if (GetIfTable(nullptr, &ift_size, FALSE) == ERROR_INSUFFICIENT_BUFFER && ift_size > 0) {
+                std::vector<uint8_t> ibuf(ift_size);
+                auto* table = reinterpret_cast<MIB_IFTABLE*>(ibuf.data());
+                if (GetIfTable(table, &ift_size, FALSE) == NO_ERROR) {
+                    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+                        const auto& row = table->table[i];
+                        if_stats[row.dwIndex] = {
+                            row.dwInOctets, row.dwOutOctets,
+                            static_cast<uint64_t>(row.dwInUcastPkts) + row.dwInNUcastPkts,
+                            static_cast<uint64_t>(row.dwOutUcastPkts) + row.dwOutNUcastPkts,
+                            row.dwSpeed,
+                            row.dwMtu
+                        };
+                    }
                 }
             }
         }
@@ -610,8 +1155,6 @@ public:
                      std::to_string(prefix_len) + " to interface index " + std::to_string(if_index));
             return true;
         }
-        log_warn("HAL/WinXP", "AddIPAddress failed on ifIndex " + std::to_string(if_index) +
-                 " (error=" + std::to_string(rc) + ")");
         return false;
 #else
         MIB_UNICASTIPADDRESS_ROW row{};
@@ -631,7 +1174,6 @@ public:
                      std::to_string(prefix_len) + " to interface index " + std::to_string(if_index));
             return true;
         }
-        // Fallback to AddIPAddress (pure Win32 API, zero netsh)
         ULONG nte_ctx = 0, nte_inst = 0;
         DWORD rc = AddIPAddress(htonl(ip_host), htonl(mask_host), if_index, &nte_ctx, &nte_inst);
         return rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS;
@@ -641,13 +1183,23 @@ public:
     bool configure_dns_servers(const std::string& adapter_name,
                                const std::vector<uint32_t>& dns_ips) override {
         if (adapter_name.empty()) return false;
+        // Allow passing friendly name or adapter GUID
+        std::string guid = adapter_name;
+        if (guid.front() != '{') {
+            for (const auto& iface : list_interfaces()) {
+                if (contains_ci(iface.friendly_name, adapter_name) || contains_ci(iface.name, adapter_name)) {
+                    guid = iface.name;
+                    break;
+                }
+            }
+        }
         std::ostringstream csv;
         for (size_t i = 0; i < dns_ips.size(); ++i) {
             if (i > 0) csv << ",";
             csv << format_ipv4(dns_ips[i]);
         }
         std::wstring key_path = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\" +
-                                utf8_to_wide(adapter_name);
+                                utf8_to_wide(guid);
         HKEY hkey = nullptr;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_path.c_str(), 0, KEY_SET_VALUE, &hkey) != ERROR_SUCCESS) {
             return false;
@@ -657,11 +1209,11 @@ public:
                                  reinterpret_cast<const BYTE*>(wval.c_str()),
                                  static_cast<DWORD>((wval.size() + 1) * sizeof(wchar_t)));
         RegCloseKey(hkey);
+        flush_dns_cache();
         return rc == ERROR_SUCCESS;
     }
 
     uint32_t allocate_apipa_address(uint32_t /*if_index*/, const starnet_mac_t& mac) override {
-        // RFC 3927 Link-Local 169.254.1.0 - 169.254.254.255 with native SendARP collision check
         uint32_t seed = (static_cast<uint32_t>(mac.bytes[4]) << 8) | mac.bytes[5];
         for (uint32_t attempt = 0; attempt < 8; ++attempt) {
             uint32_t v = (seed + attempt * 257u) & 0xFFFFu;
@@ -690,7 +1242,6 @@ public:
         RegCloseKey(hkey);
 
 #ifndef STARNET_WINXP
-        // Pure Win32 SetIpInterfaceEntry (zero netsh/powershell, works natively on Win7 through Win11!)
         for (const auto& iface : list_interfaces()) {
             if (iface.kind == STARNET_ADAPTER_LOOPBACK || !iface.oper_up) continue;
             MIB_IPINTERFACE_ROW row{};
@@ -699,7 +1250,7 @@ public:
             row.InterfaceIndex = iface.if_index;
             if (GetIpInterfaceEntry(&row) == NO_ERROR) {
                 row.ForwardingEnabled = enable ? TRUE : FALSE;
-                row.SitePrefixLength = 0; // Required by SetIpInterfaceEntry for IPv4
+                row.SitePrefixLength = 0;
                 SetIpInterfaceEntry(&row);
             }
         }
@@ -708,8 +1259,6 @@ public:
     }
 
     bool configure_nat(const NatRuleSpec& spec) override {
-        // Pure native COM INetSharingManager (HNetCfg.HNetShare) — zero powershell/netsh!
-        // Works across Windows XP SP3, Windows 7, 8, 8.1, 10, and 11.
         std::wstring wan_name, lan_name;
         for (const auto& iface : list_interfaces()) {
             if (iface.if_index == spec.wan_if_index) wan_name = utf8_to_wide(iface.friendly_name);
@@ -737,7 +1286,6 @@ public:
 
     bool ensure_firewall_rules(const std::vector<uint16_t>& tcp_ports,
                                const std::vector<uint16_t>& udp_ports) override {
-        // Pure native COM Windows Firewall API (INetFwPolicy2 on Win7-11, INetFwMgr on WinXP) — ZERO netsh!
         ScopedCom com;
         auto join_ports = [](const std::vector<uint16_t>& ports) {
             std::ostringstream oss;
@@ -755,7 +1303,6 @@ public:
             return true;
         }
 
-        // Windows XP SP2/SP3 fallback via COM HNetCfg.FwMgr (zero netsh!)
         bool xp_ok = true;
         for (uint16_t p : tcp_ports) {
             xp_ok = com_add_xp_fw_port(L"StarNet-TCP-" + std::to_wstring(p), 6, p) && xp_ok;
@@ -814,8 +1361,8 @@ public:
         row.dwForwardMask = htonl(route.mask);
         row.dwForwardNextHop = htonl(route.next_hop);
         row.dwForwardIfIndex = route.if_index;
-        row.dwForwardType = (route.next_hop == 0) ? 3 : 4; // direct vs indirect
-        row.dwForwardProto = 3; // MIB_IPPROTO_NETMGMT
+        row.dwForwardType = (route.next_hop == 0) ? 3 : 4;
+        row.dwForwardProto = 3;
         row.dwForwardMetric1 = route.metric ? route.metric : 10;
         DWORD rc = CreateIpForwardEntry(&row);
         return rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS;
@@ -868,45 +1415,128 @@ public:
 
     std::vector<SocketConnRow> list_connections() override {
         std::vector<SocketConnRow> out;
+        std::unordered_map<DWORD, std::string> pid_cache;
+        auto get_proc = [&](DWORD pid) -> std::string {
+            auto it = pid_cache.find(pid);
+            if (it != pid_cache.end()) return it->second;
+            std::string name = lookup_process_name(pid);
+            pid_cache[pid] = name;
+            return name;
+        };
 
-        // TCP connections (GetTcpTable works on Win98/XP/7/8/10/11)
-        ULONG tsz = 0;
-        if (GetTcpTable(nullptr, &tsz, FALSE) == ERROR_INSUFFICIENT_BUFFER && tsz > 0) {
-            std::vector<uint8_t> buf(tsz);
-            auto* tbl = reinterpret_cast<MIB_TCPTABLE*>(buf.data());
-            if (GetTcpTable(tbl, &tsz, FALSE) == NO_ERROR) {
-                for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
-                    const auto& r = tbl->table[i];
-                    out.push_back({
-                        "TCP",
-                        ntohl(r.dwLocalAddr), ntohs(static_cast<uint16_t>(r.dwLocalPort)),
-                        ntohl(r.dwRemoteAddr), ntohs(static_cast<uint16_t>(r.dwRemotePort)),
-                        tcp_state_name(r.dwState), 0
-                    });
+        // Dynamically load GetExtendedTcpTable / GetExtendedUdpTable (WinXP SP2 through Win11)
+        typedef DWORD (WINAPI *GetExtTcpFn)(PVOID, PDWORD, BOOL, ULONG, DWORD, ULONG);
+        typedef DWORD (WINAPI *GetExtUdpFn)(PVOID, PDWORD, BOOL, ULONG, DWORD, ULONG);
+        HMODULE iphlp = GetModuleHandleW(L"iphlpapi.dll");
+        GetExtTcpFn fn_ext_tcp = nullptr;
+        GetExtUdpFn fn_ext_udp = nullptr;
+        if (iphlp) {
+            FARPROC pt = GetProcAddress(iphlp, "GetExtendedTcpTable");
+            FARPROC pu = GetProcAddress(iphlp, "GetExtendedUdpTable");
+            if (pt) std::memcpy(&fn_ext_tcp, &pt, sizeof(fn_ext_tcp));
+            if (pu) std::memcpy(&fn_ext_udp, &pu, sizeof(fn_ext_udp));
+        }
+
+        bool got_tcp = false;
+        if (fn_ext_tcp) {
+            struct TcpRowOwnerPid {
+                DWORD dwState;
+                DWORD dwLocalAddr;
+                DWORD dwLocalPort;
+                DWORD dwRemoteAddr;
+                DWORD dwRemotePort;
+                DWORD dwOwningPid;
+            };
+            struct TcpTableOwnerPid {
+                DWORD dwNumEntries;
+                TcpRowOwnerPid table[1];
+            };
+            DWORD sz = 0;
+            if (fn_ext_tcp(nullptr, &sz, FALSE, AF_INET, 5 /*TCP_TABLE_OWNER_PID_ALL*/, 0) == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
+                std::vector<uint8_t> buf(sz);
+                if (fn_ext_tcp(buf.data(), &sz, FALSE, AF_INET, 5, 0) == NO_ERROR) {
+                    auto* tbl = reinterpret_cast<TcpTableOwnerPid*>(buf.data());
+                    for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+                        const auto& r = tbl->table[i];
+                        out.push_back({
+                            "TCP",
+                            ntohl(r.dwLocalAddr), ntohs(static_cast<uint16_t>(r.dwLocalPort)),
+                            ntohl(r.dwRemoteAddr), ntohs(static_cast<uint16_t>(r.dwRemotePort)),
+                            tcp_state_name(r.dwState), r.dwOwningPid, get_proc(r.dwOwningPid)
+                        });
+                    }
+                    got_tcp = true;
+                }
+            }
+        }
+        if (!got_tcp) {
+            ULONG tsz = 0;
+            if (GetTcpTable(nullptr, &tsz, FALSE) == ERROR_INSUFFICIENT_BUFFER && tsz > 0) {
+                std::vector<uint8_t> buf(tsz);
+                auto* tbl = reinterpret_cast<MIB_TCPTABLE*>(buf.data());
+                if (GetTcpTable(tbl, &tsz, FALSE) == NO_ERROR) {
+                    for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+                        const auto& r = tbl->table[i];
+                        out.push_back({
+                            "TCP",
+                            ntohl(r.dwLocalAddr), ntohs(static_cast<uint16_t>(r.dwLocalPort)),
+                            ntohl(r.dwRemoteAddr), ntohs(static_cast<uint16_t>(r.dwRemotePort)),
+                            tcp_state_name(r.dwState), 0, ""
+                        });
+                    }
                 }
             }
         }
 
-        // UDP endpoints
-        ULONG usz = 0;
-        if (GetUdpTable(nullptr, &usz, FALSE) == ERROR_INSUFFICIENT_BUFFER && usz > 0) {
-            std::vector<uint8_t> buf(usz);
-            auto* tbl = reinterpret_cast<MIB_UDPTABLE*>(buf.data());
-            if (GetUdpTable(tbl, &usz, FALSE) == NO_ERROR) {
-                for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
-                    const auto& r = tbl->table[i];
-                    out.push_back({
-                        "UDP",
-                        ntohl(r.dwLocalAddr), ntohs(static_cast<uint16_t>(r.dwLocalPort)),
-                        0, 0, "BOUND", 0
-                    });
+        bool got_udp = false;
+        if (fn_ext_udp) {
+            struct UdpRowOwnerPid {
+                DWORD dwLocalAddr;
+                DWORD dwLocalPort;
+                DWORD dwOwningPid;
+            };
+            struct UdpTableOwnerPid {
+                DWORD dwNumEntries;
+                UdpRowOwnerPid table[1];
+            };
+            DWORD sz = 0;
+            if (fn_ext_udp(nullptr, &sz, FALSE, AF_INET, 1 /*UDP_TABLE_OWNER_PID*/, 0) == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
+                std::vector<uint8_t> buf(sz);
+                if (fn_ext_udp(buf.data(), &sz, FALSE, AF_INET, 1, 0) == NO_ERROR) {
+                    auto* tbl = reinterpret_cast<UdpTableOwnerPid*>(buf.data());
+                    for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+                        const auto& r = tbl->table[i];
+                        out.push_back({
+                            "UDP",
+                            ntohl(r.dwLocalAddr), ntohs(static_cast<uint16_t>(r.dwLocalPort)),
+                            0, 0, "BOUND", r.dwOwningPid, get_proc(r.dwOwningPid)
+                        });
+                    }
+                    got_udp = true;
+                }
+            }
+        }
+        if (!got_udp) {
+            ULONG usz = 0;
+            if (GetUdpTable(nullptr, &usz, FALSE) == ERROR_INSUFFICIENT_BUFFER && usz > 0) {
+                std::vector<uint8_t> buf(usz);
+                auto* tbl = reinterpret_cast<MIB_UDPTABLE*>(buf.data());
+                if (GetUdpTable(tbl, &usz, FALSE) == NO_ERROR) {
+                    for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+                        const auto& r = tbl->table[i];
+                        out.push_back({
+                            "UDP",
+                            ntohl(r.dwLocalAddr), ntohs(static_cast<uint16_t>(r.dwLocalPort)),
+                            0, 0, "BOUND", 0, ""
+                        });
+                    }
                 }
             }
         }
         return out;
     }
 
-    PingResult ping_ipv4(uint32_t target_ip, uint32_t timeout_ms) override {
+    PingResult ping_ipv4_ttl(uint32_t target_ip, uint8_t ttl, uint32_t timeout_ms) override {
         typedef HANDLE (WINAPI *IcmpCreateFileFn)(void);
         typedef BOOL (WINAPI *IcmpCloseHandleFn)(HANDLE);
         typedef DWORD (WINAPI *IcmpSendEchoFn)(HANDLE, ULONG, LPVOID, WORD, LPVOID, LPVOID, DWORD, DWORD);
@@ -943,22 +1573,97 @@ public:
             return {false, 0, 0, 0, "IcmpCreateFile failed"};
         }
 
+        StarIpOptionInfo opt{};
+        opt.Ttl = ttl ? ttl : 128;
         char send_data[32] = "StarNet-ICMP-Echo-Payload-00001";
-        uint8_t reply_buf[sizeof(IcmpEchoReply32) + 64]{};
+        uint8_t reply_buf[sizeof(IcmpEchoReplyNative) + 96]{};
         DWORD count = fn_send(h, htonl(target_ip), send_data, sizeof(send_data),
-                              nullptr, reply_buf, sizeof(reply_buf), timeout_ms);
+                              (ttl > 0) ? &opt : nullptr, reply_buf, sizeof(reply_buf), timeout_ms);
         fn_close(h);
         FreeLibrary(mod);
 
         if (count == 0) {
             return {false, 0, 0, 0, "Request timed out"};
         }
-        auto* rep = reinterpret_cast<IcmpEchoReply32*>(reply_buf);
-        if (rep->Status != 0) {
-            return {false, ntohl(rep->Address), rep->RoundTripTime, rep->Options.Ttl,
-                    "ICMP status " + std::to_string(rep->Status)};
+        auto* rep = reinterpret_cast<IcmpEchoReplyNative*>(reply_buf);
+        if (rep->Status == 0) {
+            return {true, ntohl(rep->Address), rep->RoundTripTime, rep->Options.Ttl, ""};
         }
-        return {true, ntohl(rep->Address), rep->RoundTripTime, rep->Options.Ttl, ""};
+        if (rep->Status == 11013 /*IP_TTL_EXPIRED_TRANSIT*/) {
+            return {false, ntohl(rep->Address), rep->RoundTripTime, rep->Options.Ttl, "TTL expired"};
+        }
+        return {false, ntohl(rep->Address), rep->RoundTripTime, rep->Options.Ttl,
+                "ICMP status " + std::to_string(rep->Status)};
+    }
+
+    PingResult ping_ipv4(uint32_t target_ip, uint32_t timeout_ms) override {
+        return ping_ipv4_ttl(target_ip, 0, timeout_ms);
+    }
+
+    std::vector<TracerouteHop> traceroute_ipv4(uint32_t target_ip, int max_hops, uint32_t timeout_ms) override {
+        std::vector<TracerouteHop> hops;
+        max_hops = std::clamp(max_hops, 1, 64);
+        for (int ttl = 1; ttl <= max_hops; ++ttl) {
+            auto r = ping_ipv4_ttl(target_ip, static_cast<uint8_t>(ttl), timeout_ms);
+            TracerouteHop hop;
+            hop.ttl = ttl;
+            hop.ip = r.reply_ip;
+            hop.rtt_ms = r.rtt_ms;
+            hop.reached = r.success;
+            hops.push_back(hop);
+            if (r.success || (r.reply_ip != 0 && r.reply_ip == target_ip)) break;
+        }
+        return hops;
+    }
+
+    // ========================================================================
+    // Unbreakable Wi-Fi Suite (Native wlanapi + SetupAPI/CfgMgr32 + SCM + Reg)
+    // ========================================================================
+
+    bool trigger_wifi_scan() override {
+        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+        if (!wlan) return false;
+
+        typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+        typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+        typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+        typedef DWORD (WINAPI *WlanScanFn)(HANDLE, const GUID*, const void*, const void*, PVOID);
+        typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+        WlanOpenHandleFn fn_open = nullptr;
+        WlanCloseHandleFn fn_close = nullptr;
+        WlanEnumInterfacesFn fn_enum = nullptr;
+        WlanScanFn fn_scan = nullptr;
+        WlanFreeMemoryFn fn_free = nullptr;
+
+        auto bind_fn = [&](const char* name, auto& fn) {
+            FARPROC p = GetProcAddress(wlan, name);
+            if (p) std::memcpy(&fn, &p, sizeof(fn));
+            return p != nullptr;
+        };
+
+        bool ok = false;
+        if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+            bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanScan", fn_scan) &&
+            bind_fn("WlanFreeMemory", fn_free)) {
+            DWORD neg = 0;
+            HANDLE hc = nullptr;
+            if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
+                fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
+                StarWlanInterfaceInfoList* if_list = nullptr;
+                if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                        if (fn_scan(hc, &if_list->InterfaceInfo[i].InterfaceGuid, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+                            ok = true;
+                        }
+                    }
+                    fn_free(if_list);
+                }
+                fn_close(hc, nullptr);
+            }
+        }
+        FreeLibrary(wlan);
+        return ok;
     }
 
     std::vector<WifiNetwork> scan_wifi() override {
@@ -970,12 +1675,14 @@ public:
         typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
         typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
         typedef DWORD (WINAPI *WlanGetAvailFn)(HANDLE, const GUID*, DWORD, PVOID, StarWlanAvailableNetworkList**);
+        typedef DWORD (WINAPI *WlanGetBssFn)(HANDLE, const GUID*, const StarDot11Ssid*, DWORD, BOOL, PVOID, StarWlanBssList**);
         typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
 
         WlanOpenHandleFn fn_open = nullptr;
         WlanCloseHandleFn fn_close = nullptr;
         WlanEnumInterfacesFn fn_enum = nullptr;
         WlanGetAvailFn fn_avail = nullptr;
+        WlanGetBssFn fn_bss = nullptr;
         WlanFreeMemoryFn fn_free = nullptr;
 
         auto bind_fn = [&](const char* name, auto& fn) {
@@ -987,15 +1694,47 @@ public:
         if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
             bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanGetAvailableNetworkList", fn_avail) &&
             bind_fn("WlanFreeMemory", fn_free)) {
+            bind_fn("WlanGetNetworkBssList", fn_bss);
             DWORD neg_ver = 0;
             HANDLE hclient = nullptr;
             if (fn_open(2, nullptr, &neg_ver, &hclient) == ERROR_SUCCESS ||
                 fn_open(1, nullptr, &neg_ver, &hclient) == ERROR_SUCCESS) {
                 StarWlanInterfaceInfoList* if_list = nullptr;
                 if (fn_enum(hclient, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                    std::unordered_map<std::string, WifiNetwork> dedup;
                     for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                        const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
+
+                        // Pull BSS list for band (2.4/5/6 GHz), channel, and BSSID
+                        struct BssExtra { std::string band; uint32_t channel = 0; std::string bssid; ULONG qual = 0; };
+                        std::unordered_map<std::string, BssExtra> bss_map;
+                        if (fn_bss) {
+                            StarWlanBssList* bss_list = nullptr;
+                            if (fn_bss(hclient, &guid, nullptr, 3 /*any*/, FALSE, nullptr, &bss_list) == ERROR_SUCCESS && bss_list) {
+                                for (DWORD b = 0; b < bss_list->dwNumberOfItems; ++b) {
+                                    const auto& e = bss_list->wlanBssEntries[b];
+                                    if (e.dot11Ssid.uSSIDLength == 0) continue;
+                                    std::string s(reinterpret_cast<const char*>(e.dot11Ssid.ucSSID),
+                                                  std::min<ULONG>(e.dot11Ssid.uSSIDLength, 32));
+                                    auto it = bss_map.find(s);
+                                    if (it == bss_map.end() || e.uLinkQuality > it->second.qual) {
+                                        BssExtra ex;
+                                        freq_khz_to_band_channel(e.ulChCenterFrequency, ex.band, ex.channel);
+                                        char mbuf[24];
+                                        std::snprintf(mbuf, sizeof(mbuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                                                      e.dot11Bssid[0], e.dot11Bssid[1], e.dot11Bssid[2],
+                                                      e.dot11Bssid[3], e.dot11Bssid[4], e.dot11Bssid[5]);
+                                        ex.bssid = mbuf;
+                                        ex.qual = e.uLinkQuality;
+                                        bss_map[s] = std::move(ex);
+                                    }
+                                }
+                                fn_free(bss_list);
+                            }
+                        }
+
                         StarWlanAvailableNetworkList* net_list = nullptr;
-                        if (fn_avail(hclient, &if_list->InterfaceInfo[i].InterfaceGuid, 0, nullptr, &net_list) == ERROR_SUCCESS &&
+                        if (fn_avail(hclient, &guid, 0x3u /*include all adhoc + hidden profiles*/, nullptr, &net_list) == ERROR_SUCCESS &&
                             net_list) {
                             for (DWORD j = 0; j < net_list->dwNumberOfItems; ++j) {
                                 const auto& n = net_list->Network[j];
@@ -1006,13 +1745,47 @@ public:
                                 w.signal_quality = n.wlanSignalQuality;
                                 w.secured = (n.bSecurityEnabled != FALSE);
                                 w.connected = (n.dwFlags & 0x1u) != 0;
+                                w.has_profile = (n.dwFlags & 0x2u) != 0 || n.strProfileName[0] != L'\0';
+                                w.profile_name = wide_to_utf8(n.strProfileName);
                                 w.auth = dot11_auth_name(n.dot11DefaultAuthAlgorithm);
-                                out.push_back(std::move(w));
+                                w.cipher = dot11_cipher_name(n.dot11DefaultCipherAlgorithm);
+                                w.connectable = (n.bNetworkConnectable != FALSE);
+                                auto bit = bss_map.find(w.ssid);
+                                if (bit != bss_map.end()) {
+                                    w.band = bit->second.band;
+                                    w.channel = bit->second.channel;
+                                    w.bssid = bit->second.bssid;
+                                }
+
+                                auto dit = dedup.find(w.ssid);
+                                if (dit == dedup.end()) {
+                                    dedup[w.ssid] = std::move(w);
+                                } else {
+                                    if (w.connected) dit->second.connected = true;
+                                    if (w.has_profile) {
+                                        dit->second.has_profile = true;
+                                        if (!w.profile_name.empty()) dit->second.profile_name = w.profile_name;
+                                    }
+                                    if (w.signal_quality > dit->second.signal_quality) {
+                                        dit->second.signal_quality = w.signal_quality;
+                                        if (!w.band.empty()) dit->second.band = w.band;
+                                        if (w.channel) dit->second.channel = w.channel;
+                                        if (!w.bssid.empty()) dit->second.bssid = w.bssid;
+                                    }
+                                }
                             }
                             fn_free(net_list);
                         }
                     }
                     fn_free(if_list);
+
+                    out.reserve(dedup.size());
+                    for (auto& [k, v] : dedup) out.push_back(std::move(v));
+                    std::sort(out.begin(), out.end(), [](const WifiNetwork& a, const WifiNetwork& b) {
+                        if (a.connected != b.connected) return a.connected > b.connected;
+                        if (a.signal_quality != b.signal_quality) return a.signal_quality > b.signal_quality;
+                        return a.ssid < b.ssid;
+                    });
                 }
                 fn_close(hclient, nullptr);
             }
@@ -1022,7 +1795,729 @@ public:
         return out;
     }
 
+    WifiConnectResult connect_wifi(const std::string& ssid,
+                                   const std::string& passphrase,
+                                   const std::string& auth_hint,
+                                   bool hidden) override {
+        WifiConnectResult res;
+        if (ssid.empty() || ssid.size() > 32) {
+            res.message = "Invalid SSID (must be 1..32 bytes)";
+            return res;
+        }
+
+        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+        if (!wlan) {
+            res.message = "wlanapi.dll is not available on this system";
+            return res;
+        }
+
+        typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+        typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+        typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+        typedef DWORD (WINAPI *WlanSetProfileFn)(HANDLE, const GUID*, DWORD, LPCWSTR, LPCWSTR, BOOL, PVOID, PDWORD);
+        typedef DWORD (WINAPI *WlanConnectFn)(HANDLE, const GUID*, const StarWlanConnectionParams*, PVOID);
+        typedef DWORD (WINAPI *WlanGetProfileListFn)(HANDLE, const GUID*, PVOID, StarWlanProfileInfoList**);
+        typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+        WlanOpenHandleFn fn_open = nullptr;
+        WlanCloseHandleFn fn_close = nullptr;
+        WlanEnumInterfacesFn fn_enum = nullptr;
+        WlanSetProfileFn fn_set_prof = nullptr;
+        WlanConnectFn fn_connect = nullptr;
+        WlanGetProfileListFn fn_prof_list = nullptr;
+        WlanFreeMemoryFn fn_free = nullptr;
+
+        auto bind_fn = [&](const char* name, auto& fn) {
+            FARPROC p = GetProcAddress(wlan, name);
+            if (p) std::memcpy(&fn, &p, sizeof(fn));
+            return p != nullptr;
+        };
+
+        if (!bind_fn("WlanOpenHandle", fn_open) || !bind_fn("WlanCloseHandle", fn_close) ||
+            !bind_fn("WlanEnumInterfaces", fn_enum) || !bind_fn("WlanSetProfile", fn_set_prof) ||
+            !bind_fn("WlanConnect", fn_connect) || !bind_fn("WlanFreeMemory", fn_free)) {
+            FreeLibrary(wlan);
+            res.message = "Native WLAN API exports unavailable";
+            return res;
+        }
+        bind_fn("WlanGetProfileList", fn_prof_list);
+
+        DWORD neg = 0;
+        HANDLE hc = nullptr;
+        DWORD rc = fn_open(2, nullptr, &neg, &hc);
+        if (rc != ERROR_SUCCESS) rc = fn_open(1, nullptr, &neg, &hc);
+        if (rc != ERROR_SUCCESS) {
+            // Auto-attempt starting WlanSvc if it died (Win11 disappearing Wi-Fi!)
+            if (rc == ERROR_SERVICE_NOT_ACTIVE && ensure_windows_service_running(L"WlanSvc", false, false)) {
+                rc = fn_open(2, nullptr, &neg, &hc);
+            }
+        }
+        if (rc != ERROR_SUCCESS) {
+            FreeLibrary(wlan);
+            res.error_code = rc;
+            res.message = "WlanOpenHandle failed (err=" + std::to_string(rc) + ") — run 'starnet wifi rescue'";
+            return res;
+        }
+
+        StarWlanInterfaceInfoList* if_list = nullptr;
+        rc = fn_enum(hc, nullptr, &if_list);
+        if (rc != ERROR_SUCCESS || !if_list || if_list->dwNumberOfItems == 0) {
+            if (if_list) fn_free(if_list);
+            fn_close(hc, nullptr);
+            FreeLibrary(wlan);
+            res.error_code = rc;
+            res.message = "No active Wi-Fi adapter found in WlanSvc — run 'starnet wifi rescue' to revive Win11 adapter";
+            return res;
+        }
+
+        const GUID& guid = if_list->InterfaceInfo[0].InterfaceGuid;
+        std::wstring wprofile = utf8_to_wide(ssid);
+
+        // Check if saved profile already exists when caller omitted passphrase
+        bool has_saved = false;
+        if (passphrase.empty() && fn_prof_list) {
+            StarWlanProfileInfoList* plist = nullptr;
+            if (fn_prof_list(hc, &guid, nullptr, &plist) == ERROR_SUCCESS && plist) {
+                for (DWORD i = 0; i < plist->dwNumberOfItems; ++i) {
+                    if (lstrcmpiW(plist->ProfileInfo[i].strProfileName, wprofile.c_str()) == 0) {
+                        has_saved = true;
+                        wprofile = plist->ProfileInfo[i].strProfileName;
+                        break;
+                    }
+                }
+                fn_free(plist);
+            }
+        }
+
+        // Write/overwrite profile XML if passphrase given, hidden, or no saved profile yet
+        if (!has_saved || !passphrase.empty() || hidden) {
+            std::string eff_auth = auth_hint;
+            if (eff_auth.empty() && !passphrase.empty()) {
+                for (const auto& wn : scan_wifi()) {
+                    if (wn.ssid == ssid) {
+                        eff_auth = wn.auth;
+                        break;
+                    }
+                }
+            }
+            std::string xml = build_wlan_profile_xml(ssid, passphrase, eff_auth, hidden);
+            std::wstring wxml = utf8_to_wide(xml);
+            DWORD reason = 0;
+            rc = fn_set_prof(hc, &guid, 0 /*all-user profile*/, wxml.c_str(), nullptr, TRUE, nullptr, &reason);
+            if (rc != ERROR_SUCCESS && eff_auth.find("WPA3") != std::string::npos) {
+                // Retry with WPA2-PSK transition mode if adapter rejects WPA3-SAE XML
+                xml = build_wlan_profile_xml(ssid, passphrase, "WPA2-PSK", hidden);
+                wxml = utf8_to_wide(xml);
+                rc = fn_set_prof(hc, &guid, 0, wxml.c_str(), nullptr, TRUE, nullptr, &reason);
+            }
+            if (rc != ERROR_SUCCESS) {
+                fn_free(if_list);
+                fn_close(hc, nullptr);
+                FreeLibrary(wlan);
+                res.error_code = rc;
+                res.message = "WlanSetProfile failed (err=" + std::to_string(rc) + ", reason=" + std::to_string(reason) + ")";
+                return res;
+            }
+        }
+
+        StarDot11Ssid dssid{};
+        dssid.uSSIDLength = static_cast<ULONG>(std::min<size_t>(ssid.size(), 32));
+        std::memcpy(dssid.ucSSID, ssid.data(), dssid.uSSIDLength);
+
+        StarWlanConnectionParams cp{};
+        cp.wlanConnectionMode = 0; // wlan_connection_mode_profile
+        cp.strProfile = wprofile.c_str();
+        cp.pDot11Ssid = &dssid;
+        cp.pDesiredBssidList = nullptr;
+        cp.dot11BssType = 1; // dot11_BSS_type_infrastructure
+        cp.dwFlags = hidden ? 0x1u /*WLAN_CONNECTION_HIDDEN_NETWORK*/ : 0u;
+
+        rc = fn_connect(hc, &guid, &cp, nullptr);
+        fn_free(if_list);
+        fn_close(hc, nullptr);
+        FreeLibrary(wlan);
+
+        res.error_code = rc;
+        res.ok = (rc == ERROR_SUCCESS);
+        res.message = res.ok
+            ? ("Connecting to '" + ssid + "' via StarNet Native WLAN (bypassing Win11 Quick Settings)")
+            : ("WlanConnect failed for '" + ssid + "' (err=" + std::to_string(rc) + ")");
+        return res;
+    }
+
+    bool disconnect_wifi(const std::string& iface_guid) override {
+        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+        if (!wlan) return false;
+        typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+        typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+        typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+        typedef DWORD (WINAPI *WlanDisconnectFn)(HANDLE, const GUID*, PVOID);
+        typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+        WlanOpenHandleFn fn_open = nullptr;
+        WlanCloseHandleFn fn_close = nullptr;
+        WlanEnumInterfacesFn fn_enum = nullptr;
+        WlanDisconnectFn fn_disc = nullptr;
+        WlanFreeMemoryFn fn_free = nullptr;
+        auto bind_fn = [&](const char* name, auto& fn) {
+            FARPROC p = GetProcAddress(wlan, name);
+            if (p) std::memcpy(&fn, &p, sizeof(fn));
+            return p != nullptr;
+        };
+
+        bool ok = false;
+        if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+            bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanDisconnect", fn_disc) &&
+            bind_fn("WlanFreeMemory", fn_free)) {
+            DWORD neg = 0;
+            HANDLE hc = nullptr;
+            if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
+                fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
+                StarWlanInterfaceInfoList* if_list = nullptr;
+                if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                        std::string gs = guid_to_string(if_list->InterfaceInfo[i].InterfaceGuid);
+                        if (!iface_guid.empty() && !contains_ci(gs, iface_guid)) continue;
+                        if (fn_disc(hc, &if_list->InterfaceInfo[i].InterfaceGuid, nullptr) == ERROR_SUCCESS) {
+                            ok = true;
+                        }
+                    }
+                    fn_free(if_list);
+                }
+                fn_close(hc, nullptr);
+            }
+        }
+        FreeLibrary(wlan);
+        return ok;
+    }
+
+    std::vector<WifiProfileInfo> list_wifi_profiles(bool include_keys) override {
+        std::vector<WifiProfileInfo> out;
+        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+        if (!wlan) return out;
+        typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+        typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+        typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+        typedef DWORD (WINAPI *WlanGetProfileListFn)(HANDLE, const GUID*, PVOID, StarWlanProfileInfoList**);
+        typedef DWORD (WINAPI *WlanGetProfileFn)(HANDLE, const GUID*, LPCWSTR, PVOID, LPWSTR*, PDWORD, PDWORD);
+        typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+        WlanOpenHandleFn fn_open = nullptr;
+        WlanCloseHandleFn fn_close = nullptr;
+        WlanEnumInterfacesFn fn_enum = nullptr;
+        WlanGetProfileListFn fn_plist = nullptr;
+        WlanGetProfileFn fn_getp = nullptr;
+        WlanFreeMemoryFn fn_free = nullptr;
+        auto bind_fn = [&](const char* name, auto& fn) {
+            FARPROC p = GetProcAddress(wlan, name);
+            if (p) std::memcpy(&fn, &p, sizeof(fn));
+            return p != nullptr;
+        };
+
+        if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+            bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanGetProfileList", fn_plist) &&
+            bind_fn("WlanGetProfile", fn_getp) && bind_fn("WlanFreeMemory", fn_free)) {
+            DWORD neg = 0;
+            HANDLE hc = nullptr;
+            if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
+                fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
+                StarWlanInterfaceInfoList* if_list = nullptr;
+                if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                        const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
+                        StarWlanProfileInfoList* plist = nullptr;
+                        if (fn_plist(hc, &guid, nullptr, &plist) == ERROR_SUCCESS && plist) {
+                            for (DWORD j = 0; j < plist->dwNumberOfItems; ++j) {
+                                WifiProfileInfo pi;
+                                pi.name = wide_to_utf8(plist->ProfileInfo[j].strProfileName);
+                                pi.ssid = pi.name;
+                                DWORD flags = include_keys ? 4u /*WLAN_PROFILE_GET_PLAINTEXT_KEY*/ : 0u;
+                                DWORD access = 0;
+                                LPWSTR xml_w = nullptr;
+                                if (fn_getp(hc, &guid, plist->ProfileInfo[j].strProfileName, nullptr,
+                                            &xml_w, &flags, &access) == ERROR_SUCCESS && xml_w) {
+                                    std::string xml = wide_to_utf8(xml_w);
+                                    fn_free(xml_w);
+                                    std::string auth = extract_xml_tag(xml, "authentication");
+                                    std::string mode = extract_xml_tag(xml, "connectionMode");
+                                    if (!auth.empty()) pi.auth = auth;
+                                    if (!mode.empty()) pi.auto_connect = (mode == "auto");
+                                    if (include_keys) {
+                                        pi.key = extract_xml_tag(xml, "keyMaterial");
+                                    }
+                                }
+                                out.push_back(std::move(pi));
+                            }
+                            fn_free(plist);
+                        }
+                    }
+                    fn_free(if_list);
+                }
+                fn_close(hc, nullptr);
+            }
+        }
+        FreeLibrary(wlan);
+        return out;
+    }
+
+    bool forget_wifi_profile(const std::string& profile_name) override {
+        if (profile_name.empty()) return false;
+        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+        if (!wlan) return false;
+        typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+        typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+        typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+        typedef DWORD (WINAPI *WlanDeleteProfileFn)(HANDLE, const GUID*, LPCWSTR, PVOID);
+        typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+        WlanOpenHandleFn fn_open = nullptr;
+        WlanCloseHandleFn fn_close = nullptr;
+        WlanEnumInterfacesFn fn_enum = nullptr;
+        WlanDeleteProfileFn fn_del = nullptr;
+        WlanFreeMemoryFn fn_free = nullptr;
+        auto bind_fn = [&](const char* name, auto& fn) {
+            FARPROC p = GetProcAddress(wlan, name);
+            if (p) std::memcpy(&fn, &p, sizeof(fn));
+            return p != nullptr;
+        };
+
+        bool ok = false;
+        if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+            bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanDeleteProfile", fn_del) &&
+            bind_fn("WlanFreeMemory", fn_free)) {
+            DWORD neg = 0;
+            HANDLE hc = nullptr;
+            if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
+                fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
+                StarWlanInterfaceInfoList* if_list = nullptr;
+                if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                    std::wstring wp = utf8_to_wide(profile_name);
+                    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                        if (fn_del(hc, &if_list->InterfaceInfo[i].InterfaceGuid, wp.c_str(), nullptr) == ERROR_SUCCESS) {
+                            ok = true;
+                        }
+                    }
+                    fn_free(if_list);
+                }
+                fn_close(hc, nullptr);
+            }
+        }
+        FreeLibrary(wlan);
+        return ok;
+    }
+
+    std::vector<WifiAdapterDiag> diagnose_wifi() override {
+        std::vector<WifiAdapterDiag> out;
+        bool svc_running = is_windows_service_running(L"WlanSvc");
+        bool hardened = check_wifi_pnp_power_hardened();
+
+        // 1. Query wlanapi.dll for active interfaces, radio state, and 24H2 Access Denied status
+        struct WlanActiveInfo {
+            std::string desc;
+            std::string guid;
+            bool hw_on = true;
+            bool sw_on = true;
+            bool loc_denied = false;
+        };
+        std::vector<WlanActiveInfo> active_wlans;
+        bool global_loc_denied = false;
+
+        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+        if (wlan) {
+            typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+            typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+            typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+            typedef DWORD (WINAPI *WlanQueryIfFn)(HANDLE, const GUID*, DWORD, PVOID, PDWORD, PVOID*, PDWORD);
+            typedef DWORD (WINAPI *WlanGetAvailFn)(HANDLE, const GUID*, DWORD, PVOID, StarWlanAvailableNetworkList**);
+            typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+            WlanOpenHandleFn fn_open = nullptr;
+            WlanCloseHandleFn fn_close = nullptr;
+            WlanEnumInterfacesFn fn_enum = nullptr;
+            WlanQueryIfFn fn_qif = nullptr;
+            WlanGetAvailFn fn_avail = nullptr;
+            WlanFreeMemoryFn fn_free = nullptr;
+            auto bind_fn = [&](const char* name, auto& fn) {
+                FARPROC p = GetProcAddress(wlan, name);
+                if (p) std::memcpy(&fn, &p, sizeof(fn));
+                return p != nullptr;
+            };
+            if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+                bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanFreeMemory", fn_free)) {
+                bind_fn("WlanQueryInterface", fn_qif);
+                bind_fn("WlanGetAvailableNetworkList", fn_avail);
+                DWORD neg = 0;
+                HANDLE hc = nullptr;
+                if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
+                    fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
+                    StarWlanInterfaceInfoList* if_list = nullptr;
+                    if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                        for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                            WlanActiveInfo ai;
+                            ai.desc = wide_to_utf8(if_list->InterfaceInfo[i].strInterfaceDescription);
+                            ai.guid = guid_to_string(if_list->InterfaceInfo[i].InterfaceGuid);
+                            if (fn_qif) {
+                                DWORD dsz = 0;
+                                PVOID rdata = nullptr;
+                                if (fn_qif(hc, &if_list->InterfaceInfo[i].InterfaceGuid,
+                                           7 /*wlan_intf_opcode_radio_state*/, nullptr, &dsz, &rdata, nullptr) == ERROR_SUCCESS &&
+                                    rdata) {
+                                    auto* rs = reinterpret_cast<StarWlanRadioState*>(rdata);
+                                    for (DWORD p = 0; p < rs->dwNumberOfPhys && p < 64; ++p) {
+                                        if (rs->PhyRadioState[p].dot11HardwareRadioState == 2) ai.hw_on = false;
+                                        if (rs->PhyRadioState[p].dot11SoftwareRadioState == 2) ai.sw_on = false;
+                                    }
+                                    fn_free(rdata);
+                                }
+                            }
+                            if (fn_avail) {
+                                StarWlanAvailableNetworkList* nl = nullptr;
+                                DWORD arc = fn_avail(hc, &if_list->InterfaceInfo[i].InterfaceGuid, 0, nullptr, &nl);
+                                if (arc == ERROR_ACCESS_DENIED) {
+                                    ai.loc_denied = true;
+                                    global_loc_denied = true;
+                                }
+                                if (nl) fn_free(nl);
+                            }
+                            active_wlans.push_back(std::move(ai));
+                        }
+                        fn_free(if_list);
+                    }
+                    fn_close(hc, nullptr);
+                }
+            }
+            FreeLibrary(wlan);
+        }
+
+        // 2. Enumerate ALL Wi-Fi PnP devices (including Code 10 / 22 / 43 / 45 vanished adapters!)
+        CfgMgrApi cm;
+        HDEVINFO hdev = SetupDiGetClassDevsW(&kGuidDevClassNet, nullptr, nullptr, 0);
+        if (hdev != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA did{};
+            did.cbSize = sizeof(did);
+            for (DWORD i = 0; SetupDiEnumDeviceInfo(hdev, i, &did); ++i) {
+                wchar_t desc_w[256]{};
+                if (!SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_FRIENDLYNAME, nullptr,
+                                                       reinterpret_cast<PBYTE>(desc_w), sizeof(desc_w), nullptr)) {
+                    SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_DEVICEDESC, nullptr,
+                                                      reinterpret_cast<PBYTE>(desc_w), sizeof(desc_w), nullptr);
+                }
+                std::string desc = wide_to_utf8(desc_w);
+                if (!looks_like_physical_wifi_desc(desc)) continue;
+
+                WifiAdapterDiag d;
+                d.description = desc;
+                d.wlansvc_running = svc_running;
+                d.pnp_power_hardened = hardened;
+                d.location_access_denied = global_loc_denied;
+
+                if (cm.get_device_id) {
+                    wchar_t id_w[256]{};
+                    if (cm.get_device_id(did.DevInst, id_w, 256, 0) == 0) {
+                        d.device_instance_id = wide_to_utf8(id_w);
+                    }
+                }
+                if (cm.get_status) {
+                    ULONG st = 0, prob = 0;
+                    DWORD crc = cm.get_status(&st, &prob, did.DevInst, 0);
+                    if (crc == 0) {
+                        if (st & 0x00000400u /*DN_HAS_PROBLEM*/) {
+                            d.pnp_problem_code = prob;
+                        }
+                    } else {
+                        d.pnp_problem_code = 45; // Phantom / disconnected
+                    }
+                }
+
+                for (const auto& aw : active_wlans) {
+                    if (contains_ci(aw.desc, desc) || contains_ci(desc, aw.desc)) {
+                        d.present_in_wlanapi = true;
+                        d.if_guid = aw.guid;
+                        d.radio_hw_on = aw.hw_on;
+                        d.radio_sw_on = aw.sw_on;
+                        d.location_access_denied = aw.loc_denied;
+                        break;
+                    }
+                }
+
+                if (!svc_running) {
+                    d.diagnosis = "WlanSvc (WLAN AutoConfig) is stopped — click Revive Wi-Fi";
+                } else if (d.pnp_problem_code == 10 || d.pnp_problem_code == 43) {
+                    d.diagnosis = "Win11 driver crash (Code " + std::to_string(d.pnp_problem_code) + ") — click Revive Wi-Fi";
+                } else if (d.pnp_problem_code == 22) {
+                    d.diagnosis = "Wi-Fi adapter is disabled in Device Manager (Code 22) — click Revive Wi-Fi";
+                } else if (d.pnp_problem_code == 45) {
+                    d.diagnosis = "Wi-Fi adapter vanished from bus (Code 45 / S0ix bug) — click Revive Wi-Fi";
+                } else if (d.pnp_problem_code != 0) {
+                    d.diagnosis = "PnP problem Code " + std::to_string(d.pnp_problem_code) + " — click Revive Wi-Fi";
+                } else if (!d.present_in_wlanapi) {
+                    d.diagnosis = "Adapter present in Device Manager but invisible to WlanSvc — click Revive Wi-Fi";
+                } else if (!d.radio_hw_on) {
+                    d.diagnosis = "Hardware Wi-Fi kill switch / Airplane mode is OFF";
+                } else if (!d.radio_sw_on) {
+                    d.diagnosis = "Software Wi-Fi radio is stuck OFF — click Revive Wi-Fi";
+                } else if (d.location_access_denied) {
+                    d.diagnosis = "Win11 24H2+ Location Privacy blocked unelevated scan (start StarNetService to bypass)";
+                } else {
+                    d.diagnosis = "Healthy";
+                }
+                out.push_back(std::move(d));
+            }
+            SetupDiDestroyDeviceInfoList(hdev);
+        }
+
+        // If wlanapi found an interface we didn't match by description heuristic, still report it
+        for (const auto& aw : active_wlans) {
+            bool matched = false;
+            for (const auto& d : out) {
+                if (d.if_guid == aw.guid) { matched = true; break; }
+            }
+            if (!matched) {
+                WifiAdapterDiag d;
+                d.description = aw.desc;
+                d.if_guid = aw.guid;
+                d.present_in_wlanapi = true;
+                d.wlansvc_running = svc_running;
+                d.radio_hw_on = aw.hw_on;
+                d.radio_sw_on = aw.sw_on;
+                d.pnp_power_hardened = hardened;
+                d.location_access_denied = aw.loc_denied;
+                d.diagnosis = (!aw.sw_on) ? "Software Wi-Fi radio stuck OFF"
+                            : (aw.loc_denied ? "Win11 24H2+ Location Privacy lockout (bypass via StarNetService)" : "Healthy");
+                out.push_back(std::move(d));
+            }
+        }
+        return out;
+    }
+
+    WifiRescueReport rescue_wifi(bool deep_pnp_reset) override {
+        WifiRescueReport rep;
+        log_info("WiFiRescue", "Starting Unbreakable Wi-Fi rescue sequence (deep=" +
+                 std::string(deep_pnp_reset ? "yes" : "no") + ")");
+
+        // Step 1: Ensure dependent & core WLAN services are running + auto-restart on failure
+        ensure_windows_service_running(L"Ndisuio", false, false);
+        ensure_windows_service_running(L"NativeWifiP", false, false);
+        ensure_windows_service_running(L"Wcmsvc", false, false);
+        ensure_windows_service_running(L"netprofm", false, false);
+        bool was_running = is_windows_service_running(L"WlanSvc");
+        bool wlan_up = ensure_windows_service_running(L"WlanSvc", deep_pnp_reset || !was_running, true);
+        if (wlan_up) {
+            rep.wlansvc_restarted = true;
+            rep.steps.push_back("WlanSvc (WLAN AutoConfig) verified running with crash auto-restart");
+        } else {
+            rep.steps.push_back("Could not restart WlanSvc (requires Administrator / LocalSystem)");
+        }
+
+        // Step 2: Check PnP Wi-Fi devices and revive disabled / Code 10 / Code 43 / vanished adapters
+        CfgMgrApi cm;
+        if (cm.valid()) {
+            HDEVINFO hdev = SetupDiGetClassDevsW(&kGuidDevClassNet, nullptr, nullptr, 0);
+            if (hdev != INVALID_HANDLE_VALUE) {
+                SP_DEVINFO_DATA did{};
+                did.cbSize = sizeof(did);
+                for (DWORD i = 0; SetupDiEnumDeviceInfo(hdev, i, &did); ++i) {
+                    wchar_t desc_w[256]{};
+                    if (!SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_FRIENDLYNAME, nullptr,
+                                                           reinterpret_cast<PBYTE>(desc_w), sizeof(desc_w), nullptr)) {
+                        SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_DEVICEDESC, nullptr,
+                                                          reinterpret_cast<PBYTE>(desc_w), sizeof(desc_w), nullptr);
+                    }
+                    std::string desc = wide_to_utf8(desc_w);
+                    if (!looks_like_physical_wifi_desc(desc)) continue;
+
+                    ULONG st = 0, prob = 0;
+                    DWORD crc = cm.get_status(&st, &prob, did.DevInst, 0);
+                    bool needs_bounce = deep_pnp_reset || (crc != 0) || ((st & 0x400u) != 0);
+                    if (needs_bounce) {
+                        if (crc != 0 && cm.get_parent && cm.reenumerate) {
+                            DWORD parent = 0;
+                            if (cm.get_parent(&parent, did.DevInst, 0) == 0) {
+                                cm.reenumerate(parent, 0);
+                                rep.reenumerated = true;
+                                rep.steps.push_back("Re-enumerated parent PCIe/USB bus for vanished adapter: " + desc);
+                            }
+                        } else {
+                            cm.disable_node(did.DevInst, 0);
+                            Sleep(650);
+                            cm.enable_node(did.DevInst, 0);
+                            rep.pnp_reset_performed = true;
+                            rep.steps.push_back("Reset PnP Wi-Fi adapter (cleared Code " +
+                                                std::to_string(prob) + "): " + desc);
+                            if (cm.get_parent && cm.reenumerate) {
+                                DWORD parent = 0;
+                                if (cm.get_parent(&parent, did.DevInst, 0) == 0) {
+                                    cm.reenumerate(parent, 0);
+                                    rep.reenumerated = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                SetupDiDestroyDeviceInfoList(hdev);
+            }
+        }
+
+        if (rep.pnp_reset_performed || rep.reenumerated) {
+            Sleep(1200); // Allow NDIS + WlanSvc to bind the revived adapter
+        }
+
+        // Step 3: Force software radio ON for every PHY across every WLAN interface
+        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+        if (wlan) {
+            typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+            typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+            typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+            typedef DWORD (WINAPI *WlanQueryIfFn)(HANDLE, const GUID*, DWORD, PVOID, PDWORD, PVOID*, PDWORD);
+            typedef DWORD (WINAPI *WlanSetIfFn)(HANDLE, const GUID*, DWORD, DWORD, const void*, PVOID);
+            typedef DWORD (WINAPI *WlanScanFn)(HANDLE, const GUID*, const void*, const void*, PVOID);
+            typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+            WlanOpenHandleFn fn_open = nullptr;
+            WlanCloseHandleFn fn_close = nullptr;
+            WlanEnumInterfacesFn fn_enum = nullptr;
+            WlanQueryIfFn fn_qif = nullptr;
+            WlanSetIfFn fn_sif = nullptr;
+            WlanScanFn fn_scan = nullptr;
+            WlanFreeMemoryFn fn_free = nullptr;
+            auto bind_fn = [&](const char* name, auto& fn) {
+                FARPROC p = GetProcAddress(wlan, name);
+                if (p) std::memcpy(&fn, &p, sizeof(fn));
+                return p != nullptr;
+            };
+            if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+                bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanFreeMemory", fn_free)) {
+                bind_fn("WlanQueryInterface", fn_qif);
+                bind_fn("WlanSetInterface", fn_sif);
+                bind_fn("WlanScan", fn_scan);
+                DWORD neg = 0;
+                HANDLE hc = nullptr;
+                if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
+                    fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
+                    StarWlanInterfaceInfoList* if_list = nullptr;
+                    if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                        rep.adapters_found = static_cast<int>(if_list->dwNumberOfItems);
+                        for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                            const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
+                            if (fn_qif && fn_sif) {
+                                DWORD dsz = 0;
+                                PVOID rdata = nullptr;
+                                if (fn_qif(hc, &guid, 7, nullptr, &dsz, &rdata, nullptr) == ERROR_SUCCESS && rdata) {
+                                    auto* rs = reinterpret_cast<StarWlanRadioState*>(rdata);
+                                    for (DWORD p = 0; p < rs->dwNumberOfPhys && p < 64; ++p) {
+                                        if (rs->PhyRadioState[p].dot11SoftwareRadioState != 1) {
+                                            StarWlanPhyRadioState on_st{};
+                                            on_st.dwPhyIndex = rs->PhyRadioState[p].dwPhyIndex;
+                                            on_st.dot11SoftwareRadioState = 1; // dot11_radio_state_on
+                                            on_st.dot11HardwareRadioState = rs->PhyRadioState[p].dot11HardwareRadioState;
+                                            if (fn_sif(hc, &guid, 7, sizeof(on_st), &on_st, nullptr) == ERROR_SUCCESS) {
+                                                rep.radio_enabled = true;
+                                            }
+                                        }
+                                    }
+                                    fn_free(rdata);
+                                }
+                            }
+                            if (fn_scan) {
+                                fn_scan(hc, &guid, nullptr, nullptr, nullptr);
+                            }
+                        }
+                        fn_free(if_list);
+                    }
+                    fn_close(hc, nullptr);
+                }
+            }
+            FreeLibrary(wlan);
+        }
+
+        if (rep.radio_enabled) {
+            rep.steps.push_back("Forced software Wi-Fi radio ON via WlanSetInterface");
+        }
+        rep.ok = (rep.adapters_found > 0);
+        if (rep.ok) {
+            rep.summary = "Wi-Fi revived (" + std::to_string(rep.adapters_found) + " active adapter(s) ready)";
+        } else {
+            rep.summary = "Rescue completed but 0 WLAN adapters reported (check hardware switch or run as Administrator)";
+        }
+        log_info("WiFiRescue", rep.summary);
+        return rep;
+    }
+
+    bool harden_wifi_power_management(bool enable) override {
+        HKEY cls = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                          L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}",
+                          0, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, &cls) != ERROR_SUCCESS) {
+            return false;
+        }
+        int modified = 0;
+        for (DWORD idx = 0; ; ++idx) {
+            wchar_t subname[64]{};
+            DWORD sublen = 64;
+            if (RegEnumKeyExW(cls, idx, subname, &sublen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            HKEY sub = nullptr;
+            if (RegOpenKeyExW(cls, subname, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &sub) != ERROR_SUCCESS) continue;
+            wchar_t desc[256]{};
+            DWORD dsz = sizeof(desc), dtype = 0;
+            if (RegQueryValueExW(sub, L"DriverDesc", nullptr, &dtype,
+                                 reinterpret_cast<BYTE*>(desc), &dsz) == ERROR_SUCCESS && dtype == REG_SZ) {
+                if (looks_like_physical_wifi_desc(wide_to_utf8(desc))) {
+                    if (enable) {
+                        DWORD cur = 0, csz = sizeof(cur), ctype = 0;
+                        if (RegQueryValueExW(sub, L"StarNetOrigPnPCapabilities", nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+                            if (RegQueryValueExW(sub, L"PnPCapabilities", nullptr, &ctype,
+                                                 reinterpret_cast<BYTE*>(&cur), &csz) == ERROR_SUCCESS) {
+                                RegSetValueExW(sub, L"StarNetOrigPnPCapabilities", 0, REG_DWORD,
+                                               reinterpret_cast<const BYTE*>(&cur), sizeof(cur));
+                            }
+                        }
+                        // Bit 0x18 (24) = "Do NOT allow the computer to turn off this device to save power"
+                        DWORD hardened = (cur | 0x18u);
+                        if (RegSetValueExW(sub, L"PnPCapabilities", 0, REG_DWORD,
+                                           reinterpret_cast<const BYTE*>(&hardened), sizeof(hardened)) == ERROR_SUCCESS) {
+                            ++modified;
+                        }
+                        DWORD zero = 0;
+                        RegSetValueExW(sub, L"SelectiveSuspendEnabled", 0, REG_DWORD,
+                                       reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+                        RegSetValueExW(sub, L"AllowIdleIrpInD3", 0, REG_DWORD,
+                                       reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+                    } else {
+                        DWORD orig = 0, osz = sizeof(orig), otype = 0;
+                        if (RegQueryValueExW(sub, L"StarNetOrigPnPCapabilities", nullptr, &otype,
+                                             reinterpret_cast<BYTE*>(&orig), &osz) == ERROR_SUCCESS) {
+                            RegSetValueExW(sub, L"PnPCapabilities", 0, REG_DWORD,
+                                           reinterpret_cast<const BYTE*>(&orig), sizeof(orig));
+                            RegDeleteValueW(sub, L"StarNetOrigPnPCapabilities");
+                        } else {
+                            DWORD def = 0;
+                            RegSetValueExW(sub, L"PnPCapabilities", 0, REG_DWORD,
+                                           reinterpret_cast<const BYTE*>(&def), sizeof(def));
+                        }
+                        ++modified;
+                    }
+                }
+            }
+            RegCloseKey(sub);
+        }
+        RegCloseKey(cls);
+
+        if (enable) {
+            ensure_windows_service_running(L"WlanSvc", false, true);
+        }
+        return modified > 0;
+    }
+
     bool set_wifi_hotspot(bool enable, const std::string& ssid, const std::string& passphrase) override {
+        // 1. Try modern Windows 10/11 Mobile Hotspot (WinRT NetworkOperatorTetheringManager)
+        //    Works on Wi-Fi 6/6E/7 WDI drivers where legacy WlanHostedNetwork was deprecated!
+        if (try_win10_winrt_hotspot(enable, ssid, passphrase)) {
+            log_info("HAL/Win32", std::string("Win10/11 Mobile Hotspot ") + (enable ? "started" : "stopped") +
+                     " natively via WinRT NetworkOperatorTetheringManager");
+            return true;
+        }
+
+        // 2. Fallback to Native Wi-Fi Hosted Network (Win7 / Win8 / Win8.1 / legacy NDIS drivers)
         HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
         if (!wlan) return false;
 
@@ -1057,13 +2552,13 @@ public:
                 DWORD fail_reason = 0;
                 if (enable) {
                     BOOL allow = TRUE;
-                    fn_set_prop(hclient, 3 /*enable*/, sizeof(allow), &allow, &fail_reason, nullptr);
+                    fn_set_prop(hclient, 3, sizeof(allow), &allow, &fail_reason, nullptr);
                     if (!ssid.empty()) {
                         StarWlanHostedNetSettings cfg{};
                         cfg.hostedNetworkSSID.uSSIDLength = static_cast<ULONG>(std::min<size_t>(ssid.size(), 32));
                         std::memcpy(cfg.hostedNetworkSSID.ucSSID, ssid.data(), cfg.hostedNetworkSSID.uSSIDLength);
                         cfg.dwMaxNumberOfPeers = 16;
-                        fn_set_prop(hclient, 0 /*connection_settings*/, sizeof(cfg), &cfg, &fail_reason, nullptr);
+                        fn_set_prop(hclient, 0, sizeof(cfg), &cfg, &fail_reason, nullptr);
                     }
                     if (passphrase.size() >= 8) {
                         std::vector<UCHAR> key(passphrase.begin(), passphrase.end());
@@ -1079,6 +2574,119 @@ public:
         }
         FreeLibrary(wlan);
         return ok;
+    }
+
+    // ========================================================================
+    // Per-Adapter Controls, DHCP Renew, Metric Control, Flush & Nuclear Reset
+    // ========================================================================
+
+    bool set_adapter_enabled(const std::string& name_or_desc, bool enable) override {
+        if (name_or_desc.empty()) return false;
+        // Resolve friendly name -> description if needed
+        std::string target_desc = name_or_desc;
+        for (const auto& iface : list_interfaces()) {
+            if (contains_ci(iface.friendly_name, name_or_desc) || contains_ci(iface.name, name_or_desc)) {
+                if (!iface.description.empty()) target_desc = iface.description;
+                break;
+            }
+        }
+
+        CfgMgrApi cm;
+        if (!cm.valid()) return false;
+        HDEVINFO hdev = SetupDiGetClassDevsW(&kGuidDevClassNet, nullptr, nullptr, DIGCF_PRESENT);
+        if (hdev == INVALID_HANDLE_VALUE) return false;
+        bool ok = false;
+        SP_DEVINFO_DATA did{};
+        did.cbSize = sizeof(did);
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(hdev, i, &did); ++i) {
+            wchar_t desc_w[256]{};
+            if (!SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_FRIENDLYNAME, nullptr,
+                                                   reinterpret_cast<PBYTE>(desc_w), sizeof(desc_w), nullptr)) {
+                SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_DEVICEDESC, nullptr,
+                                                  reinterpret_cast<PBYTE>(desc_w), sizeof(desc_w), nullptr);
+            }
+            std::string d = wide_to_utf8(desc_w);
+            if (contains_ci(d, target_desc) || contains_ci(d, name_or_desc)) {
+                DWORD rc = enable ? cm.enable_node(did.DevInst, 0) : cm.disable_node(did.DevInst, 0);
+                if (rc == 0) ok = true;
+            }
+        }
+        SetupDiDestroyDeviceInfoList(hdev);
+        return ok;
+    }
+
+    bool renew_dhcp(uint32_t if_index, bool release_first) override {
+        ULONG sz = 0;
+        if (GetInterfaceInfo(nullptr, &sz) != ERROR_INSUFFICIENT_BUFFER || sz == 0) return false;
+        std::vector<uint8_t> buf(sz);
+        auto* info = reinterpret_cast<PIP_INTERFACE_INFO>(buf.data());
+        if (GetInterfaceInfo(info, &sz) != NO_ERROR) return false;
+        bool any = false;
+        for (LONG i = 0; i < info->NumAdapters; ++i) {
+            if (if_index != 0 && info->Adapter[i].Index != if_index) continue;
+            if (release_first) IpReleaseAddress(&info->Adapter[i]);
+            if (IpRenewAddress(&info->Adapter[i]) == NO_ERROR) any = true;
+        }
+        return any;
+    }
+
+    bool set_interface_metric(uint32_t if_index, uint32_t metric) override {
+#ifndef STARNET_WINXP
+        MIB_IPINTERFACE_ROW row{};
+        InitializeIpInterfaceEntry(&row);
+        row.Family = AF_INET;
+        row.InterfaceIndex = if_index;
+        if (GetIpInterfaceEntry(&row) != NO_ERROR) return false;
+        row.UseAutomaticMetric = (metric == 0) ? TRUE : FALSE;
+        if (metric > 0) row.Metric = metric;
+        row.SitePrefixLength = 0;
+        return SetIpInterfaceEntry(&row) == NO_ERROR;
+#else
+        (void)if_index; (void)metric;
+        return false;
+#endif
+    }
+
+    bool flush_dns_cache() override {
+        HMODULE dns = LoadLibraryW(L"dnsapi.dll");
+        if (!dns) return false;
+        typedef BOOL (WINAPI *FlushFn)(void);
+        FlushFn fn = nullptr;
+        FARPROC p = GetProcAddress(dns, "DnsFlushResolverCache");
+        bool ok = false;
+        if (p) {
+            std::memcpy(&fn, &p, sizeof(fn));
+            ok = (fn() != FALSE);
+        }
+        FreeLibrary(dns);
+        return ok;
+    }
+
+    bool flush_arp_cache(uint32_t if_index) override {
+        if (if_index != 0) {
+            return FlushIpNetTable(if_index) == NO_ERROR;
+        }
+        bool any = false;
+        for (const auto& iface : list_interfaces()) {
+            if (iface.kind == STARNET_ADAPTER_LOOPBACK) continue;
+            if (FlushIpNetTable(iface.if_index) == NO_ERROR) any = true;
+        }
+        return any;
+    }
+
+    std::string network_nuclear_reset() override {
+        std::ostringstream oss;
+        bool dns_ok = flush_dns_cache();
+        bool arp_ok = flush_arp_cache(0);
+        bool dhcp_ok = renew_dhcp(0, false);
+        ensure_windows_service_running(L"Dnscache", false, false);
+        auto wrep = rescue_wifi(false);
+        oss << "StarNet Native Network Reset Complete:\n"
+            << "  DNS Cache Flush : " << (dns_ok ? "OK" : "skipped/denied") << "\n"
+            << "  ARP Table Flush : " << (arp_ok ? "OK" : "skipped/denied") << "\n"
+            << "  DHCP Renew      : " << (dhcp_ok ? "OK" : "no DHCP adapters renewed") << "\n"
+            << "  Wi-Fi Rescue    : " << wrep.summary << "\n";
+        return oss.str();
     }
 
     bool start_interface_watcher(std::function<void()> on_change) override {

@@ -1,7 +1,11 @@
 #include "starnet/service_host.hpp"
 #include "starnet/log.hpp"
+#include "starnet/qr_code.hpp"
 #include "starnet/socket_util.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <sstream>
 
 #ifdef _WIN32
@@ -9,6 +13,36 @@
 #endif
 
 namespace starnet {
+
+std::string ipc_hex_encode(const std::string& raw) {
+    static const char* kHex = "0123456789abcdef";
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (unsigned char c : raw) {
+        out.push_back(kHex[(c >> 4) & 0xF]);
+        out.push_back(kHex[c & 0xF]);
+    }
+    return out;
+}
+
+std::string ipc_hex_decode(const std::string& hex) {
+    auto val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    if (hex == "-" || hex.empty()) return {};
+    std::string out;
+    out.reserve(hex.size() / 2);
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        int hi = val(hex[i]);
+        int lo = val(hex[i + 1]);
+        if (hi < 0 || lo < 0) break;
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return out;
+}
 
 ServiceHost::ServiceHost(std::unique_ptr<INetHal> hal)
     : hal_(hal ? std::move(hal) : create_platform_net_hal()),
@@ -21,8 +55,12 @@ ServiceHost::~ServiceHost() {
 void ServiceHost::sync_discovery_advertisement() {
     auto topo = ics_->current_topology();
     uint32_t adv_ip = topo.gateway_ip;
+    std::string adv_mac;
     if (topo.wan.has_value() && topo.wan->ipv4_addr != 0) {
         adv_ip = topo.wan->ipv4_addr;
+        adv_mac = format_mac(topo.wan->mac);
+    } else if (!topo.lan_shared.empty()) {
+        adv_mac = format_mac(topo.lan_shared.front().mac);
     }
 
     uint32_t caps = STARNET_CAP_NONE;
@@ -39,12 +77,16 @@ void ServiceHost::sync_discovery_advertisement() {
     }
 
     discovery_.update_advertisement(adv_ip, caps, file_share_.share_names(),
-                                    peripherals_.device_summaries());
+                                    peripherals_.device_summaries(), adv_mac);
 }
 
 bool ServiceHost::start(const Config& cfg) {
     if (running_.load()) return true;
     cfg_ = cfg;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        last_wifi_ssid_ = cfg_.last_wifi_ssid;
+    }
     SocketRuntime::init();
 
     if (!cfg_.log_file.empty()) {
@@ -59,6 +101,7 @@ bool ServiceHost::start(const Config& cfg) {
     ics_->start(cfg_);
 
     // 2. Start Zero-Config File & Folder Sharing (HTTP/WebDAV + native SMB2)
+    file_share_.set_pairing_pin(cfg_.pairing_pin);
     if (cfg_.enable_file_sharing) {
         file_share_.start(cfg_.file_share_port, cfg_.shares);
     }
@@ -131,6 +174,12 @@ bool ServiceHost::start(const Config& cfg) {
     }
 
     running_.store(true);
+
+    // 8. Start optional Multi-WAN failover / Wi-Fi health watchdog thread
+    if (cfg_.auto_wan_failover) {
+        watchdog_thread_ = std::thread(&ServiceHost::watchdog_loop, this);
+    }
+
     log_info("StarNet", "All StarNet networking & automatic sharing subsystems initialized.");
     return true;
 }
@@ -138,6 +187,7 @@ bool ServiceHost::start(const Config& cfg) {
 void ServiceHost::stop() {
     if (!running_.exchange(false)) return;
     log_info("StarNet", "Shutting down StarNet subsystems...");
+    if (watchdog_thread_.joinable()) watchdog_thread_.join();
     ipc_.stop();
     win_protocols_.stop();
     discovery_.stop();
@@ -149,6 +199,80 @@ void ServiceHost::stop() {
     SocketRuntime::shutdown();
 }
 
+void ServiceHost::on_system_resume() {
+    if (!running_.load() || !cfg_.wifi_auto_rescue) return;
+    std::thread([this]() {
+        // Wait briefly for PCIe/USB resume settle after Modern Standby (S0ix)
+        std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+        if (!running_.load()) return;
+
+        auto diags = hal_->diagnose_wifi();
+        bool unhealthy = false;
+        for (const auto& d : diags) {
+            if (!d.wlansvc_running || d.pnp_problem_code != 0 || !d.present_in_wlanapi || !d.radio_sw_on) {
+                unhealthy = true;
+                log_warn("WiFiWatchdog", "Post-resume Wi-Fi fault detected on '" + d.description + "': " + d.diagnosis);
+            }
+        }
+        if (unhealthy) {
+            auto rep = hal_->rescue_wifi(true);
+            log_info("WiFiWatchdog", "Auto-rescue after wake: " + rep.summary);
+            std::string saved_ssid;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                saved_ssid = last_wifi_ssid_;
+            }
+            if (rep.ok && !saved_ssid.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                auto cres = hal_->connect_wifi(saved_ssid, "", "", false);
+                log_info("WiFiWatchdog", "Auto-reconnect to '" + saved_ssid + "': " + cres.message);
+            }
+        }
+    }).detach();
+}
+
+void ServiceHost::watchdog_loop() {
+    int consecutive_failures = 0;
+    while (running_.load()) {
+        for (int i = 0; i < 150 && running_.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!running_.load()) break;
+
+        auto ifaces = hal_->list_interfaces();
+        std::vector<NetworkInterface> wans;
+        for (const auto& iface : ifaces) {
+            if (iface.kind != STARNET_ADAPTER_LOOPBACK && iface.oper_up &&
+                iface.has_default_gateway && iface.ipv4_addr != 0) {
+                wans.push_back(iface);
+            }
+        }
+        if (wans.size() < 2) {
+            consecutive_failures = 0;
+            continue;
+        }
+        std::sort(wans.begin(), wans.end(), [](const NetworkInterface& a, const NetworkInterface& b) {
+            return a.metric < b.metric;
+        });
+
+        auto ping = hal_->ping_ipv4(wans.front().ipv4_gateway, 1500);
+        if (!ping.success) {
+            ping = hal_->ping_ipv4(starnet_ipv4_make(1, 1, 1, 1), 1500);
+        }
+        if (ping.success) {
+            consecutive_failures = 0;
+        } else if (++consecutive_failures >= 3) {
+            log_warn("Failover", "Primary WAN '" + wans[0].friendly_name +
+                     "' stalled; failing over to '" + wans[1].friendly_name + "'");
+            hal_->set_interface_metric(wans[0].if_index, 500);
+            hal_->set_interface_metric(wans[1].if_index, 10);
+            ics_->reconcile();
+            sync_discovery_advertisement();
+            consecutive_failures = 0;
+        }
+    }
+}
+
 std::string ServiceHost::format_status_report() const {
     auto topo = ics_->current_topology();
     auto peers = discovery_.list_peers();
@@ -156,11 +280,14 @@ std::string ServiceHost::format_status_report() const {
     auto shares = file_share_.list_shares();
     auto devs = peripherals_.list_devices();
     auto fwds = port_forwarder_.list_rules();
+    std::string pin = file_share_.pairing_pin();
 
     std::ostringstream oss;
     oss << "StarNet v" << STARNET_VERSION_STR << " Status\n"
         << "  Node:        " << cfg_.node_name << "." << cfg_.domain << " (" << cfg_.workgroup << ")\n"
         << "  Elevated:    " << (hal_->is_elevated() ? "yes" : "no") << "\n"
+        << "  Pairing PIN: " << (pin.empty() ? "open LAN (none)" : "PROTECTED") << "\n"
+        << "  Wi-Fi Guard: " << (cfg_.wifi_auto_rescue ? "auto-rescue ON" : "manual") << "\n"
         << "  WAN Adapter: " << (topo.wan ? (topo.wan->friendly_name + " (" + format_ipv4(topo.wan->ipv4_addr) + ")") : "none") << "\n"
         << "  Shared LANs: " << topo.lan_shared.size() << "\n";
     for (const auto& l : topo.lan_shared) {
@@ -197,7 +324,7 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
         for (const auto& p : peers) {
             oss << p.node_name << "|" << p.domain << "|" << format_ipv4(p.ipv4) << "|"
                 << p.file_share_port << "|" << p.peripheral_port << "|"
-                << p.shares.size() << "|" << p.devices.size() << "\n";
+                << p.shares.size() << "|" << p.devices.size() << "|" << p.mac << "\n";
         }
         return oss.str();
     }
@@ -207,6 +334,7 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
         if (peers.empty()) return "No peers discovered yet.\n";
         for (const auto& p : peers) {
             oss << p.node_name << "." << p.domain << "  ip=" << format_ipv4(p.ipv4)
+                << (p.mac.empty() ? "" : ("  mac=" + p.mac))
                 << "  fs=" << p.file_share_port << "  periph=" << p.peripheral_port
                 << "  shares=" << p.shares.size() << "  devices=" << p.devices.size() << "\n";
         }
@@ -298,6 +426,12 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
         }
         return oss.str().empty() ? "No local DNS records.\n" : oss.str();
     }
+    if (verb == "flushdns") {
+        size_t cleared = dns_.flush_cache();
+        bool os_ok = hal_->flush_dns_cache();
+        return "OK flushed StarNet DNS cache (" + std::to_string(cleared) + " entries) & OS resolver (" +
+               (os_ok ? "OK" : "skipped") + ")\n";
+    }
     if (verb == "reconcile") {
         auto topo = ics_->reconcile();
         uint32_t adv_ip = (topo.wan && topo.wan->ipv4_addr != 0) ? topo.wan->ipv4_addr : topo.gateway_ip;
@@ -305,6 +439,222 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
         peripherals_.refresh_devices();
         sync_discovery_advertisement();
         return "OK topology and peripherals reconciled.\n";
+    }
+
+    // ---- Unbreakable Wi-Fi & Win11 24H2 IPC Bypass Commands (run as LocalSystem!) ----
+    if (verb == "wifi-scan-raw") {
+        std::string opt;
+        iss >> opt;
+        if (opt == "active") {
+            hal_->trigger_wifi_scan();
+        }
+        auto nets = hal_->scan_wifi();
+        std::ostringstream oss;
+        for (const auto& w : nets) {
+            if (w.connected && !w.ssid.empty()) {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                last_wifi_ssid_ = w.ssid;
+            }
+            oss << ipc_hex_encode(w.ssid) << "|"
+                << w.signal_quality << "|"
+                << w.auth << "|"
+                << w.cipher << "|"
+                << (w.secured ? 1 : 0) << "|"
+                << (w.connected ? 1 : 0) << "|"
+                << (w.has_profile ? 1 : 0) << "|"
+                << w.band << "|"
+                << w.channel << "|"
+                << w.bssid << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "wifi-connect-hex") {
+        std::string ssid_h, pass_h, auth;
+        int hidden = 0;
+        iss >> ssid_h >> pass_h >> auth >> hidden;
+        std::string ssid = ipc_hex_decode(ssid_h);
+        std::string pass = ipc_hex_decode(pass_h);
+        if (auth == "-") auth.clear();
+        auto r = hal_->connect_wifi(ssid, pass, auth, hidden != 0);
+        if (r.ok) {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            last_wifi_ssid_ = ssid;
+        }
+        return std::string(r.ok ? "OK " : "ERR ") + r.message + "\n";
+    }
+    if (verb == "wifi-disconnect") {
+        bool ok = hal_->disconnect_wifi();
+        return ok ? "OK disconnected from Wi-Fi\n" : "ERR failed to disconnect Wi-Fi\n";
+    }
+    if (verb == "wifi-profiles") {
+        std::string opt;
+        iss >> opt;
+        bool keys = (opt == "keys");
+        auto profs = hal_->list_wifi_profiles(keys);
+        if (profs.empty()) return "No saved Wi-Fi profiles found.\n";
+        std::ostringstream oss;
+        for (const auto& p : profs) {
+            oss << p.name << "  auth=" << (p.auth.empty() ? "-" : p.auth)
+                << "  auto=" << (p.auto_connect ? "yes" : "no");
+            if (keys && !p.key.empty()) oss << "  key=" << p.key;
+            oss << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "wifi-forget-hex") {
+        std::string ssid_h;
+        iss >> ssid_h;
+        std::string ssid = ipc_hex_decode(ssid_h);
+        return hal_->forget_wifi_profile(ssid)
+                   ? ("OK forgot Wi-Fi profile '" + ssid + "'\n")
+                   : ("ERR could not delete profile '" + ssid + "'\n");
+    }
+    if (verb == "wifi-qr-hex") {
+        std::string ssid_h;
+        iss >> ssid_h;
+        std::string target_ssid = ipc_hex_decode(ssid_h);
+        if (target_ssid.empty()) {
+            for (const auto& w : hal_->scan_wifi()) {
+                if (w.connected) { target_ssid = w.ssid; break; }
+            }
+        }
+        if (target_ssid.empty()) return "ERR no connected or specified Wi-Fi SSID\n";
+        auto profs = hal_->list_wifi_profiles(true);
+        for (const auto& p : profs) {
+            if (p.name == target_ssid || p.ssid == target_ssid) {
+                return "OK " + QrCode::format_wifi_payload(target_ssid, p.key, p.auth, false) + "\n";
+            }
+        }
+        return "OK " + QrCode::format_wifi_payload(target_ssid, "", "OPEN", false) + "\n";
+    }
+    if (verb == "wifi-diag" || verb == "wifi-diag-raw") {
+        auto diags = hal_->diagnose_wifi();
+        if (verb == "wifi-diag-raw") {
+            std::ostringstream oss;
+            for (const auto& d : diags) {
+                oss << d.description << "|"
+                    << (d.present_in_wlanapi ? 1 : 0) << "|"
+                    << d.pnp_problem_code << "|"
+                    << (d.wlansvc_running ? 1 : 0) << "|"
+                    << (d.radio_sw_on ? 1 : 0) << "|"
+                    << (d.pnp_power_hardened ? 1 : 0) << "|"
+                    << (d.location_access_denied ? 1 : 0) << "|"
+                    << d.diagnosis << "\n";
+            }
+            return oss.str();
+        }
+        if (diags.empty()) return "No Wi-Fi hardware detected in Device Manager.\n";
+        std::ostringstream oss;
+        for (const auto& d : diags) {
+            oss << "Adapter: " << d.description << "\n"
+                << "  WlanSvc Running : " << (d.wlansvc_running ? "YES" : "NO") << "\n"
+                << "  In WlanApi      : " << (d.present_in_wlanapi ? "YES" : "NO") << "\n"
+                << "  PnP Problem Code: " << d.pnp_problem_code << "\n"
+                << "  Radio HW / SW   : " << (d.radio_hw_on ? "ON" : "OFF") << " / " << (d.radio_sw_on ? "ON" : "OFF") << "\n"
+                << "  Win11 Hardened  : " << (d.pnp_power_hardened ? "YES" : "NO") << "\n"
+                << "  Diagnosis       : " << d.diagnosis << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "wifi-rescue") {
+        std::string mode;
+        iss >> mode;
+        bool deep = (mode != "soft");
+        auto rep = hal_->rescue_wifi(deep);
+        std::ostringstream oss;
+        oss << (rep.ok ? "OK " : "ERR ") << rep.summary << "\n";
+        for (const auto& s : rep.steps) oss << "  - " << s << "\n";
+        return oss.str();
+    }
+    if (verb == "wifi-harden") {
+        std::string mode;
+        iss >> mode;
+        bool enable = (mode != "off" && mode != "0" && mode != "false");
+        bool ok = hal_->harden_wifi_power_management(enable);
+        return ok
+            ? (enable ? "OK hardened Wi-Fi power management (PnPCapabilities=0x18 + WlanSvc auto-restart)\n"
+                      : "OK restored original Wi-Fi power management settings\n")
+            : "ERR failed to update Wi-Fi power management registry (requires Admin / LocalSystem)\n";
+    }
+    if (verb == "hotspot-start-hex") {
+        std::string ssid_h, pass_h;
+        iss >> ssid_h >> pass_h;
+        bool ok = hal_->set_wifi_hotspot(true, ipc_hex_decode(ssid_h), ipc_hex_decode(pass_h));
+        return ok ? "OK hotspot started\n" : "ERR failed to start hotspot\n";
+    }
+    if (verb == "hotspot-stop") {
+        bool ok = hal_->set_wifi_hotspot(false, "", "");
+        return ok ? "OK hotspot stopped\n" : "ERR failed to stop hotspot\n";
+    }
+
+    // ---- Adapter Control, Security PIN, WoL, Captive Portal & Nuclear Reset ----
+    if (verb == "adapter-enable" || verb == "adapter-disable") {
+        std::string name;
+        std::getline(iss, name);
+        while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+        bool ok = hal_->set_adapter_enabled(name, verb == "adapter-enable");
+        return ok ? ("OK adapter '" + name + "' " + (verb == "adapter-enable" ? "enabled" : "disabled") + "\n")
+                  : ("ERR failed to toggle adapter '" + name + "'\n");
+    }
+    if (verb == "dhcp-renew") {
+        uint32_t if_idx = 0;
+        iss >> if_idx;
+        return hal_->renew_dhcp(if_idx, false) ? "OK DHCP lease renewed\n" : "ERR DHCP renew failed\n";
+    }
+    if (verb == "dns-set") {
+        std::string adapter, csv;
+        iss >> adapter >> csv;
+        std::vector<uint32_t> ips;
+        if (!csv.empty() && csv != "auto" && csv != "dhcp") {
+            std::stringstream ss(csv);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                uint32_t ip = 0;
+                if (parse_ipv4(item, ip)) ips.push_back(ip);
+            }
+        }
+        bool ok = hal_->configure_dns_servers(adapter, ips);
+        return ok ? "OK DNS updated\n" : "ERR failed to configure DNS\n";
+    }
+    if (verb == "net-reset") {
+        dns_.flush_cache();
+        return hal_->network_nuclear_reset();
+    }
+    if (verb == "wol") {
+        std::string target;
+        iss >> target;
+        if (target.empty()) return "ERR usage: wol <peer_name | mac_address>\n";
+        starnet_mac_t mac{};
+        std::string resolved_mac = target;
+        if (!parse_mac(target, mac)) {
+            auto found = discovery_.lookup_known_mac(target);
+            if (!found.has_value() || !parse_mac(*found, mac)) {
+                return "ERR unknown peer or invalid MAC address: " + target + "\n";
+            }
+            resolved_mac = *found;
+        }
+        bool ok = hal_->send_wake_on_lan(mac);
+        return ok ? ("OK sent Wake-on-LAN magic packet to " + resolved_mac + "\n")
+                  : ("ERR failed to send Wake-on-LAN packet\n");
+    }
+    if (verb == "pin-set") {
+        std::string pin;
+        iss >> pin;
+        file_share_.set_pairing_pin(pin);
+        cfg_.pairing_pin = pin;
+        return "OK LAN pairing PIN updated\n";
+    }
+    if (verb == "pin-clear") {
+        file_share_.set_pairing_pin("");
+        cfg_.pairing_pin.clear();
+        return "OK LAN pairing PIN cleared (open LAN mode)\n";
+    }
+    if (verb == "captive-check") {
+        auto url = hal_->check_captive_portal();
+        if (url.has_value()) {
+            return "PORTAL " + *url + "\n";
+        }
+        return "OK no captive portal detected\n";
     }
     return "ERR unknown command: " + verb + "\n";
 }
@@ -316,6 +666,7 @@ constexpr const wchar_t* kServiceDisplay = L"StarNet Automatic Networking & Devi
 
 SERVICE_STATUS_HANDLE g_svc_status_handle = nullptr;
 HANDLE g_svc_stop_event = nullptr;
+ServiceHost* g_active_host = nullptr;
 Config g_svc_config;
 
 std::wstring to_wide(const std::string& s) {
@@ -332,27 +683,41 @@ void report_svc_status(DWORD state, DWORD win32_exit = NO_ERROR, DWORD wait_hint
     SERVICE_STATUS st{};
     st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     st.dwCurrentState = state;
-    st.dwControlsAccepted = (state == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
+    st.dwControlsAccepted = (state == SERVICE_RUNNING)
+        ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT)
+        : 0;
     st.dwWin32ExitCode = win32_exit;
     st.dwWaitHint = wait_hint;
     SetServiceStatus(g_svc_status_handle, &st);
 }
 
-void WINAPI svc_ctrl_handler(DWORD ctrl) {
+DWORD WINAPI svc_ctrl_handler_ex(DWORD ctrl, DWORD event_type, LPVOID /*event_data*/, LPVOID /*ctx*/) {
     if (ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN) {
         report_svc_status(SERVICE_STOP_PENDING, NO_ERROR, 3000);
         if (g_svc_stop_event) SetEvent(g_svc_stop_event);
+        return NO_ERROR;
     }
+    if (ctrl == SERVICE_CONTROL_POWEREVENT) {
+        if (event_type == PBT_APMRESUMEAUTOMATIC || event_type == PBT_APMRESUMESUSPEND) {
+            if (g_active_host) g_active_host->on_system_resume();
+        }
+        return NO_ERROR;
+    }
+    if (ctrl == SERVICE_CONTROL_INTERROGATE) {
+        return NO_ERROR;
+    }
+    return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
 void WINAPI svc_main(DWORD /*argc*/, LPWSTR* /*argv*/) {
-    g_svc_status_handle = RegisterServiceCtrlHandlerW(kServiceName, svc_ctrl_handler);
+    g_svc_status_handle = RegisterServiceCtrlHandlerExW(kServiceName, svc_ctrl_handler_ex, nullptr);
     if (!g_svc_status_handle) return;
 
     report_svc_status(SERVICE_START_PENDING, NO_ERROR, 5000);
     g_svc_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
     ServiceHost host;
+    g_active_host = &host;
     host.start(g_svc_config);
     report_svc_status(SERVICE_RUNNING);
 
@@ -362,6 +727,7 @@ void WINAPI svc_main(DWORD /*argc*/, LPWSTR* /*argv*/) {
         g_svc_stop_event = nullptr;
     }
 
+    g_active_host = nullptr;
     host.stop();
     report_svc_status(SERVICE_STOPPED);
 }
@@ -391,7 +757,7 @@ bool ServiceHost::install_windows_service(const std::string& exe_path, const std
     bool ok = (svc != nullptr);
     if (svc) {
         SERVICE_DESCRIPTIONW desc{};
-        wchar_t text[] = L"Drop-in Windows networking, automatic ICS/NAT/DHCP/DNS, zero-config file and peripheral sharing stack.";
+        wchar_t text[] = L"Drop-in Windows networking, automatic ICS/NAT/DHCP/DNS, Unbreakable Wi-Fi rescue, and zero-config file/peripheral sharing stack.";
         desc.lpDescription = text;
         ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
         CloseServiceHandle(svc);

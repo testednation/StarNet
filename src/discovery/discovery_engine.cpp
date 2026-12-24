@@ -115,12 +115,14 @@ void DiscoveryEngine::configure(const DiscoveryConfig& cfg) {
 
 void DiscoveryEngine::update_advertisement(uint32_t ipv4, uint32_t capabilities,
                                            const std::vector<std::string>& shares,
-                                           const std::vector<std::string>& devices) {
+                                           const std::vector<std::string>& devices,
+                                           const std::string& mac) {
     std::lock_guard<std::mutex> lk(mu_);
     cfg_.advertise_ipv4 = ipv4;
     cfg_.capabilities = capabilities;
     cfg_.shares = shares;
     cfg_.devices = devices;
+    if (!mac.empty()) cfg_.advertise_mac = mac;
 }
 
 void DiscoveryEngine::set_peer_callback(PeerCallback cb) {
@@ -134,8 +136,11 @@ std::string DiscoveryEngine::serialize_beacon(const PeerInfo& info) {
         << "id=" << info.node_id << "\n"
         << "name=" << info.node_name << "\n"
         << "domain=" << info.domain << "\n"
-        << "ip=" << format_ipv4(info.ipv4) << "\n"
-        << "caps=" << info.capabilities << "\n"
+        << "ip=" << format_ipv4(info.ipv4) << "\n";
+    if (!info.mac.empty()) {
+        oss << "mac=" << info.mac << "\n";
+    }
+    oss << "caps=" << info.capabilities << "\n"
         << "fs_port=" << info.file_share_port << "\n"
         << "periph_port=" << info.peripheral_port << "\n"
         << "print_port=" << info.raw_print_port << "\n"
@@ -166,6 +171,7 @@ std::optional<PeerInfo> DiscoveryEngine::parse_beacon(const std::string& payload
             if (k == "id") info.node_id = v;
             else if (k == "name") info.node_name = v;
             else if (k == "domain") info.domain = v;
+            else if (k == "mac") info.mac = v;
             else if (k == "ip") {
                 uint32_t advertised = 0;
                 if (parse_ipv4(v, advertised) && advertised != 0 && info.ipv4 == 0) {
@@ -216,6 +222,11 @@ bool DiscoveryEngine::ingest_beacon(const std::string& payload, uint32_t src_ip)
             return false; // Ignore self-beacon
         }
         peers_[parsed->node_id] = *parsed;
+        if (!parsed->mac.empty()) {
+            known_macs_[to_lower(parsed->node_name)] = parsed->mac;
+            known_macs_[to_lower(parsed->node_id)] = parsed->mac;
+            known_macs_[to_lower(parsed->node_name + "." + parsed->domain)] = parsed->mac;
+        }
         cb = on_peer_;
     }
 
@@ -276,6 +287,7 @@ void DiscoveryEngine::send_announce_once() {
         self.node_name = cfg_.node_name;
         self.domain = cfg_.domain;
         self.ipv4 = cfg_.advertise_ipv4;
+        self.mac = cfg_.advertise_mac;
         self.capabilities = cfg_.capabilities;
         self.file_share_port = cfg_.file_share_port;
         self.peripheral_port = cfg_.peripheral_port;
@@ -415,6 +427,19 @@ std::optional<PeerInfo> DiscoveryEngine::find_peer(const std::string& name_or_id
         if (to_lower(id) == target || to_lower(p.node_name) == target ||
             to_lower(p.node_name + "." + p.domain) == target) {
             return p;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> DiscoveryEngine::lookup_known_mac(const std::string& name_or_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string target = to_lower(name_or_id);
+    auto it = known_macs_.find(target);
+    if (it != known_macs_.end()) return it->second;
+    for (const auto& [id, p] : peers_) {
+        if (!p.mac.empty() && (to_lower(id) == target || to_lower(p.node_name) == target)) {
+            return p.mac;
         }
     }
     return std::nullopt;

@@ -41,6 +41,7 @@ public:
     std::optional<uint32_t> resolve_local(const std::string& qname) const;
     std::optional<std::string> reverse_lookup(uint32_t ipv4_host) const;
     std::vector<std::pair<std::string, uint32_t>> list_local_records() const;
+    size_t flush_cache();
 
     // Pure wire-format query handler (usable directly in unit tests)
     std::optional<std::vector<uint8_t>> handle_query(const uint8_t* query, size_t len, bool allow_upstream = true);

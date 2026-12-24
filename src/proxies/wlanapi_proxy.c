@@ -3,8 +3,11 @@
  *
  * When installed as wlanapi.dll (with original renamed to wlanapi.starnet_orig.dll
  * or a custom name tracked in StarNet's swap_manifest.ini), this DLL transparently
- * forwards all Native Wi-Fi API calls to the renamed original while providing a safe
- * fallback if the host OS lacks a WLAN subsystem.
+ * forwards all Native Wi-Fi API calls to the renamed original while:
+ *   1. Providing a safe fallback if the host OS lacks a WLAN subsystem.
+ *   2. Bypassing the Windows 11 24H2/25H2 Location Privacy ERROR_ACCESS_DENIED lockout
+ *      on WlanGetAvailableNetworkList by transparently falling back to StarNetService
+ *      (LocalSystem) over \\.\pipe\StarNetControl!
  */
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -28,10 +31,45 @@ typedef struct _SN_WLAN_INTERFACE_INFO_LIST_EMPTY {
     DWORD dwIndex;
 } SN_WLAN_INTERFACE_INFO_LIST_EMPTY;
 
+typedef struct _SN_DOT11_SSID {
+    ULONG uSSIDLength;
+    UCHAR ucSSID[32];
+} SN_DOT11_SSID;
+
+typedef struct _SN_WLAN_AVAILABLE_NETWORK {
+    WCHAR strProfileName[256];
+    SN_DOT11_SSID dot11Ssid;
+    DWORD dot11BssType;
+    ULONG uNumberOfBssids;
+    BOOL bNetworkConnectable;
+    DWORD wlanNotConnectableReason;
+    ULONG uNumberOfPhyTypes;
+    DWORD dot11PhyTypes[8];
+    BOOL bMorePhyTypes;
+    ULONG wlanSignalQuality;
+    BOOL bSecurityEnabled;
+    DWORD dot11DefaultAuthAlgorithm;
+    DWORD dot11DefaultCipherAlgorithm;
+    DWORD dwFlags;
+    DWORD dwReserved;
+} SN_WLAN_AVAILABLE_NETWORK;
+
+typedef struct _SN_WLAN_AVAILABLE_NETWORK_LIST {
+    DWORD dwNumberOfItems;
+    DWORD dwIndex;
+    SN_WLAN_AVAILABLE_NETWORK Network[1];
+} SN_WLAN_AVAILABLE_NETWORK_LIST;
+
+typedef struct _SN_OWNED_ALLOC {
+    void* ptr;
+    struct _SN_OWNED_ALLOC* next;
+} SN_OWNED_ALLOC;
+
 static HMODULE g_self_module = NULL;
 static HMODULE g_orig_module = NULL;
 static LONG g_init_done = 0;
 static CRITICAL_SECTION g_lock;
+static SN_OWNED_ALLOC* g_owned_mem = NULL;
 
 static int paths_equal_ci(const wchar_t* a, const wchar_t* b) {
     if (!a || !b) return 0;
@@ -60,6 +98,156 @@ static void wide_cat(wchar_t* dst, size_t dst_cap, const wchar_t* src) {
         ++i;
     }
     if (len < dst_cap) dst[len + i] = L'\0';
+}
+
+static void track_owned_mem(void* ptr) {
+    if (!ptr) return;
+    SN_OWNED_ALLOC* node = (SN_OWNED_ALLOC*)HeapAlloc(GetProcessHeap(), 0, sizeof(SN_OWNED_ALLOC));
+    if (!node) return;
+    node->ptr = ptr;
+    EnterCriticalSection(&g_lock);
+    node->next = g_owned_mem;
+    g_owned_mem = node;
+    LeaveCriticalSection(&g_lock);
+}
+
+static int free_if_owned(void* ptr) {
+    if (!ptr) return 0;
+    int found = 0;
+    EnterCriticalSection(&g_lock);
+    SN_OWNED_ALLOC** cur = &g_owned_mem;
+    while (*cur) {
+        if ((*cur)->ptr == ptr) {
+            SN_OWNED_ALLOC* del = *cur;
+            *cur = del->next;
+            HeapFree(GetProcessHeap(), 0, del);
+            found = 1;
+            break;
+        }
+        cur = &(*cur)->next;
+    }
+    LeaveCriticalSection(&g_lock);
+    if (found) HeapFree(GetProcessHeap(), 0, ptr);
+    return found;
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static DWORD auth_str_to_dot11(const char* s) {
+    if (!s) return 1;
+    if (strcmp(s, "OPEN") == 0) return 1;
+    if (strcmp(s, "WPA-PSK") == 0) return 4;
+    if (strcmp(s, "WPA2-PSK") == 0) return 7;
+    if (strcmp(s, "WPA3-SAE") == 0) return 9;
+    return 7;
+}
+
+/* Fallback query to StarNetService (LocalSystem) to bypass Win11 24H2 Location lockout */
+static DWORD query_starnet_service_wifi_list(PVOID* ppList) {
+    if (!ppList) return ERROR_INVALID_PARAMETER;
+    HANDLE pipe = CreateFileW(L"\\\\.\\pipe\\StarNetControl", GENERIC_READ | GENERIC_WRITE,
+                              0, NULL, OPEN_EXISTING, 0, NULL);
+    if (pipe == INVALID_HANDLE_VALUE) return ERROR_ACCESS_DENIED;
+
+    const char* req = "wifi-scan-raw\n";
+    DWORD written = 0;
+    if (!WriteFile(pipe, req, (DWORD)strlen(req), &written, NULL)) {
+        CloseHandle(pipe);
+        return ERROR_ACCESS_DENIED;
+    }
+
+    char buf[16384];
+    DWORD total = 0;
+    while (total + 1 < sizeof(buf)) {
+        DWORD rd = 0;
+        if (!ReadFile(pipe, buf + total, (DWORD)(sizeof(buf) - 1 - total), &rd, NULL) || rd == 0) break;
+        total += rd;
+    }
+    CloseHandle(pipe);
+    buf[total] = '\0';
+
+    /* Count non-empty lines */
+    DWORD count = 0;
+    char* p = buf;
+    while (*p) {
+        char* nl = strchr(p, '\n');
+        if (nl) {
+            if (nl > p) ++count;
+            p = nl + 1;
+        } else {
+            if (*p) ++count;
+            break;
+        }
+    }
+    if (count > 64) count = 64;
+
+    size_t alloc_sz = sizeof(SN_WLAN_AVAILABLE_NETWORK_LIST) +
+                      (count > 1 ? (size_t)(count - 1) * sizeof(SN_WLAN_AVAILABLE_NETWORK) : 0);
+    SN_WLAN_AVAILABLE_NETWORK_LIST* list =
+        (SN_WLAN_AVAILABLE_NETWORK_LIST*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, alloc_sz);
+    if (!list) return ERROR_NOT_ENOUGH_MEMORY;
+
+    DWORD idx = 0;
+    p = buf;
+    while (*p && idx < count) {
+        char* nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        size_t len = strlen(p);
+        while (len > 0 && p[len - 1] == '\r') p[--len] = '\0';
+        if (len > 0) {
+            /* Format: ssid_hex|sig|auth|cipher|secured|connected|has_profile|... */
+            char* f[8];
+            int nf = 0;
+            char* cur = p;
+            while (nf < 8) {
+                f[nf++] = cur;
+                char* bar = strchr(cur, '|');
+                if (!bar) break;
+                *bar = '\0';
+                cur = bar + 1;
+            }
+            if (nf >= 7) {
+                SN_WLAN_AVAILABLE_NETWORK* n = &list->Network[idx];
+                size_t hex_len = strlen(f[0]);
+                ULONG slen = 0;
+                for (size_t k = 0; k + 1 < hex_len && slen < 32; k += 2) {
+                    int hi = hex_nibble(f[0][k]);
+                    int lo = hex_nibble(f[0][k + 1]);
+                    if (hi < 0 || lo < 0) break;
+                    n->dot11Ssid.ucSSID[slen++] = (UCHAR)((hi << 4) | lo);
+                }
+                n->dot11Ssid.uSSIDLength = slen;
+                n->dot11BssType = 1;
+                n->uNumberOfBssids = 1;
+                n->bNetworkConnectable = TRUE;
+                n->wlanSignalQuality = (ULONG)atoi(f[1]);
+                n->dot11DefaultAuthAlgorithm = auth_str_to_dot11(f[2]);
+                n->dot11DefaultCipherAlgorithm = (atoi(f[4]) != 0) ? 4 : 0;
+                n->bSecurityEnabled = (atoi(f[4]) != 0) ? TRUE : FALSE;
+                n->dwFlags = (atoi(f[5]) != 0 ? 1u : 0u) | (atoi(f[6]) != 0 ? 2u : 0u);
+                if (atoi(f[6]) != 0 && slen > 0) {
+                    char tmp_ssid[33];
+                    memcpy(tmp_ssid, n->dot11Ssid.ucSSID, slen);
+                    tmp_ssid[slen] = '\0';
+                    MultiByteToWideChar(CP_UTF8, 0, tmp_ssid, -1, n->strProfileName, 256);
+                }
+                ++idx;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    list->dwNumberOfItems = idx;
+    list->dwIndex = 0;
+    track_owned_mem(list);
+    *ppList = list;
+    return ERROR_SUCCESS;
 }
 
 /* Look up custom renamed original path in %ProgramData%\StarNet\swaps\swap_manifest.ini */
@@ -123,14 +311,12 @@ static HMODULE get_orig_wlanapi(void) {
             GetModuleFileNameW(g_self_module, self_path, MAX_PATH);
         }
 
-        /* 1. Optional environment override */
         wchar_t cand[MAX_PATH];
         DWORD env_len = GetEnvironmentVariableW(L"STARNET_WLANAPI_ORIG", cand, MAX_PATH);
         if (env_len > 0 && env_len < MAX_PATH && !paths_equal_ci(cand, self_path)) {
             g_orig_module = LoadLibraryW(cand);
         }
 
-        /* 2. Custom renamed path from StarNet swap_manifest.ini */
         if (!g_orig_module && self_path[0] != L'\0') {
             if (lookup_manifest_renamed_orig(self_path, cand, MAX_PATH) &&
                 !paths_equal_ci(cand, self_path)) {
@@ -138,7 +324,6 @@ static HMODULE get_orig_wlanapi(void) {
             }
         }
 
-        /* 3. Default sibling wlanapi.starnet_orig.dll next to this DLL */
         if (!g_orig_module && self_path[0] != L'\0') {
             wide_copy(cand, MAX_PATH, self_path);
             wchar_t* slash = wcsrchr(cand, L'\\');
@@ -151,7 +336,6 @@ static HMODULE get_orig_wlanapi(void) {
             }
         }
 
-        /* 4. App-local fallback to System32\wlanapi.dll (guarded against self-recursion) */
         if (!g_orig_module) {
             UINT sys_len = GetSystemDirectoryW(cand, MAX_PATH);
             if (sys_len > 0 && sys_len < MAX_PATH - 16) {
@@ -186,7 +370,7 @@ static FARPROC resolve_orig(const char* proc_name) {
     }
 
 SN_EXPORT DWORD WINAPI StarNetWlanProxyVersion(void) {
-    return 0x00010300u; /* 1.3.0 */
+    return 0x00010400u; /* 1.4.0 */
 }
 
 SN_EXPORT DWORD WINAPI WlanOpenHandle(DWORD dwClientVersion, PVOID pReserved,
@@ -224,11 +408,14 @@ SN_EXPORT PVOID WINAPI WlanAllocateMemory(DWORD dwMemorySize) {
         memcpy(&fn, &fp, sizeof(fn));
         return fn(dwMemorySize);
     }
-    return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dwMemorySize);
+    void* p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dwMemorySize);
+    track_owned_mem(p);
+    return p;
 }
 
 SN_EXPORT VOID WINAPI WlanFreeMemory(PVOID pMemory) {
     if (!pMemory) return;
+    if (free_if_owned(pMemory)) return;
     typedef VOID (WINAPI *FnType)(PVOID);
     FARPROC fp = resolve_orig("WlanFreeMemory");
     if (fp) {
@@ -247,6 +434,7 @@ SN_EXPORT DWORD WINAPI WlanEnumInterfaces(HANDLE hClientHandle, PVOID pReserved,
             (SN_WLAN_INTERFACE_INFO_LIST_EMPTY*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                                           sizeof(SN_WLAN_INTERFACE_INFO_LIST_EMPTY));
         if (!list) return ERROR_NOT_ENOUGH_MEMORY;
+        track_owned_mem(list);
         *ppInterfaceList = list;
         return ERROR_SUCCESS;
     }
@@ -260,9 +448,25 @@ SN_EXPORT DWORD WINAPI WlanEnumInterfaces(HANDLE hClientHandle, PVOID pReserved,
     return ERROR_SERVICE_NOT_ACTIVE;
 }
 
+/* Win11 24H2/25H2 resilient WlanGetAvailableNetworkList: falls back to StarNetService on ERROR_ACCESS_DENIED */
+SN_EXPORT DWORD WINAPI WlanGetAvailableNetworkList(HANDLE hClientHandle, const GUID* pInterfaceGuid,
+                                                   DWORD dwFlags, PVOID pReserved, PVOID* ppAvailableNetworkList) {
+    typedef DWORD (WINAPI *FnType)(HANDLE, const GUID*, DWORD, PVOID, PVOID*);
+    FARPROC fp = resolve_orig("WlanGetAvailableNetworkList");
+    if (fp) {
+        FnType fn = NULL;
+        memcpy(&fn, &fp, sizeof(fn));
+        DWORD rc = fn(hClientHandle, pInterfaceGuid, dwFlags, pReserved, ppAvailableNetworkList);
+        if (rc == ERROR_ACCESS_DENIED) {
+            DWORD fallback = query_starnet_service_wifi_list(ppAvailableNetworkList);
+            if (fallback == ERROR_SUCCESS) return ERROR_SUCCESS;
+        }
+        return rc;
+    }
+    return query_starnet_service_wifi_list(ppAvailableNetworkList);
+}
+
 /* Standard Native Wi-Fi API transparent forwarders */
-FORWARD_RET(DWORD, ERROR_SERVICE_NOT_ACTIVE, WlanGetAvailableNetworkList,
-            (HANDLE a, const GUID* b, DWORD c, PVOID d, PVOID* e), (a, b, c, d, e))
 FORWARD_RET(DWORD, ERROR_SERVICE_NOT_ACTIVE, WlanGetAvailableNetworkList2,
             (HANDLE a, const GUID* b, DWORD c, PVOID d, PVOID* e), (a, b, c, d, e))
 FORWARD_RET(DWORD, ERROR_SERVICE_NOT_ACTIVE, WlanGetNetworkBssList,

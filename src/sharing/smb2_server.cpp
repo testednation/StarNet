@@ -68,22 +68,78 @@ void wr_le64(uint8_t* p, uint64_t v) {
 }
 
 std::string utf16le_to_ascii(const uint8_t* data, size_t byte_len) {
+    // Full RFC 3629 UTF-16LE -> UTF-8 decoder (preserves international & emoji filenames!)
     std::string out;
     out.reserve(byte_len / 2);
     for (size_t i = 0; i + 1 < byte_len; i += 2) {
-        uint16_t ch = rd_le16(data + i);
-        if (ch == 0) break;
-        out.push_back(ch < 128 ? static_cast<char>(ch) : '?');
+        uint32_t cp = rd_le16(data + i);
+        if (cp == 0) break;
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 3 < byte_len) {
+            uint32_t low = rd_le16(data + i + 2);
+            if (low >= 0xDC00u && low <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                i += 2;
+            }
+        }
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
     }
     return out;
 }
 
 std::vector<uint8_t> ascii_to_utf16le(const std::string& s) {
+    // Full RFC 3629 UTF-8 -> UTF-16LE encoder (with surrogate pair support)
     std::vector<uint8_t> out;
     out.reserve(s.size() * 2);
-    for (unsigned char c : s) {
-        out.push_back(c);
-        out.push_back(0);
+    size_t i = 0;
+    while (i < s.size()) {
+        uint8_t c = static_cast<uint8_t>(s[i]);
+        uint32_t cp = 0xFFFDu;
+        if (c < 0x80u) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            cp = ((c & 0x0Fu) << 12) |
+                 ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            cp = ((c & 0x07u) << 18) |
+                 ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            i += 1;
+        }
+        if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<uint8_t>(cp & 0xFFu));
+            out.push_back(static_cast<uint8_t>((cp >> 8) & 0xFFu));
+        } else {
+            cp -= 0x10000u;
+            uint16_t hi = static_cast<uint16_t>(0xD800u + (cp >> 10));
+            uint16_t lo = static_cast<uint16_t>(0xDC00u + (cp & 0x3FFu));
+            out.push_back(static_cast<uint8_t>(hi & 0xFFu));
+            out.push_back(static_cast<uint8_t>((hi >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>(lo & 0xFFu));
+            out.push_back(static_cast<uint8_t>((lo >> 8) & 0xFFu));
+        }
     }
     return out;
 }

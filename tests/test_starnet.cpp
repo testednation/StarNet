@@ -11,11 +11,13 @@
 #include "starnet/netstack_shim.h"
 #include "starnet/peripheral_engine.hpp"
 #include "starnet/port_forwarder.hpp"
+#include "starnet/qr_code.hpp"
 #include "starnet/service_host.hpp"
 #include "starnet/smb2_server.hpp"
 #include "starnet/socket_util.hpp"
 #include "starnet/windows_net_protocols.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -116,9 +118,16 @@ uint32_t read_be32(const uint8_t* p) {
 class MockNetHal : public starnet::INetHal {
 public:
     std::vector<starnet::NetworkInterface> mock_ifaces;
+    std::vector<starnet::WifiNetwork> mock_wifi;
+    std::vector<starnet::WifiAdapterDiag> mock_diags;
+    std::vector<uint16_t> last_fw_tcp;
+    std::vector<uint16_t> last_fw_udp;
     bool ip_forwarding_enabled = false;
     bool nat_configured = false;
     bool legacy_ics_disabled = false;
+    bool rescue_called = false;
+    bool harden_state = false;
+    std::string last_connected_ssid;
     std::vector<std::pair<uint32_t, uint32_t>> assigned_ips;
 
     std::vector<starnet::NetworkInterface> list_interfaces() override { return mock_ifaces; }
@@ -138,13 +147,35 @@ public:
         nat_configured = false;
         return true;
     }
-    bool ensure_firewall_rules(const std::vector<uint16_t>&, const std::vector<uint16_t>&) override {
+    bool ensure_firewall_rules(const std::vector<uint16_t>& tcp, const std::vector<uint16_t>& udp) override {
+        last_fw_tcp = tcp;
+        last_fw_udp = udp;
         return true;
     }
     bool disable_legacy_windows_ics() override {
         legacy_ics_disabled = true;
         return true;
     }
+    bool trigger_wifi_scan() override { return true; }
+    std::vector<starnet::WifiNetwork> scan_wifi() override { return mock_wifi; }
+    starnet::WifiConnectResult connect_wifi(const std::string& ssid, const std::string&, const std::string&, bool) override {
+        last_connected_ssid = ssid;
+        return {true, 0, "Connected to " + ssid};
+    }
+    bool disconnect_wifi(const std::string&) override { return true; }
+    std::vector<starnet::WifiProfileInfo> list_wifi_profiles(bool include_keys) override {
+        return {{"HomeWiFi", "HomeWiFi", "WPA2PSK", include_keys ? "SuperSecret99" : "", true}};
+    }
+    std::vector<starnet::WifiAdapterDiag> diagnose_wifi() override { return mock_diags; }
+    starnet::WifiRescueReport rescue_wifi(bool) override {
+        rescue_called = true;
+        return {true, true, true, true, true, 1, "Wi-Fi revived (1 active adapter(s) ready)", {"Restarted WlanSvc"}};
+    }
+    bool harden_wifi_power_management(bool enable) override {
+        harden_state = enable;
+        return true;
+    }
+    bool flush_dns_cache() override { return true; }
     bool start_interface_watcher(std::function<void()> cb) override {
         watcher_cb = std::move(cb);
         return true;
@@ -839,6 +870,250 @@ void test_dll_swap_manager_and_sha256() {
     fs::remove_all(root, ec);
 }
 
+void test_qr_code_and_wlan_xml_builder() {
+    // 1. Standard Wi-Fi QR payload escaping & ISO/IEC 18004 QR matrix validation
+    std::string payload = starnet::QrCode::format_wifi_payload("Cafe;Guest:Net", "P@ss\\word;1", "WPA2-PSK", false);
+    EXPECT_EQ(payload, std::string("WIFI:T:WPA;S:Cafe\\;Guest\\:Net;P:P@ss\\\\word\\;1;;"));
+
+    auto qr = starnet::QrCode::encode_text(payload);
+    EXPECT_TRUE(!qr.empty());
+    EXPECT_TRUE(qr.version >= 1 && qr.version <= 10);
+    EXPECT_EQ(qr.size, 17 + 4 * qr.version);
+    // Verify top-left 7x7 finder pattern dark center (3,3) and border (0,0)
+    EXPECT_TRUE(qr.get(0, 0));
+    EXPECT_TRUE(qr.get(3, 3));
+    EXPECT_TRUE(!qr.get(1, 1));
+    std::string term = starnet::QrCode::render_unicode_terminal(qr, 2);
+    EXPECT_TRUE(term.size() > 100);
+
+    // 2. WLANProfile XML builder (WPA2-PSK, WPA3-SAE, Open, Hidden)
+    std::string xml_wpa2 = starnet::build_wlan_profile_xml("Home&Lab", "My<Pass>", "WPA2-PSK", true);
+    EXPECT_TRUE(xml_wpa2.find("<name>Home&amp;Lab</name>") != std::string::npos);
+    EXPECT_TRUE(xml_wpa2.find("<keyMaterial>My&lt;Pass&gt;</keyMaterial>") != std::string::npos);
+    EXPECT_TRUE(xml_wpa2.find("<nonBroadcast>true</nonBroadcast>") != std::string::npos);
+    EXPECT_TRUE(xml_wpa2.find("<authentication>WPA2PSK</authentication>") != std::string::npos);
+
+    std::string xml_wpa3 = starnet::build_wlan_profile_xml("Fast6E", "SecretPass123", "WPA3-SAE", false);
+    EXPECT_TRUE(xml_wpa3.find("<authentication>WPA3SAE</authentication>") != std::string::npos);
+
+    std::string xml_open = starnet::build_wlan_profile_xml("PublicWifi", "", "OPEN", false);
+    EXPECT_TRUE(xml_open.find("<authentication>open</authentication>") != std::string::npos);
+    EXPECT_TRUE(xml_open.find("<sharedKey>") == std::string::npos);
+
+    // 3. IPC hex round-trip with spaces and symbols
+    std::string weird = "My Wi-Fi | 5GHz (Guest)";
+    EXPECT_EQ(starnet::ipc_hex_decode(starnet::ipc_hex_encode(weird)), weird);
+}
+
+void test_ics_subnet_collision_and_firewall_ports() {
+    starnet::Config cfg = starnet::Config::load_default();
+    starnet::NetworkInterface wan;
+    wan.if_index = 1;
+    wan.friendly_name = "Wi-Fi";
+    wan.kind = STARNET_ADAPTER_WIFI;
+    wan.oper_up = true;
+    wan.has_default_gateway = true;
+    wan.ipv4_addr = starnet_ipv4_make(192, 168, 137, 42); // Collides with default 192.168.137.0/24!
+    wan.ipv4_mask = starnet_prefix_to_mask(24);
+    wan.ipv4_gateway = starnet_ipv4_make(192, 168, 137, 1);
+
+    starnet::NetworkInterface lan;
+    lan.if_index = 2;
+    lan.friendly_name = "Ethernet";
+    lan.kind = STARNET_ADAPTER_ETHERNET;
+    lan.oper_up = true;
+    lan.has_default_gateway = false;
+
+    auto topo = starnet::NatIcsEngine::plan_topology({wan, lan}, cfg);
+    EXPECT_TRUE(topo.wan.has_value());
+    EXPECT_EQ(topo.gateway_ip, starnet_ipv4_make(192, 168, 138, 1)); // Auto-shifted!
+
+    // Verify all configured TCP/UDP firewall ports (including SMB2, proxy, NBNS/LLMNR/WSD/SSDP)
+    auto mock = std::make_unique<MockNetHal>();
+    auto* raw_mock = mock.get();
+    raw_mock->mock_ifaces = {wan, lan};
+    starnet::DhcpServer dhcp;
+    starnet::DnsForwarder dns;
+    starnet::NatIcsEngine ics(*raw_mock, dhcp, dns);
+    cfg.dhcp_port = 0;
+    cfg.dns_port = 0;
+    cfg.enable_dns = false;
+    ics.reconcile();
+    bool has_smb2 = std::find(raw_mock->last_fw_tcp.begin(), raw_mock->last_fw_tcp.end(), cfg.smb2_port) != raw_mock->last_fw_tcp.end();
+    bool has_proxy = std::find(raw_mock->last_fw_tcp.begin(), raw_mock->last_fw_tcp.end(), cfg.gateway_proxy_port) != raw_mock->last_fw_tcp.end();
+    bool has_nbns = std::find(raw_mock->last_fw_udp.begin(), raw_mock->last_fw_udp.end(), cfg.nbns_port) != raw_mock->last_fw_udp.end();
+    EXPECT_TRUE(has_smb2);
+    EXPECT_TRUE(has_proxy);
+    EXPECT_TRUE(has_nbns);
+    ics.stop();
+}
+
+void test_streaming_transfer_pin_image_clip_and_speedtest() {
+    fs::path root = fs::temp_directory_path() / "starnet_v14_share_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "shared", ec);
+
+    starnet::FileShareEngine fs_eng;
+    fs_eng.set_pairing_pin("482910");
+    EXPECT_TRUE(fs_eng.start(0, {{"Public", (root / "shared").string(), false}}));
+    uint16_t port = fs_eng.bound_port();
+    EXPECT_TRUE(port > 0);
+
+    // 1. Unauthenticated PUT rejected with 401 when PIN is set
+    int status = 0;
+    EXPECT_TRUE(!starnet::FileShareClient::http_put("127.0.0.1", port, "/Public/test.bin", "hello", status, "wrong"));
+    EXPECT_EQ(status, 401);
+
+    // 2. Streaming file upload & download with valid PIN
+    fs::path src_file = root / "upload_src.bin";
+    fs::path dst_file = root / "download_dst.bin";
+    std::string payload(256 * 1024, 'Z'); // 256 KB multi-chunk stream
+    for (size_t i = 0; i < payload.size(); i += 1021) payload[i] = static_cast<char>('A' + (i % 26));
+    {
+        std::ofstream f(src_file, std::ios::binary | std::ios::trunc);
+        f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+    uint64_t last_done = 0;
+    EXPECT_TRUE(starnet::FileShareClient::http_put_file(
+        "127.0.0.1", port, "/Public/streamed.bin", src_file.string(), status,
+        [&](uint64_t done, uint64_t) { last_done = done; }, "482910"));
+    EXPECT_EQ(status, 201);
+    EXPECT_EQ(last_done, static_cast<uint64_t>(payload.size()));
+
+    uint64_t dl_bytes = 0;
+    EXPECT_TRUE(starnet::FileShareClient::http_get_to_file(
+        "127.0.0.1", port, "/Public/streamed.bin", dst_file.string(), status, &dl_bytes, "482910"));
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(dl_bytes, static_cast<uint64_t>(payload.size()));
+
+    // 3. Image clipboard sync round-trip
+    std::string fake_png = "\x89PNG\r\n\x1a\nSTARNET_IMG_DATA";
+    EXPECT_TRUE(starnet::FileShareClient::http_put("127.0.0.1", port, "/__starnet/clipboard_image", fake_png, status, "482910"));
+    auto got_img = starnet::FileShareClient::http_get("127.0.0.1", port, "/__starnet/clipboard_image", status, "482910");
+    EXPECT_TRUE(got_img.has_value());
+    EXPECT_EQ(*got_img, fake_png);
+
+    // 4. Built-in LAN Speedtest
+    auto sp = starnet::FileShareClient::run_speedtest("127.0.0.1", port, 1, "482910");
+    EXPECT_TRUE(sp.ok);
+    EXPECT_TRUE(sp.download_mbps > 0.0);
+    EXPECT_TRUE(sp.upload_mbps > 0.0);
+
+    fs_eng.stop();
+    fs::remove_all(root, ec);
+}
+
+void test_v14_wifi_ipc_wol_and_swap_repair() {
+    // 1. ServiceHost Unbreakable Wi-Fi IPC commands + WoL + DNS flush + PIN
+    auto mock = std::make_unique<MockNetHal>();
+    auto* raw_mock = mock.get();
+    starnet::WifiNetwork wn;
+    wn.ssid = "Office 5G";
+    wn.signal_quality = 88;
+    wn.secured = true;
+    wn.connected = true;
+    wn.has_profile = true;
+    wn.auth = "WPA2-PSK";
+    wn.cipher = "AES";
+    wn.band = "5GHz";
+    wn.channel = 36;
+    wn.bssid = "aa:bb:cc:dd:ee:01";
+    raw_mock->mock_wifi.push_back(wn);
+
+    starnet::WifiAdapterDiag diag;
+    diag.description = "Intel(R) Wi-Fi 6E AX211";
+    diag.wlansvc_running = false;
+    diag.pnp_problem_code = 10;
+    diag.diagnosis = "Win11 driver crash (Code 10)";
+    raw_mock->mock_diags.push_back(diag);
+
+    starnet::ServiceHost host(std::move(mock));
+    starnet::Config cfg = starnet::Config::load_default();
+    cfg.auto_ics = false;
+    cfg.enable_dns = false;
+    cfg.enable_discovery = false;
+    cfg.enable_file_sharing = false;
+    cfg.enable_smb2 = false;
+    cfg.enable_gateway_proxy = false;
+    cfg.enable_win_protocols = false;
+    cfg.enable_peripheral_sharing = false;
+    cfg.ipc_endpoint.clear();
+    EXPECT_TRUE(host.start(cfg));
+
+    std::string scan_raw = host.handle_control_command("wifi-scan-raw active");
+    EXPECT_TRUE(scan_raw.find(starnet::ipc_hex_encode("Office 5G") + "|88|WPA2-PSK") != std::string::npos);
+
+    std::string conn_resp = host.handle_control_command(
+        "wifi-connect-hex " + starnet::ipc_hex_encode("Cafe Net") + " " + starnet::ipc_hex_encode("pass1234") + " WPA2-PSK 0");
+    EXPECT_TRUE(conn_resp.rfind("OK ", 0) == 0);
+    EXPECT_EQ(raw_mock->last_connected_ssid, std::string("Cafe Net"));
+
+    std::string qr_resp = host.handle_control_command("wifi-qr-hex " + starnet::ipc_hex_encode("HomeWiFi"));
+    EXPECT_TRUE(qr_resp.find("WIFI:T:WPA;S:HomeWiFi;P:SuperSecret99;;") != std::string::npos);
+
+    std::string rescue_resp = host.handle_control_command("wifi-rescue deep");
+    EXPECT_TRUE(rescue_resp.rfind("OK ", 0) == 0);
+    EXPECT_TRUE(raw_mock->rescue_called);
+
+    std::string harden_resp = host.handle_control_command("wifi-harden on");
+    EXPECT_TRUE(harden_resp.rfind("OK ", 0) == 0);
+    EXPECT_TRUE(raw_mock->harden_state);
+
+    std::string flush_resp = host.handle_control_command("flushdns");
+    EXPECT_TRUE(flush_resp.rfind("OK ", 0) == 0);
+
+    // Discovery MAC caching for Wake-on-LAN
+    starnet::PeerInfo peer;
+    peer.node_id = "peer-wol-1";
+    peer.node_name = "MediaPC";
+    peer.mac = "11:22:33:44:55:66";
+    peer.ipv4 = starnet_ipv4_make(192, 168, 137, 88);
+    EXPECT_TRUE(host.discovery().ingest_beacon(starnet::DiscoveryEngine::serialize_beacon(peer), peer.ipv4));
+    auto mac_opt = host.discovery().lookup_known_mac("MediaPC");
+    EXPECT_TRUE(mac_opt.has_value());
+    EXPECT_EQ(*mac_opt, std::string("11:22:33:44:55:66"));
+
+    host.stop();
+
+    // 2. DllSwapManager duplicate guard + Windows Update drift detect & repair
+    fs::path root = fs::temp_directory_path() / "starnet_swap_repair_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "sys", ec);
+    fs::create_directories(root / "state", ec);
+
+    auto write_str = [](const fs::path& p, const std::string& c) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(c.data(), static_cast<std::streamsize>(c.size()));
+    };
+    fs::path target = root / "sys" / "wlanapi.dll";
+    fs::path proxy = root / "proxy.dll";
+    write_str(target, "ORIG-V1");
+    write_str(proxy, "PROXY-V14");
+
+    starnet::DllSwapManager mgr((root / "state").string());
+    EXPECT_TRUE(mgr.apply_swap(target.string(), proxy.string()).ok);
+
+    // Simulate Windows Update overwriting target with new MS binary
+    write_str(target, "NEW-WINDOWS-UPDATE-WLANAPI-V2");
+    auto drift = mgr.verify_and_repair(false);
+    EXPECT_EQ(drift.size(), static_cast<size_t>(1));
+    EXPECT_TRUE(!drift[0].ok);
+
+    auto repaired = mgr.verify_and_repair(true);
+    EXPECT_EQ(repaired.size(), static_cast<size_t>(1));
+    EXPECT_TRUE(repaired[0].ok);
+    EXPECT_TRUE(mgr.verify_and_repair(false)[0].ok);
+
+    // Duplicate guard: refusing to swap a file whose hash already matches proxy
+    fs::path target2 = root / "sys" / "already_proxy.dll";
+    write_str(target2, "PROXY-V14");
+    EXPECT_TRUE(!mgr.apply_swap(target2.string(), proxy.string()).ok);
+
+    fs::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -859,6 +1134,10 @@ int main() {
     test_smb2_server_roundtrip();
     test_hal_parity_and_clipboard();
     test_dll_swap_manager_and_sha256();
+    test_qr_code_and_wlan_xml_builder();
+    test_ics_subnet_collision_and_firewall_ports();
+    test_streaming_transfer_pin_image_clip_and_speedtest();
+    test_v14_wifi_ipc_wol_and_swap_repair();
 
     starnet::SocketRuntime::shutdown();
 

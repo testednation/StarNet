@@ -59,6 +59,7 @@ struct SocketConnRow {
     uint16_t remote_port = 0;
     std::string state;    // "LISTEN", "ESTABLISHED", etc.
     uint32_t pid = 0;
+    std::string process_name;
 };
 
 struct PingResult {
@@ -69,12 +70,65 @@ struct PingResult {
     std::string error;
 };
 
+struct TracerouteHop {
+    int ttl = 0;
+    bool reached = false;
+    uint32_t ip = 0;
+    uint32_t rtt_ms = 0;
+};
+
 struct WifiNetwork {
     std::string ssid;
     uint32_t signal_quality = 0; // 0-100%
     bool secured = false;
     bool connected = false;
+    bool has_profile = false;
+    std::string profile_name;
+    std::string auth;            // "OPEN", "WPA2-PSK", "WPA3-SAE", etc.
+    std::string cipher;          // "NONE", "AES", "TKIP", "GCMP"
+    std::string band;            // "2.4GHz", "5GHz", "6GHz", ""
+    uint32_t channel = 0;
+    std::string bssid;
+    bool connectable = true;
+};
+
+struct WifiProfileInfo {
+    std::string name;
+    std::string ssid;
     std::string auth;
+    std::string key; // Only populated when include_keys=true & privileged
+    bool auto_connect = true;
+};
+
+struct WifiConnectResult {
+    bool ok = false;
+    uint32_t error_code = 0;
+    std::string message;
+};
+
+struct WifiAdapterDiag {
+    std::string description;
+    std::string device_instance_id;
+    std::string if_guid;
+    bool present_in_wlanapi = false;
+    uint32_t pnp_problem_code = 0; // 0=OK, 10=FailedStart, 22=Disabled, 43=Stopped, 45=Disconnected
+    bool radio_hw_on = true;
+    bool radio_sw_on = true;
+    bool wlansvc_running = false;
+    bool pnp_power_hardened = false;
+    bool location_access_denied = false; // Win11 24H2/25H2 Location privacy lockout
+    std::string diagnosis;
+};
+
+struct WifiRescueReport {
+    bool ok = false;
+    bool wlansvc_restarted = false;
+    bool radio_enabled = false;
+    bool pnp_reset_performed = false;
+    bool reenumerated = false;
+    int adapters_found = 0;
+    std::string summary;
+    std::vector<std::string> steps;
 };
 
 struct NatRuleSpec {
@@ -88,7 +142,7 @@ class INetHal {
 public:
     virtual ~INetHal() = default;
 
-    // Adapter enumeration (IPv4 + IPv6 + MAC + gateway + RX/TX counters)
+    // Adapter enumeration (IPv4 + IPv6 + MAC + gateway + 64-bit RX/TX counters)
     virtual std::vector<NetworkInterface> list_interfaces() = 0;
 
     // Static IPv4 & DNS configuration (pure native OS APIs, zero shell-outs)
@@ -135,12 +189,67 @@ public:
         (void)target_ip; (void)timeout_ms;
         return {false, 0, 0, 0, "unsupported"};
     }
+    virtual PingResult ping_ipv4_ttl(uint32_t target_ip, uint8_t ttl, uint32_t timeout_ms = 1000) {
+        (void)ttl;
+        return ping_ipv4(target_ip, timeout_ms);
+    }
+    virtual std::vector<TracerouteHop> traceroute_ipv4(uint32_t target_ip, int max_hops = 20, uint32_t timeout_ms = 1000) {
+        (void)target_ip; (void)max_hops; (void)timeout_ms;
+        return {};
+    }
 
-    // Native Wi-Fi scanning & Hosted Network / Mobile Hotspot (dynamic wlanapi.dll)
+    // Native Wi-Fi scanning, connecting, profile management, Win11 Rescue & Hardening
+    virtual bool trigger_wifi_scan() { return false; }
     virtual std::vector<WifiNetwork> scan_wifi() { return {}; }
+    virtual WifiConnectResult connect_wifi(const std::string& ssid,
+                                           const std::string& passphrase,
+                                           const std::string& auth_hint = "",
+                                           bool hidden = false) {
+        (void)ssid; (void)passphrase; (void)auth_hint; (void)hidden;
+        return {false, 0, "Wi-Fi connect unsupported on this platform"};
+    }
+    virtual bool disconnect_wifi(const std::string& iface_guid = "") {
+        (void)iface_guid;
+        return false;
+    }
+    virtual std::vector<WifiProfileInfo> list_wifi_profiles(bool include_keys = false) {
+        (void)include_keys;
+        return {};
+    }
+    virtual bool forget_wifi_profile(const std::string& profile_name) {
+        (void)profile_name;
+        return false;
+    }
+    virtual std::vector<WifiAdapterDiag> diagnose_wifi() { return {}; }
+    virtual WifiRescueReport rescue_wifi(bool deep_pnp_reset = true) {
+        (void)deep_pnp_reset;
+        return {false, false, false, false, false, 0, "Wi-Fi rescue unsupported on this platform", {}};
+    }
+    virtual bool harden_wifi_power_management(bool enable) {
+        (void)enable;
+        return false;
+    }
+
+    // Native Wi-Fi Mobile Hotspot (Win10/11 WinRT Tethering + Win7/8 Hosted Network fallback)
     virtual bool set_wifi_hotspot(bool enable, const std::string& ssid, const std::string& passphrase) {
         (void)enable; (void)ssid; (void)passphrase; return false;
     }
+
+    // Per-adapter controls, DNS/ARP flush, DHCP renew, metric control, WoL, Captive Portal
+    virtual bool set_adapter_enabled(const std::string& name_or_desc, bool enable) {
+        (void)name_or_desc; (void)enable; return false;
+    }
+    virtual bool renew_dhcp(uint32_t if_index, bool release_first = false) {
+        (void)if_index; (void)release_first; return false;
+    }
+    virtual bool set_interface_metric(uint32_t if_index, uint32_t metric) {
+        (void)if_index; (void)metric; return false;
+    }
+    virtual bool flush_dns_cache() { return false; }
+    virtual bool flush_arp_cache(uint32_t if_index = 0) { (void)if_index; return false; }
+    virtual std::string network_nuclear_reset() { return "Network reset unsupported on this platform"; }
+    virtual bool send_wake_on_lan(const starnet_mac_t& mac, uint32_t broadcast_ip = 0xFFFFFFFFu);
+    virtual std::optional<std::string> check_captive_portal();
 
     // Adapter hot-plug notification watcher
     virtual bool start_interface_watcher(std::function<void()> on_change) = 0;
@@ -149,6 +258,12 @@ public:
     // Check if running with elevated (Administrator / root) privileges
     virtual bool is_elevated() const = 0;
 };
+
+// Pure-C++ WLAN XML profile builder (exposed for unit testing & Win32 HAL)
+std::string build_wlan_profile_xml(const std::string& ssid,
+                                   const std::string& passphrase,
+                                   const std::string& auth_hint = "",
+                                   bool hidden = false);
 
 std::unique_ptr<INetHal> create_platform_net_hal();
 

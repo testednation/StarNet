@@ -66,6 +66,12 @@ struct Config {
     bool auto_share_serial = true;
     bool auto_share_usb = true;
 
+    // Security & Reliability (v1.4.0)
+    std::string pairing_pin;       // Optional LAN sharing PIN (empty = open LAN)
+    bool wifi_auto_rescue = true;  // Auto-revive Win11 disappeared/errored Wi-Fi on sleep wake
+    bool auto_wan_failover = false;// Auto-adjust route metrics if primary WAN stalls
+    std::string last_wifi_ssid;    // Remembered SSID for post-rescue auto-reconnect
+
     // Control IPC endpoint
     std::string ipc_endpoint; // Default: \\.\pipe\StarNetControl (Win) or /tmp/starnetd.sock (POSIX)
 

@@ -259,7 +259,7 @@ public:
                         ntohl(lip), static_cast<uint16_t>(lport),
                         ntohl(rip), static_cast<uint16_t>(rport),
                         std::string(proto) == "TCP" ? linux_tcp_state(st) : "BOUND",
-                        0
+                        0, ""
                     });
                 }
             }
@@ -269,16 +269,19 @@ public:
         return out;
     }
 
-    PingResult ping_ipv4(uint32_t target_ip, uint32_t timeout_ms) override {
-        // Unprivileged DGRAM ICMP ping on Linux (zero external ping binary!)
+    PingResult ping_ipv4_ttl(uint32_t target_ip, uint8_t ttl, uint32_t timeout_ms) override {
         auto start = std::chrono::steady_clock::now();
         int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
         if (fd >= 0) {
             set_socket_recv_timeout(fd, timeout_ms);
+            if (ttl > 0) {
+                int t = ttl;
+                setsockopt(fd, IPPROTO_IP, IP_TTL, &t, sizeof(t));
+            }
             uint8_t pkt[16]{};
             pkt[0] = 8; // ICMP Echo Request
-            pkt[4] = 0x53; pkt[5] = 0x4E; // id
-            pkt[6] = 0x00; pkt[7] = 0x01; // seq
+            pkt[4] = 0x53; pkt[5] = 0x4E;
+            pkt[6] = 0x00; pkt[7] = static_cast<uint8_t>(ttl ? ttl : 1);
             uint32_t sum = 0;
             for (size_t i = 0; i < sizeof(pkt); i += 2) {
                 sum += (static_cast<uint32_t>(pkt[i]) << 8) | pkt[i + 1];
@@ -297,20 +300,37 @@ public:
                 socklen_t flen = sizeof(from);
                 ssize_t n = recvfrom(fd, rbuf, sizeof(rbuf), 0, reinterpret_cast<sockaddr*>(&from), &flen);
                 close(fd);
-                if (n >= 8 && rbuf[0] == 0) {
+                if (n >= 8 && (rbuf[0] == 0 || rbuf[0] == 11)) {
                     auto rtt = std::chrono::duration_cast<std::chrono::milliseconds>(
                                    std::chrono::steady_clock::now() - start).count();
-                    return {true, ntohl(from.sin_addr.s_addr), static_cast<uint32_t>(rtt), 64, ""};
+                    bool reached = (rbuf[0] == 0);
+                    return {reached, ntohl(from.sin_addr.s_addr), static_cast<uint32_t>(rtt), 64,
+                            reached ? "" : "TTL expired"};
                 }
                 return {false, 0, 0, 0, "Request timed out"};
             }
             close(fd);
         }
-        // Loopback fallback when unprivileged ICMP is disallowed by sysctl
         if ((target_ip >> 24) == 127) {
             return {true, target_ip, 0, 64, ""};
         }
         return {false, 0, 0, 0, "ICMP ping requires ping_group_range or root on Linux"};
+    }
+
+    PingResult ping_ipv4(uint32_t target_ip, uint32_t timeout_ms) override {
+        return ping_ipv4_ttl(target_ip, 0, timeout_ms);
+    }
+
+    std::vector<TracerouteHop> traceroute_ipv4(uint32_t target_ip, int max_hops, uint32_t timeout_ms) override {
+        std::vector<TracerouteHop> hops;
+        if (max_hops < 1) max_hops = 1;
+        if (max_hops > 64) max_hops = 64;
+        for (int ttl = 1; ttl <= max_hops; ++ttl) {
+            auto r = ping_ipv4_ttl(target_ip, static_cast<uint8_t>(ttl), timeout_ms);
+            hops.push_back({ttl, r.success, r.reply_ip, r.rtt_ms});
+            if (r.success || (r.reply_ip != 0 && r.reply_ip == target_ip)) break;
+        }
+        return hops;
     }
 
     bool start_interface_watcher(std::function<void()> on_change) override {

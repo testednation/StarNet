@@ -21,6 +21,7 @@ struct PeerInfo {
     std::string node_name;
     std::string domain = STARNET_DEFAULT_DOMAIN;
     uint32_t ipv4 = 0;
+    std::string mac; // Advertised MAC for zero-config Wake-on-LAN
     uint32_t capabilities = STARNET_CAP_NONE;
     uint16_t file_share_port = STARNET_FILESHARE_PORT;
     uint16_t peripheral_port = STARNET_PERIPHERAL_PORT;
@@ -35,6 +36,7 @@ struct DiscoveryConfig {
     std::string node_name;
     std::string domain = STARNET_DEFAULT_DOMAIN;
     uint32_t advertise_ipv4 = 0;
+    std::string advertise_mac;
     uint32_t capabilities = STARNET_CAP_NONE;
     uint16_t discovery_port = STARNET_DISCOVERY_PORT;
     uint16_t mdns_port = STARNET_MDNS_PORT;
@@ -58,7 +60,8 @@ public:
     void configure(const DiscoveryConfig& cfg);
     void update_advertisement(uint32_t ipv4, uint32_t capabilities,
                               const std::vector<std::string>& shares,
-                              const std::vector<std::string>& devices);
+                              const std::vector<std::string>& devices,
+                              const std::string& mac = "");
     void set_peer_callback(PeerCallback cb);
 
     bool start();
@@ -68,6 +71,7 @@ public:
 
     std::vector<PeerInfo> list_peers() const;
     std::optional<PeerInfo> find_peer(const std::string& name_or_id) const;
+    std::optional<std::string> lookup_known_mac(const std::string& name_or_id) const;
 
     // Beacon wire codec (pure functions, unit-testable)
     static std::string serialize_beacon(const PeerInfo& info);
@@ -89,6 +93,7 @@ private:
     PeerCallback on_peer_;
     mutable std::mutex mu_;
     std::unordered_map<std::string, PeerInfo> peers_;
+    std::unordered_map<std::string, std::string> known_macs_; // Survives peer sleep for WoL!
 
     UniqueSocket beacon_sock_;
     UniqueSocket mdns_sock_;

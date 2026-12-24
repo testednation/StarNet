@@ -22,20 +22,20 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 
 | Windows Networking Stack Feature | StarNet 1:1 Pure C/C++ Implementation |
 | --- | --- |
-| **Adapter & IPv4/IPv6 Stack (`ipconfig`)** | Native `GetAdaptersAddresses(AF_UNSPEC)` + `GetIfTable` RX/TX counters, static IPv4 (`CreateUnicastIpAddressEntry` / `AddIPAddress`), per-interface DNS registry config, and RFC 3927 APIPA (`169.254.x.x`) with `SendARP` collision probe |
-| **Routing, ARP & Socket Tables (`route`, `arp`, `netstat`)** | Native `GetIpForwardTable`/`CreateIpForwardEntry`/`DeleteIpForwardEntry`, `GetIpNetTable`/`SendARP`, `GetTcpTable`/`GetUdpTable` |
-| **ICMP Diagnostics (`ping`)** | Dynamic native `IcmpSendEcho` (`iphlpapi.dll` / `icmp.dll`) on Windows and unprivileged DGRAM ICMP on Linux |
-| **Wi-Fi Scanning & Mobile Hotspot (`netsh wlan`)** | Dynamically loaded `wlanapi.dll` (`WlanEnumInterfaces`, `WlanGetAvailableNetworkList`, `WlanHostedNetwork*`) — zero hard DLL dependency |
-| **Windows Firewall (`netsh advfirewall` / `firewall`)** | Native COM `INetFwPolicy2` (`HNetCfg.FwPolicy2` on Windows 7–11) and `INetFwMgr` (`HNetCfg.FwMgr` on Windows XP SP2/SP3) via `IDispatch` |
-| **Internet Connection Sharing & NAT (`SharedAccess`)** | Auto WAN/LAN hot-plug detection (`NotifyIpInterfaceChange` / `NotifyAddrChange`), native COM `INetSharingManager` (`HNetCfg.HNetShare`), kernel forwarding (`SetIpInterfaceEntry` + `IPEnableRouter`), plus built-in **HTTP CONNECT / SOCKS5 Gateway Proxy (`TCP 47893`)** |
+| **Adapter & IPv4/IPv6 Stack (`ipconfig`)** | Native `GetAdaptersAddresses(AF_UNSPEC)` + 64-bit `GetIfTable2` RX/TX counters (no 4 GiB wraparound), static IPv4 (`CreateUnicastIpAddressEntry` / `AddIPAddress`), per-interface DNS switching, DHCP renew (`IpRenewAddress`), PnP enable/disable, and RFC 3927 APIPA (`169.254.x.x`) |
+| **Routing, ARP & Socket Tables (`route`, `arp`, `netstat -p`)** | Native `GetIpForwardTable`/`CreateIpForwardEntry`/`DeleteIpForwardEntry`, `GetIpNetTable`/`SendARP`/`FlushIpNetTable`, `GetExtendedTcpTable`/`GetExtendedUdpTable` with PID & owning `.exe` process name |
+| **ICMP Diagnostics (`ping`, `traceroute`)** | Dynamic native `IcmpSendEcho` with TTL hop tracing (`iphlpapi.dll` / `icmp.dll`) on Windows and unprivileged DGRAM ICMP on Linux |
+| **Unbreakable Wi-Fi & Win11 Rescue (`starnet wifi`)** | Full native Wi-Fi connect/disconnect/profiles/hidden SSID/QR code sharing directly in StarNet's flyout & CLI (bypasses broken Win11 Quick Settings), `LocalSystem` IPC delegation (defeats Win11 24H2 Location Privacy `ERROR_ACCESS_DENIED`), automated **Win11 Code 10/43/45 & `WlanSvc`/Radio Rescue** (`SetupAPI`/`CfgMgr32` PnP reset + Modern Standby wake watchdog + `PnPCapabilities` hardening), plus Win10/11 WinRT Mobile Hotspot (`NetworkOperatorTetheringManager`) with Win7/8 `WlanHostedNetwork` fallback |
+| **Windows Firewall (`netsh advfirewall` / `firewall`)** | Native COM `INetFwPolicy2` (`HNetCfg.FwPolicy2` on Windows 7–11) and `INetFwMgr` (`HNetCfg.FwMgr` on Windows XP SP2/SP3) covering all active TCP/UDP ports (WebDAV, SMB2, Proxy, DHCP, DNS, mDNS, NBNS/LLMNR/WSD/SSDP) |
+| **Internet Connection Sharing, Failover & NAT (`SharedAccess`)** | Auto WAN/LAN hot-plug detection (`NotifyIpInterfaceChange` / `NotifyAddrChange`), automatic ICS subnet collision avoidance (`192.168.137.x` → `192.168.138.x`), optional multi-WAN ICMP failover, native COM `INetSharingManager`, kernel forwarding, plus **HTTP CONNECT / SOCKS5 Gateway Proxy (`TCP 47893`)** |
 | **Port Forwarding (`netsh interface portproxy`)** | Built-in multi-threaded TCP & UDP [`PortForwarder`](include/starnet/port_forwarder.hpp) with live byte counters |
-| **DHCPv4 Server & DNS Proxy** | RFC 2131 DHCPv4 server (`UDP 67`) + RFC 1035 DNS proxy (`UDP 53`: `A`, `AAAA`, reverse `PTR` `in-addr.arpa`, TTL cache) |
-| **Windows Name Resolution & Discovery** | Native **NetBIOS Name Service (NBNS `UDP 137`)**, **LLMNR (`224.0.0.252:5355`)**, **mDNS (`224.0.0.251:5353`)**, **WS-Discovery (`239.255.255.250:3702`)**, **SSDP/UPnP (`1900`)**, and StarNet UDP mesh beacons (`47890`) |
-| **File, Folder & Clipboard Sharing (`LanmanServer`)** | Native zero-dependency **SMB2 (`0x0202`) Server** (`NEGOTIATE`, `SESSION_SETUP`, `TREE_CONNECT`, `CREATE`, `READ`, `WRITE`, `QUERY_DIRECTORY`, `QUERY_INFO`, `CLOSE`) + **64 KB Streaming HTTP/1.1 & WebDAV (`TCP 47891`)** + **LAN Shared Clipboard (`/__starnet/clipboard`)** |
+| **DHCPv4 Server & DNS Proxy** | RFC 2131 DHCPv4 server (`UDP 67`) + RFC 1035 DNS proxy (`UDP 53`: `A`, `AAAA`, reverse `PTR`, TTL cache + `flushdns`) |
+| **Windows Name Resolution, Discovery & WoL** | Native **NBNS (`137`)**, **LLMNR (`5355`)**, **mDNS (`5353`)**, **WS-Discovery (`3702`)**, **SSDP/UPnP (`1900`)**, StarNet UDP mesh beacons (`47890`) with MAC caching for zero-config **Wake-on-LAN (`starnet wol`)** |
+| **File, Folder, Clipboard & Speedtest (`LanmanServer`)** | Native zero-dependency **SMB2 (`0x0202`) Server** with full RFC 3629 UTF-8 ↔ UTF-16LE filenames + **Unlimited Multi-GB Streaming HTTP/1.1 & WebDAV (`TCP 47891`)** + optional **LAN Pairing PIN** + **Text & Image Clipboard Sync** + built-in **LAN Speedtest (`/__starnet/speedtest`)** |
 | **Peripheral Sharing** | Auto-shared Printers (`EnumPrintersW` / `WritePrinter` + JetDirect `TCP 9100`), Serial/COM TCP bridge (`HARDWARE\DEVICEMAP\SERIALCOMM`), and USB device catalog (`SetupDiGetClassDevsW` / sysfs) |
-| **Taskbar Icon, Live Info & 3-Tab Flyout (`starnet_tray.exe`)** | Persistent Windows taskbar tray icon with `TaskbarCreated` recovery, live uplink IP & Down/Up bandwidth hover tooltip, Pin/Unpin auto-dismiss, and a 3-tab flyout: **Devices & Drop** (per-device drag-and-drop + LAN clipboard sync), **Network & Wi-Fi** (adapters, signal bars, hotspot toggle, copy IP, reconcile ICS), and **Info & Stack** (live service diagnostics + DHCP leases) |
+| **Taskbar Icon, Live Sparkline & 3-Tab Flyout (`starnet_tray.exe`)** | Per-Monitor DPI v2 scaled tray flyout with `TaskbarCreated` recovery, live RX/TX sparkline graph, **clickable Wi-Fi connect/disconnect/password modal/hidden SSID**, **Win11 Fault/Rescue banner**, **native GDI Wi-Fi QR popup**, Quick DNS switcher, Auto-Clipboard sync, Wake-on-LAN, and streaming multi-GB drag-and-drop |
 | **Drop-In Winsock2 C Shim (`starnet_ws2_shim.dll`)** | Pure-C `starnet_getaddrinfo`, `starnet_freeaddrinfo`, `starnet_getnameinfo`, `starnet_connect_host`, and `starnet_shim_resolve_ipv4` |
-| **Transactional DLL Rename/Replace & Rollback (`starnet swap`)** | Rename & replace `wlanapi.dll`, `dnsapi.dll`, or any custom networking DLL (`*.starnet_orig.dll` or custom name) with drop-in forwarding proxies (`starnet_wlanapi_proxy.dll`, `starnet_dnsapi_proxy.dll`), pure Win32 Security API ownership/DACL elevation (no `takeown`/`icacls`), FIPS 180-4 SHA-256 verified backups, and **automatic atomic rollback on uninstall** |
+| **Transactional DLL Rename/Replace & Rollback (`starnet swap`)** | Rename & replace `wlanapi.dll` (with Win11 24H2 Location fallback via `StarNetService`), `dnsapi.dll`, or custom DLLs (`--both` for System32+SysWOW64), FIPS 180-4 SHA-256 verified backups, Windows Update drift detection (`swap verify --repair`), and **automatic atomic rollback on uninstall** |
 
 ---
 
@@ -55,39 +55,40 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 ## Installation
 
 ### Unified Windows Installer (Recommended)
-Download **`StarNet-Setup-1.3.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
+Download **`StarNet-Setup-1.4.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
 - Optionally enable **Rename & replace Windows `wlanapi.dll` / `dnsapi.dll`** during setup (unchecked by default).
 - Uninstalling StarNet **always** runs `starnet.exe swap restore --all` first to restore every replaced DLL back to its exact SHA-256-verified original.
 
-On Windows XP SP3, extract **`StarNet-1.3.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly reverse all replacements and uninstall, zero PowerShell required).
+On Windows XP SP3, extract **`StarNet-1.4.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly reverse all replacements and uninstall, zero PowerShell required).
 
 ---
 
 ## CLI Quick Reference (1:1 Windows Networking Parity)
 
 ```text
-starnet ipconfig                                  # IPv4/IPv6, MAC, gateway, MTU, RX/TX traffic
+starnet wifi [scan]                               # Scan Wi-Fi (bypasses Win11 24H2 Location lockout)
+starnet wifi connect "MyWiFi" "Pass123"           # Connect directly (bypasses broken Win11 Quick Settings)
+starnet wifi disconnect                           # Disconnect active Wi-Fi
+starnet wifi profiles --keys                      # List saved Wi-Fi profiles & keys
+starnet wifi qr                                   # Print scannable Wi-Fi QR code in terminal
+starnet wifi diag                                 # Diagnose Win11 Code 10/43/45, WlanSvc & radio state
+starnet wifi rescue                               # Auto-revive disappeared/crashed Win11 Wi-Fi adapter
+starnet wifi harden on                            # Permanently disable Win11 Wi-Fi power-off dropouts
+starnet hotspot start StarNetAP MyPass123         # Start Win10/11 WinRT or Win7 HostedNet hotspot
+starnet ipconfig                                  # IPv4/IPv6, MAC, gateway, MTU, 64-bit RX/TX traffic
 starnet ping 192.168.137.1 4                      # Native ICMP Echo ping (no ping.exe)
-starnet arp                                       # Live ARP neighbor table
-starnet route                                     # Live IPv4 routing table
-starnet netstat                                   # Active TCP/UDP connections & listening sockets
-starnet nslookup desktop.starnet                  # Resolve via StarNet DNS / OS
-starnet wifi                                      # Scan nearby Wi-Fi networks (native wlanapi)
-starnet hotspot start StarNetAP MyPass123         # Start Wi-Fi Hosted Network hotspot
-starnet swap apply wlanapi.dll                    # Rename wlanapi.dll -> wlanapi.starnet_orig.dll & install proxy
-starnet swap apply dnsapi.dll --rename-to dns_orig.dll  # Custom rename target with verified backup
-starnet swap apply wlanapi.dll --wow64            # Replace 32-bit SysWOW64 copy on 64-bit Windows
-starnet swap status                               # Inspect active DLL replacements & SHA-256 verification
+starnet traceroute 1.1.1.1 20                     # Native ICMP TTL traceroute
+starnet netstat -p                                # Active TCP/UDP sockets with PID & Process name
+starnet arp | route | nslookup desktop.starnet    # Native ARP, routing & DNS resolution
+starnet flushdns | captive | net-reset            # Flush DNS, check captive portal, full native reset
+starnet adapter dns "Wi-Fi" 1.1.1.1,1.0.0.1       # Quick DNS switch (or 'auto' for DHCP)
+starnet wol MediaPC                               # Send Wake-on-LAN magic packet by peer name or MAC
+starnet speedtest 192.168.137.50 16               # Direct LAN download/upload throughput benchmark
+starnet pin set 482910                            # Enable LAN Pairing PIN protection
+starnet swap apply wlanapi.dll --both             # Swap System32 + SysWOW64 with verified backups
+starnet swap verify --repair                      # Detect & repair Windows Update DLL overwrites
 starnet swap restore --all                        # Reverse every replacement back to exact original
-starnet status                                    # Live ICS, DHCP, DNS, SMB2, proxy, peers, devices
-starnet peers                                     # Auto-discovered LAN peers
-starnet leases                                    # Active DHCP client leases
-starnet shares                                    # List exported shares (WebDAV + SMB2)
-starnet share-add Media D:\Media ro               # Export folder live on WebDAV + SMB2
-starnet portforward add tcp 8080 192.168.137.50 80 # Native portproxy replacement
-starnet clipboard set "Hello LAN"                 # Share text across LAN clipboard
-starnet devices                                   # List auto-shared printers, COM ports, USB
-starnet doctor                                    # Inspect adapters & planned ICS topology
+starnet status | peers | leases | shares | doctor # Live stack diagnostics & automatic topology
 ```
 
 ---

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StarNet VERSION 1.3.0 LANGUAGES C CXX)
+project(StarNet VERSION 1.4.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -56,6 +56,7 @@ set(STARNET_CORE_SOURCES
     src/core/config.cpp
     src/core/socket_util.cpp
     src/core/dll_swap_manager.cpp
+    src/core/qr_code.cpp
     src/ics/dhcp_server.cpp
     src/ics/dns_forwarder.cpp
     src/ics/nat_ics_engine.cpp
@@ -67,6 +68,7 @@ set(STARNET_CORE_SOURCES
     src/sharing/peripheral_engine.cpp
     src/service/ipc_control.cpp
     src/service/service_host.cpp
+    src/hal/net_hal_common.cpp
 )
 
 if(WIN32)

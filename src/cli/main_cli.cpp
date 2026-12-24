@@ -6,6 +6,8 @@
 #include "starnet/net_hal.hpp"
 #include "starnet/netstack_shim.h"
 #include "starnet/peripheral_engine.hpp"
+#include "starnet/qr_code.hpp"
+#include "starnet/service_host.hpp"
 #include "starnet/socket_util.hpp"
 
 #include <algorithm>
@@ -62,42 +64,51 @@ std::string default_proxy_for_dll(const std::string& exe_dir, const std::string&
 
 void print_help() {
     std::cout << "StarNet CLI v" << STARNET_VERSION_STR << " — Zero-Dependency Windows Networking Stack\n"
-              << "Usage: starnet [--ipc <endpoint>] <command> [args...]\n\n"
-              << "1:1 Windows Networking Stack Parity Commands (no external tools):\n"
-              << "  ipconfig                           Show all adapters (IPv4/IPv6, MAC, gateway, MTU, RX/TX)\n"
-              << "  ping <host_or_ip> [count]          Native ICMP Echo ping (no ping.exe)\n"
+              << "Usage: starnet [--ipc <endpoint>] [--pin <pin>] <command> [args...]\n\n"
+              << "Unbreakable Wi-Fi (Bypasses Win11 Disappearing Wi-Fi & 24H2 Location Lockout):\n"
+              << "  wifi [scan]                        Scan nearby Wi-Fi (band, channel, signal, auth)\n"
+              << "  wifi connect <ssid> [pass] [--auth <open|wpa2|wpa3>] [--hidden]\n"
+              << "                                     Connect directly via StarNet Native WLAN / Service\n"
+              << "  wifi disconnect                    Disconnect active Wi-Fi session\n"
+              << "  wifi profiles [--keys]             List saved Wi-Fi profiles (optionally show keys)\n"
+              << "  wifi forget <ssid>                 Delete a saved Wi-Fi profile\n"
+              << "  wifi qr [ssid]                     Render scannable Wi-Fi QR code in terminal\n"
+              << "  wifi diag                          Diagnose Win11 Code 10/43/45, WlanSvc & radio state\n"
+              << "  wifi rescue [--soft]               Auto-revive disappeared/crashed Win11 Wi-Fi adapter\n"
+              << "  wifi harden <on|off>               Disable/restore Win11 Wi-Fi power-off (PnPCapabilities)\n"
+              << "  hotspot start <ssid> <pass>        Start Mobile Hotspot (Win10/11 WinRT + Win7 HostedNet)\n"
+              << "  hotspot stop                       Stop Mobile Hotspot\n\n"
+              << "1:1 Windows Networking Stack Parity & Repair Commands (zero external tools):\n"
+              << "  ipconfig                           Show all adapters (IPv4/IPv6, MAC, GW, 64-bit RX/TX)\n"
+              << "  ping <host_or_ip> [count]          Native ICMP Echo ping\n"
+              << "  traceroute <host_or_ip> [max_hops] Native ICMP TTL traceroute\n"
               << "  arp                                Show live ARP neighbor table\n"
               << "  route                              Show live IPv4 routing table\n"
-              << "  netstat                            Show active TCP/UDP connections and listening ports\n"
+              << "  netstat [-p]                       Active TCP/UDP sockets (-p includes PID & Process)\n"
               << "  nslookup <name>                    Resolve hostname via StarNet DNS / OS resolver\n"
-              << "  wifi                               Scan nearby Wi-Fi networks (native wlanapi.dll)\n"
-              << "  hotspot start <ssid> <pass>        Start Wi-Fi Hosted Network hotspot\n"
-              << "  hotspot stop                       Stop Wi-Fi Hosted Network hotspot\n"
-              << "  doctor                             Inspect elevation & planned auto-ICS topology\n\n"
+              << "  flushdns                           Flush StarNet DNS cache & Windows resolver cache\n"
+              << "  captive                            Detect Wi-Fi captive portal login URL\n"
+              << "  adapter <enable|disable> <name>    Enable/disable network adapter via native PnP\n"
+              << "  adapter renew [if_index]           Renew DHCP lease natively\n"
+              << "  adapter dns <name> <ip1,ip2|auto>  Set adapter DNS servers or restore DHCP Auto\n"
+              << "  net-reset                          Full native stack reset (DNS/ARP/DHCP/WlanSvc)\n"
+              << "  wol <peer_name | mac_addr>         Send Wake-on-LAN magic packet\n"
+              << "  speedtest <ip> [mb]                Run direct LAN download/upload throughput test\n"
+              << "  doctor                             Inspect elevation, Wi-Fi health & planned ICS\n\n"
               << "Transactional DLL Rename/Replace & Uninstall Rollback:\n"
               << "  swap status                        List active DLL replacements & verify SHA-256\n"
-              << "  swap apply <dll> [--proxy <file>] [--rename-to <name>] [--dir <dir>|--wow64]\n"
-              << "                                     Rename original (e.g. wlanapi.dll -> wlanapi.starnet_orig.dll)\n"
-              << "                                     and install StarNet drop-in proxy with verified backup\n"
-              << "  swap restore <dll | --all>         Reverse replacement(s) & restore exact original file(s)\n\n"
-              << "Daemon Control & Automatic Device Sharing Commands:\n"
-              << "  status                             Show live ICS, DHCP, DNS, SMB2, proxy, peers & devices\n"
-              << "  peers                              List automatically discovered LAN peers\n"
-              << "  leases                             List active DHCP client leases\n"
-              << "  dns                                List local *.starnet / *.local DNS records\n"
-              << "  shares                             List local exported shares (HTTP/WebDAV + SMB2)\n"
+              << "  swap verify [--repair]             Detect Windows Update overwrites & optionally re-apply\n"
+              << "  swap apply <dll> [--proxy <file>] [--rename-to <name>] [--dir <dir>|--wow64|--both]\n"
+              << "  swap restore <dll | --all>         Reverse replacement(s) & restore exact original(s)\n\n"
+              << "Daemon Control, Security & Automatic Device Sharing:\n"
+              << "  status | peers | leases | dns | shares | devices | reconcile\n"
+              << "  pin <set <pin> | clear>            Set/clear LAN Pairing PIN for write/clipboard protection\n"
               << "  share-add <name> <path> [ro|rw]    Export a folder live over WebDAV & SMB2\n"
-              << "  portforward list                   List active TCP/UDP port-forwarding rules\n"
-              << "  portforward add <tcp|udp> <lp> <ip> <tp>\n"
-              << "  portforward del <rule_id>          Remove a port-forwarding rule\n"
-              << "  clipboard get                      Read shared LAN clipboard\n"
-              << "  clipboard set <text...>            Update shared LAN clipboard\n"
-              << "  devices                            List local shared printers, COM ports, and USB devices\n"
-              << "  remote-devices <ip> [port]         Query peripherals exported by a remote peer\n"
-              << "  print <ip> <device_id> <file>      Send a file to a remote peer's shared printer\n"
-              << "  download <ip> <url_path> <out>     Download a file from a remote peer's share\n"
-              << "  upload <ip> <url_path> <in>        Upload a file to a remote peer's share\n"
-              << "  reconcile                          Re-scan hot-plugged adapters & peripherals\n";
+              << "  portforward <list | add <tcp|udp> <lp> <ip> <tp> | del <id>>\n"
+              << "  clipboard <get | set <text...>>    Read or update shared LAN clipboard\n"
+              << "  remote-devices <ip> [port] | print <ip> <device_id> <file>\n"
+              << "  download <ip> <url_path> <out>     Streaming multi-GB download from peer\n"
+              << "  upload <ip> <url_path> <in>        Streaming multi-GB upload to peer\n";
 }
 
 int run_ipconfig() {
@@ -123,14 +134,17 @@ int run_ipconfig() {
     return 0;
 }
 
+bool resolve_host_ipv4(const std::string& host, uint32_t& ip) {
+    if (starnet::parse_ipv4(host, ip)) return true;
+    starnet_shim_init(STARNET_DNS_PORT);
+    return starnet_shim_resolve_ipv4(host.c_str(), &ip) == STARNET_OK;
+}
+
 int run_ping(const std::string& host, int count) {
     uint32_t ip = 0;
-    if (!starnet::parse_ipv4(host, ip)) {
-        starnet_shim_init(STARNET_DNS_PORT);
-        if (starnet_shim_resolve_ipv4(host.c_str(), &ip) != STARNET_OK) {
-            std::cerr << "Could not resolve host: " << host << "\n";
-            return 1;
-        }
+    if (!resolve_host_ipv4(host, ip)) {
+        std::cerr << "Could not resolve host: " << host << "\n";
+        return 1;
     }
     auto hal = starnet::create_platform_net_hal();
     std::cout << "Pinging " << host << " [" << starnet::format_ipv4(ip) << "] with 32 bytes of data:\n";
@@ -148,6 +162,28 @@ int run_ping(const std::string& host, int count) {
     std::cout << "\nPackets: Sent = " << count << ", Received = " << ok_count
               << ", Lost = " << (count - ok_count) << "\n";
     return ok_count > 0 ? 0 : 1;
+}
+
+int run_traceroute(const std::string& host, int max_hops) {
+    uint32_t ip = 0;
+    if (!resolve_host_ipv4(host, ip)) {
+        std::cerr << "Could not resolve host: " << host << "\n";
+        return 1;
+    }
+    auto hal = starnet::create_platform_net_hal();
+    std::cout << "Tracing route to " << host << " [" << starnet::format_ipv4(ip)
+              << "] over a maximum of " << max_hops << " hops:\n";
+    auto hops = hal->traceroute_ipv4(ip, max_hops, 1200);
+    for (const auto& h : hops) {
+        std::cout << "  " << std::setw(2) << h.ttl << "  ";
+        if (h.ip != 0) {
+            std::cout << std::setw(5) << h.rtt_ms << " ms  " << starnet::format_ipv4(h.ip)
+                      << (h.reached ? "  [Reached]" : "") << "\n";
+        } else {
+            std::cout << "    *     Request timed out.\n";
+        }
+    }
+    return 0;
 }
 
 int run_arp() {
@@ -177,18 +213,28 @@ int run_route() {
     return 0;
 }
 
-int run_netstat() {
+int run_netstat(bool show_procs) {
     auto hal = starnet::create_platform_net_hal();
     auto rows = hal->list_connections();
-    std::cout << "Proto  Local Address           Foreign Address         State\n";
+    if (show_procs) {
+        std::cout << "Proto  Local Address           Foreign Address         State        PID     Process\n";
+    } else {
+        std::cout << "Proto  Local Address           Foreign Address         State\n";
+    }
     for (const auto& r : rows) {
         std::string loc = starnet::format_ipv4(r.local_ip) + ":" + std::to_string(r.local_port);
         std::string rem = (r.protocol == "UDP") ? "*:*"
                           : (starnet::format_ipv4(r.remote_ip) + ":" + std::to_string(r.remote_port));
         std::cout << std::left << std::setw(7) << r.protocol
                   << std::setw(24) << loc
-                  << std::setw(24) << rem
-                  << r.state << "\n";
+                  << std::setw(24) << rem;
+        if (show_procs) {
+            std::cout << std::setw(13) << r.state
+                      << std::setw(8) << r.pid
+                      << (r.process_name.empty() ? "-" : r.process_name) << "\n";
+        } else {
+            std::cout << r.state << "\n";
+        }
     }
     return 0;
 }
@@ -219,14 +265,237 @@ int run_doctor() {
         std::cout << "    - " << l.friendly_name << " -> " << starnet::format_ipv4(topo.gateway_ip)
                   << "/" << static_cast<int>(topo.prefix_len) << "\n";
     }
+    auto wdiags = hal->diagnose_wifi();
+    if (!wdiags.empty()) {
+        std::cout << "  Wi-Fi Hardware Health:\n";
+        for (const auto& d : wdiags) {
+            std::cout << "    - " << d.description << ": " << d.diagnosis
+                      << " (Hardened=" << (d.pnp_power_hardened ? "yes" : "no") << ")\n";
+        }
+    }
     return 0;
+}
+
+int run_wifi(int argc, char* argv[], int arg_idx, const std::string& endpoint) {
+    std::string sub = (arg_idx + 1 < argc) ? argv[arg_idx + 1] : "scan";
+    auto hal = starnet::create_platform_net_hal();
+
+    if (sub == "scan") {
+        // Prefer StarNetService IPC (bypasses Win11 24H2 Location privacy lockout!)
+        std::vector<starnet::WifiNetwork> nets;
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "wifi-scan-raw active")) {
+            std::istringstream iss(*resp);
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                std::vector<std::string> p;
+                std::stringstream ss(line);
+                std::string tok;
+                while (std::getline(ss, tok, '|')) p.push_back(tok);
+                if (p.size() >= 10) {
+                    starnet::WifiNetwork w;
+                    w.ssid = starnet::ipc_hex_decode(p[0]);
+                    w.signal_quality = static_cast<uint32_t>(std::stoul(p[1]));
+                    w.auth = p[2];
+                    w.cipher = p[3];
+                    w.secured = (p[4] == "1");
+                    w.connected = (p[5] == "1");
+                    w.has_profile = (p[6] == "1");
+                    w.band = p[7];
+                    w.channel = static_cast<uint32_t>(std::stoul(p[8]));
+                    w.bssid = p[9];
+                    nets.push_back(std::move(w));
+                }
+            }
+        }
+        if (nets.empty()) {
+            hal->trigger_wifi_scan();
+            nets = hal->scan_wifi();
+        }
+        if (nets.empty()) {
+            std::cout << "No Wi-Fi networks found.\n"
+                      << "Tip: If Windows 11 made Wi-Fi disappear, run 'starnet wifi diag' or 'starnet wifi rescue'.\n";
+            return 0;
+        }
+        std::cout << "SSID                             Sig   Band    Ch   Auth       Status\n";
+        for (const auto& n : nets) {
+            std::string st = n.connected ? "Connected" : (n.has_profile ? "Saved" : "-");
+            std::cout << std::left << std::setw(33) << n.ssid
+                      << std::setw(6) << (std::to_string(n.signal_quality) + "%")
+                      << std::setw(8) << (n.band.empty() ? "-" : n.band)
+                      << std::setw(5) << (n.channel ? std::to_string(n.channel) : "-")
+                      << std::setw(11) << n.auth
+                      << st << "\n";
+        }
+        return 0;
+    }
+
+    if (sub == "connect") {
+        if (arg_idx + 2 >= argc) {
+            std::cerr << "Usage: starnet wifi connect <ssid> [passphrase] [--auth <open|wpa2|wpa3>] [--hidden]\n";
+            return 1;
+        }
+        std::string ssid = argv[arg_idx + 2];
+        std::string pass;
+        std::string auth;
+        bool hidden = false;
+        for (int i = arg_idx + 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--hidden") hidden = true;
+            else if (a == "--auth" && i + 1 < argc) auth = argv[++i];
+            else if (pass.empty()) pass = a;
+        }
+        std::ostringstream ipc_cmd;
+        ipc_cmd << "wifi-connect-hex " << starnet::ipc_hex_encode(ssid) << " "
+                << (pass.empty() ? "-" : starnet::ipc_hex_encode(pass)) << " "
+                << (auth.empty() ? "-" : auth) << " " << (hidden ? 1 : 0);
+        if (auto resp = starnet::IpcClient::send_command(endpoint, ipc_cmd.str())) {
+            std::cout << *resp;
+            return resp->rfind("OK", 0) == 0 ? 0 : 1;
+        }
+        auto r = hal->connect_wifi(ssid, pass, auth, hidden);
+        std::cout << (r.ok ? "OK: " : "ERR: ") << r.message << "\n";
+        return r.ok ? 0 : 1;
+    }
+
+    if (sub == "disconnect") {
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "wifi-disconnect")) {
+            std::cout << *resp;
+            return resp->rfind("OK", 0) == 0 ? 0 : 1;
+        }
+        bool ok = hal->disconnect_wifi();
+        std::cout << (ok ? "Disconnected from Wi-Fi.\n" : "Failed to disconnect Wi-Fi.\n");
+        return ok ? 0 : 1;
+    }
+
+    if (sub == "profiles") {
+        bool keys = (arg_idx + 2 < argc && std::string(argv[arg_idx + 2]) == "--keys");
+        if (auto resp = starnet::IpcClient::send_command(endpoint, keys ? "wifi-profiles keys" : "wifi-profiles")) {
+            std::cout << *resp;
+            return 0;
+        }
+        auto profs = hal->list_wifi_profiles(keys);
+        if (profs.empty()) {
+            std::cout << "No saved Wi-Fi profiles found.\n";
+            return 0;
+        }
+        for (const auto& p : profs) {
+            std::cout << p.name << "  auth=" << (p.auth.empty() ? "-" : p.auth)
+                      << "  auto=" << (p.auto_connect ? "yes" : "no");
+            if (keys && !p.key.empty()) std::cout << "  key=" << p.key;
+            std::cout << "\n";
+        }
+        return 0;
+    }
+
+    if (sub == "forget") {
+        if (arg_idx + 2 >= argc) {
+            std::cerr << "Usage: starnet wifi forget <ssid>\n";
+            return 1;
+        }
+        std::string ssid = argv[arg_idx + 2];
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "wifi-forget-hex " + starnet::ipc_hex_encode(ssid))) {
+            std::cout << *resp;
+            return resp->rfind("OK", 0) == 0 ? 0 : 1;
+        }
+        bool ok = hal->forget_wifi_profile(ssid);
+        std::cout << (ok ? "Profile forgotten.\n" : "Failed to delete profile.\n");
+        return ok ? 0 : 1;
+    }
+
+    if (sub == "diag") {
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "wifi-diag")) {
+            std::cout << *resp;
+            return 0;
+        }
+        auto diags = hal->diagnose_wifi();
+        if (diags.empty()) {
+            std::cout << "No Wi-Fi hardware detected.\n";
+            return 0;
+        }
+        for (const auto& d : diags) {
+            std::cout << "Adapter: " << d.description << "\n"
+                      << "  WlanSvc Running : " << (d.wlansvc_running ? "YES" : "NO") << "\n"
+                      << "  In WlanApi      : " << (d.present_in_wlanapi ? "YES" : "NO") << "\n"
+                      << "  PnP Problem Code: " << d.pnp_problem_code << "\n"
+                      << "  Radio HW / SW   : " << (d.radio_hw_on ? "ON" : "OFF") << " / " << (d.radio_sw_on ? "ON" : "OFF") << "\n"
+                      << "  Win11 Hardened  : " << (d.pnp_power_hardened ? "YES" : "NO") << "\n"
+                      << "  Diagnosis       : " << d.diagnosis << "\n";
+        }
+        return 0;
+    }
+
+    if (sub == "rescue") {
+        bool soft = (arg_idx + 2 < argc && std::string(argv[arg_idx + 2]) == "--soft");
+        if (auto resp = starnet::IpcClient::send_command(endpoint, soft ? "wifi-rescue soft" : "wifi-rescue deep")) {
+            std::cout << *resp;
+            return resp->rfind("OK", 0) == 0 ? 0 : 1;
+        }
+        auto rep = hal->rescue_wifi(!soft);
+        std::cout << (rep.ok ? "OK: " : "ERR: ") << rep.summary << "\n";
+        for (const auto& s : rep.steps) std::cout << "  - " << s << "\n";
+        return rep.ok ? 0 : 1;
+    }
+
+    if (sub == "harden") {
+        std::string mode = (arg_idx + 2 < argc) ? argv[arg_idx + 2] : "on";
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "wifi-harden " + mode)) {
+            std::cout << *resp;
+            return resp->rfind("OK", 0) == 0 ? 0 : 1;
+        }
+        bool enable = (mode != "off" && mode != "0" && mode != "false");
+        bool ok = hal->harden_wifi_power_management(enable);
+        std::cout << (ok ? "Wi-Fi power management updated.\n" : "Failed (run as Administrator).\n");
+        return ok ? 0 : 1;
+    }
+
+    if (sub == "qr") {
+        std::string ssid = (arg_idx + 2 < argc) ? argv[arg_idx + 2] : "";
+        std::string payload;
+        if (auto resp = starnet::IpcClient::send_command(
+                endpoint, "wifi-qr-hex " + (ssid.empty() ? "-" : starnet::ipc_hex_encode(ssid)))) {
+            if (resp->rfind("OK ", 0) == 0) {
+                payload = resp->substr(3);
+                while (!payload.empty() && (payload.back() == '\n' || payload.back() == '\r')) payload.pop_back();
+            }
+        }
+        if (payload.empty()) {
+            if (ssid.empty()) {
+                for (const auto& w : hal->scan_wifi()) {
+                    if (w.connected) { ssid = w.ssid; break; }
+                }
+            }
+            if (ssid.empty()) {
+                std::cerr << "Specify an SSID or connect to Wi-Fi first.\n";
+                return 1;
+            }
+            std::string key, auth = "OPEN";
+            for (const auto& p : hal->list_wifi_profiles(true)) {
+                if (p.name == ssid || p.ssid == ssid) { key = p.key; auth = p.auth; break; }
+            }
+            payload = starnet::QrCode::format_wifi_payload(ssid, key, auth, false);
+        }
+        auto qr = starnet::QrCode::encode_text(payload);
+        if (qr.empty()) {
+            std::cerr << "Failed to generate QR code.\n";
+            return 1;
+        }
+        std::cout << "Wi-Fi QR Payload: " << payload << "\n\n"
+                  << starnet::QrCode::render_unicode_terminal(qr, 2);
+        return 0;
+    }
+
+    std::cerr << "Unknown wifi subcommand '" << sub << "'. Run 'starnet --help'.\n";
+    return 1;
 }
 
 int run_swap(int argc, char* argv[], int arg_idx, const char* argv0) {
     if (arg_idx + 1 >= argc) {
         std::cerr << "Usage:\n"
                   << "  starnet swap status [--state-dir <dir>]\n"
-                  << "  starnet swap apply <dll_or_path> [--proxy <path>] [--rename-to <name>] [--dir <dir>|--wow64] [--state-dir <dir>]\n"
+                  << "  starnet swap verify [--repair] [--state-dir <dir>]\n"
+                  << "  starnet swap apply <dll_or_path> [--proxy <path>] [--rename-to <name>] [--dir <dir>|--wow64|--both] [--state-dir <dir>]\n"
                   << "  starnet swap restore <dll_or_path | --all> [--state-dir <dir>]\n";
         return 1;
     }
@@ -238,6 +507,8 @@ int run_swap(int argc, char* argv[], int arg_idx, const char* argv0) {
     std::string rename_to;
     std::string override_dir;
     bool restore_all_flag = false;
+    bool repair_flag = false;
+    bool both_flag = false;
 
     for (int i = arg_idx + 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -256,6 +527,10 @@ int run_swap(int argc, char* argv[], int arg_idx, const char* argv0) {
 #else
             override_dir = "/tmp";
 #endif
+        } else if (a == "--both") {
+            both_flag = true;
+        } else if (a == "--repair") {
+            repair_flag = true;
         } else if (a == "--all") {
             restore_all_flag = true;
         } else if (target_arg.empty() && !a.empty() && a[0] != '-') {
@@ -289,32 +564,57 @@ int run_swap(int argc, char* argv[], int arg_idx, const char* argv0) {
         return 0;
     }
 
+    if (sub == "verify") {
+        auto results = mgr.verify_and_repair(repair_flag);
+        if (results.empty()) {
+            std::cout << "[StarNet Swap] No tracked replacements to verify.\n";
+            return 0;
+        }
+        int fails = 0;
+        for (const auto& r : results) {
+            std::cout << "[StarNet Swap] " << r.message << "\n";
+            if (!r.ok) ++fails;
+        }
+        return fails == 0 ? 0 : 1;
+    }
+
     if (sub == "apply") {
         if (target_arg.empty()) {
             std::cerr << "Error: specify a DLL name or path (e.g., wlanapi.dll, dnsapi.dll, or full path).\n";
             return 1;
         }
-        std::string resolved_target = starnet::DllSwapManager::resolve_target_path(target_arg, override_dir);
-        if (proxy_arg.empty()) {
-            proxy_arg = default_proxy_for_dll(executable_dir(argv0), resolved_target);
+        auto do_one = [&](const std::string& dir) -> int {
+            std::string resolved_target = starnet::DllSwapManager::resolve_target_path(target_arg, dir);
+            std::string p_src = proxy_arg.empty() ? default_proxy_for_dll(executable_dir(argv0), resolved_target) : proxy_arg;
+            if (p_src.empty()) {
+                std::cerr << "Error: no built-in proxy for '" << target_arg
+                          << "'. Provide --proxy <path_to_replacement_dll>.\n";
+                return 1;
+            }
+            auto res = mgr.apply_swap(resolved_target, p_src, rename_to);
+            if (!res.ok) {
+                std::cerr << "[StarNet Swap] FAILED: " << res.message << "\n";
+                return 1;
+            }
+            std::cout << "[StarNet Swap] OK: " << res.message << "\n"
+                      << "  Target       : " << res.record.target_path << "\n"
+                      << "  Renamed Orig : " << res.record.renamed_orig_path << "\n"
+                      << "  Backup Copy  : " << res.record.backup_copy_path << "\n"
+                      << "  Orig SHA-256 : " << res.record.original_sha256 << "\n"
+                      << "  Reverse with : starnet swap restore \"" << res.record.target_path << "\"\n";
+            return 0;
+        };
+
+        int rc = do_one(override_dir);
+        if (both_flag) {
+#ifdef _WIN32
+            const char* wr = std::getenv("SystemRoot");
+            std::string wow = (wr && wr[0]) ? (std::string(wr) + R"(\SysWOW64)") : R"(C:\Windows\SysWOW64)";
+            int rc2 = do_one(wow);
+            if (rc == 0) rc = rc2;
+#endif
         }
-        if (proxy_arg.empty()) {
-            std::cerr << "Error: no built-in proxy for '" << target_arg
-                      << "'. Provide --proxy <path_to_replacement_dll>.\n";
-            return 1;
-        }
-        auto res = mgr.apply_swap(resolved_target, proxy_arg, rename_to);
-        if (!res.ok) {
-            std::cerr << "[StarNet Swap] FAILED: " << res.message << "\n";
-            return 1;
-        }
-        std::cout << "[StarNet Swap] OK: " << res.message << "\n"
-                  << "  Target       : " << res.record.target_path << "\n"
-                  << "  Renamed Orig : " << res.record.renamed_orig_path << "\n"
-                  << "  Backup Copy  : " << res.record.backup_copy_path << "\n"
-                  << "  Orig SHA-256 : " << res.record.original_sha256 << "\n"
-                  << "  Reverse with : starnet swap restore \"" << res.record.target_path << "\"\n";
-        return 0;
+        return rc;
     }
 
     if (sub == "restore") {
@@ -351,7 +651,7 @@ int run_swap(int argc, char* argv[], int arg_idx, const char* argv0) {
         return 0;
     }
 
-    std::cerr << "Unknown swap action '" << sub << "'. Expected: status, apply, or restore.\n";
+    std::cerr << "Unknown swap action '" << sub << "'. Expected: status, verify, apply, or restore.\n";
     return 1;
 }
 
@@ -365,11 +665,24 @@ int main(int argc, char* argv[]) {
 
     auto def_cfg = starnet::Config::load_default();
     std::string endpoint = def_cfg.ipc_endpoint;
+    std::string pin = def_cfg.pairing_pin;
     int arg_idx = 1;
 
-    if (std::string(argv[arg_idx]) == "--ipc" && arg_idx + 2 < argc) {
-        endpoint = argv[arg_idx + 1];
-        arg_idx += 2;
+    while (arg_idx < argc) {
+        std::string a = argv[arg_idx];
+        if (a == "--ipc" && arg_idx + 2 < argc) {
+            endpoint = argv[arg_idx + 1];
+            arg_idx += 2;
+        } else if (a == "--pin" && arg_idx + 2 < argc) {
+            pin = argv[arg_idx + 1];
+            arg_idx += 2;
+        } else {
+            break;
+        }
+    }
+    if (arg_idx >= argc) {
+        print_help();
+        return 0;
     }
 
     std::string cmd = argv[arg_idx];
@@ -383,9 +696,15 @@ int main(int argc, char* argv[]) {
     if (cmd == "ipconfig") return run_ipconfig();
     if (cmd == "arp")      return run_arp();
     if (cmd == "route")    return run_route();
-    if (cmd == "netstat")  return run_netstat();
+    if (cmd == "netstat") {
+        bool show_procs = (arg_idx + 1 < argc && (std::string(argv[arg_idx + 1]) == "-p" ||
+                                                  std::string(argv[arg_idx + 1]) == "-o" ||
+                                                  std::string(argv[arg_idx + 1]) == "-b"));
+        return run_netstat(show_procs);
+    }
     if (cmd == "doctor")   return run_doctor();
     if (cmd == "swap")     return run_swap(argc, argv, arg_idx, argv[0]);
+    if (cmd == "wifi")     return run_wifi(argc, argv, arg_idx, endpoint);
 
     if (cmd == "ping") {
         if (arg_idx + 1 >= argc) {
@@ -396,14 +715,22 @@ int main(int argc, char* argv[]) {
         return run_ping(argv[arg_idx + 1], cnt);
     }
 
+    if (cmd == "traceroute" || cmd == "tracert") {
+        if (arg_idx + 1 >= argc) {
+            std::cerr << "Usage: starnet traceroute <host_or_ip> [max_hops]\n";
+            return 1;
+        }
+        int hops = (arg_idx + 2 < argc) ? std::clamp(std::atoi(argv[arg_idx + 2]), 1, 64) : 20;
+        return run_traceroute(argv[arg_idx + 1], hops);
+    }
+
     if (cmd == "nslookup") {
         if (arg_idx + 1 >= argc) {
             std::cerr << "Usage: starnet nslookup <hostname>\n";
             return 1;
         }
-        starnet_shim_init(STARNET_DNS_PORT);
         uint32_t ip = 0;
-        if (starnet_shim_resolve_ipv4(argv[arg_idx + 1], &ip) == STARNET_OK) {
+        if (resolve_host_ipv4(argv[arg_idx + 1], ip)) {
             std::cout << "Name:    " << argv[arg_idx + 1] << "\n"
                       << "Address: " << starnet::format_ipv4(ip) << "\n";
             return 0;
@@ -412,20 +739,142 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (cmd == "wifi") {
-        auto hal = starnet::create_platform_net_hal();
-        auto nets = hal->scan_wifi();
-        if (nets.empty()) {
-            std::cout << "No Wi-Fi networks found (or no WLAN adapter present).\n";
+    if (cmd == "flushdns") {
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "flushdns")) {
+            std::cout << *resp;
             return 0;
         }
-        std::cout << "SSID                             Signal  Auth       Status\n";
-        for (const auto& n : nets) {
-            std::cout << std::left << std::setw(33) << n.ssid
-                      << std::setw(8) << (std::to_string(n.signal_quality) + "%")
-                      << std::setw(11) << n.auth
-                      << (n.connected ? "Connected" : "-") << "\n";
+        auto hal = starnet::create_platform_net_hal();
+        bool ok = hal->flush_dns_cache();
+        std::cout << (ok ? "Flushed Windows DNS resolver cache.\n" : "Flush DNS cache skipped/unsupported.\n");
+        return ok ? 0 : 1;
+    }
+
+    if (cmd == "captive") {
+        auto hal = starnet::create_platform_net_hal();
+        auto url = hal->check_captive_portal();
+        if (url.has_value()) {
+            std::cout << "Captive portal detected: " << *url << "\n";
+            return 0;
         }
+        std::cout << "No captive portal detected (clean internet connectivity).\n";
+        return 0;
+    }
+
+    if (cmd == "net-reset") {
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "net-reset")) {
+            std::cout << *resp;
+            return 0;
+        }
+        auto hal = starnet::create_platform_net_hal();
+        std::cout << hal->network_nuclear_reset();
+        return 0;
+    }
+
+    if (cmd == "adapter") {
+        if (arg_idx + 1 >= argc) {
+            std::cerr << "Usage: starnet adapter <enable <name> | disable <name> | renew [if_index] | dns <name> <ip1,ip2|auto>>\n";
+            return 1;
+        }
+        std::string sub = argv[arg_idx + 1];
+        auto hal = starnet::create_platform_net_hal();
+        if ((sub == "enable" || sub == "disable") && arg_idx + 2 < argc) {
+            std::string name = argv[arg_idx + 2];
+            if (auto resp = starnet::IpcClient::send_command(endpoint, "adapter-" + sub + " " + name)) {
+                std::cout << *resp;
+                return resp->rfind("OK", 0) == 0 ? 0 : 1;
+            }
+            bool ok = hal->set_adapter_enabled(name, sub == "enable");
+            std::cout << (ok ? "OK\n" : "Failed (run as Administrator).\n");
+            return ok ? 0 : 1;
+        }
+        if (sub == "renew") {
+            uint32_t idx = (arg_idx + 2 < argc) ? static_cast<uint32_t>(std::stoul(argv[arg_idx + 2])) : 0;
+            if (auto resp = starnet::IpcClient::send_command(endpoint, "dhcp-renew " + std::to_string(idx))) {
+                std::cout << *resp;
+                return resp->rfind("OK", 0) == 0 ? 0 : 1;
+            }
+            bool ok = hal->renew_dhcp(idx, false);
+            std::cout << (ok ? "DHCP renewed.\n" : "DHCP renew failed.\n");
+            return ok ? 0 : 1;
+        }
+        if (sub == "dns" && arg_idx + 3 < argc) {
+            std::string adapter = argv[arg_idx + 2];
+            std::string csv = argv[arg_idx + 3];
+            if (auto resp = starnet::IpcClient::send_command(endpoint, "dns-set " + adapter + " " + csv)) {
+                std::cout << *resp;
+                return resp->rfind("OK", 0) == 0 ? 0 : 1;
+            }
+            std::vector<uint32_t> ips;
+            if (csv != "auto" && csv != "dhcp") {
+                std::stringstream ss(csv);
+                std::string tok;
+                while (std::getline(ss, tok, ',')) {
+                    uint32_t ip = 0;
+                    if (starnet::parse_ipv4(tok, ip)) ips.push_back(ip);
+                }
+            }
+            bool ok = hal->configure_dns_servers(adapter, ips);
+            std::cout << (ok ? "DNS servers updated.\n" : "Failed (run as Administrator).\n");
+            return ok ? 0 : 1;
+        }
+        std::cerr << "Invalid adapter arguments.\n";
+        return 1;
+    }
+
+    if (cmd == "wol") {
+        if (arg_idx + 1 >= argc) {
+            std::cerr << "Usage: starnet wol <peer_name | mac_address>\n";
+            return 1;
+        }
+        std::string target = argv[arg_idx + 1];
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "wol " + target)) {
+            std::cout << *resp;
+            return resp->rfind("OK", 0) == 0 ? 0 : 1;
+        }
+        starnet_mac_t mac{};
+        if (!starnet::parse_mac(target, mac)) {
+            std::cerr << "Invalid MAC address (or daemon not running for peer lookup): " << target << "\n";
+            return 1;
+        }
+        auto hal = starnet::create_platform_net_hal();
+        bool ok = hal->send_wake_on_lan(mac);
+        std::cout << (ok ? ("Sent Wake-on-LAN magic packet to " + target + "\n") : "Failed to send WoL packet.\n");
+        return ok ? 0 : 1;
+    }
+
+    if (cmd == "speedtest") {
+        if (arg_idx + 1 >= argc) {
+            std::cerr << "Usage: starnet speedtest <peer_ip> [megabytes]\n";
+            return 1;
+        }
+        std::string host = argv[arg_idx + 1];
+        uint32_t mb = (arg_idx + 2 < argc) ? static_cast<uint32_t>(std::stoul(argv[arg_idx + 2])) : 16;
+        std::cout << "Running StarNet LAN speedtest (" << mb << " MB) against " << host << "...\n";
+        auto res = starnet::FileShareClient::run_speedtest(host, STARNET_FILESHARE_PORT, mb, pin);
+        if (!res.ok) {
+            std::cerr << "Speedtest failed: " << res.error << "\n";
+            return 1;
+        }
+        std::cout << std::fixed << std::setprecision(1)
+                  << "  Download : " << res.download_mbps << " Mbps\n"
+                  << "  Upload   : " << res.upload_mbps << " Mbps\n";
+        return 0;
+    }
+
+    if (cmd == "pin") {
+        if (arg_idx + 1 >= argc) {
+            std::cerr << "Usage: starnet pin <set <pin> | clear>\n";
+            return 1;
+        }
+        std::string sub = argv[arg_idx + 1];
+        std::string ipc_cmd;
+        if (sub == "clear") ipc_cmd = "pin-clear";
+        else if (sub == "set" && arg_idx + 2 < argc) ipc_cmd = "pin-set " + std::string(argv[arg_idx + 2]);
+        else { std::cerr << "Usage: starnet pin <set <pin> | clear>\n"; return 1; }
+        auto resp = starnet::IpcClient::send_command(endpoint, ipc_cmd);
+        if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+        std::cout << *resp;
         return 0;
     }
 
@@ -437,13 +886,24 @@ int main(int argc, char* argv[]) {
         }
         std::string sub = argv[arg_idx + 1];
         if (sub == "stop") {
+            if (auto resp = starnet::IpcClient::send_command(endpoint, "hotspot-stop")) {
+                std::cout << *resp;
+                return resp->rfind("OK", 0) == 0 ? 0 : 1;
+            }
             bool ok = hal->set_wifi_hotspot(false, "", "");
             std::cout << (ok ? "Hotspot stopped.\n" : "Failed to stop hotspot.\n");
             return ok ? 0 : 1;
         }
         if (sub == "start" && arg_idx + 3 < argc) {
-            bool ok = hal->set_wifi_hotspot(true, argv[arg_idx + 2], argv[arg_idx + 3]);
-            std::cout << (ok ? "Hotspot started.\n" : "Failed to start hotspot (check WLAN Hosted Network support / Admin).\n");
+            std::string ssid = argv[arg_idx + 2];
+            std::string pass = argv[arg_idx + 3];
+            if (auto resp = starnet::IpcClient::send_command(
+                    endpoint, "hotspot-start-hex " + starnet::ipc_hex_encode(ssid) + " " + starnet::ipc_hex_encode(pass))) {
+                std::cout << *resp;
+                return resp->rfind("OK", 0) == 0 ? 0 : 1;
+            }
+            bool ok = hal->set_wifi_hotspot(true, ssid, pass);
+            std::cout << (ok ? "Hotspot started.\n" : "Failed to start hotspot (check Wi-Fi driver / Admin).\n");
             return ok ? 0 : 1;
         }
         std::cerr << "Usage: starnet hotspot <start <ssid> <passphrase> | stop>\n";
@@ -540,15 +1000,14 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         int status = 0;
-        auto body = starnet::FileShareClient::http_get(argv[arg_idx + 1], STARNET_FILESHARE_PORT,
-                                                       argv[arg_idx + 2], status);
-        if (!body.has_value() || status != 200) {
+        uint64_t bytes = 0;
+        bool ok = starnet::FileShareClient::http_get_to_file(
+            argv[arg_idx + 1], STARNET_FILESHARE_PORT, argv[arg_idx + 2], argv[arg_idx + 3], status, &bytes, pin);
+        if (!ok) {
             std::cerr << "Download failed (HTTP " << status << ")\n";
             return 1;
         }
-        std::ofstream out(argv[arg_idx + 3], std::ios::binary | std::ios::trunc);
-        out.write(body->data(), static_cast<std::streamsize>(body->size()));
-        std::cout << "Downloaded " << body->size() << " bytes to " << argv[arg_idx + 3] << "\n";
+        std::cout << "Downloaded " << bytes << " bytes to " << argv[arg_idx + 3] << "\n";
         return 0;
     }
 
@@ -557,16 +1016,9 @@ int main(int argc, char* argv[]) {
             std::cerr << "Usage: starnet upload <ip> <url_path> <in_file>\n";
             return 1;
         }
-        std::ifstream in(argv[arg_idx + 3], std::ios::binary);
-        if (!in.is_open()) {
-            std::cerr << "Cannot open file: " << argv[arg_idx + 3] << "\n";
-            return 1;
-        }
-        std::ostringstream ss;
-        ss << in.rdbuf();
         int status = 0;
-        bool ok = starnet::FileShareClient::http_put(argv[arg_idx + 1], STARNET_FILESHARE_PORT,
-                                                     argv[arg_idx + 2], ss.str(), status);
+        bool ok = starnet::FileShareClient::http_put_file(
+            argv[arg_idx + 1], STARNET_FILESHARE_PORT, argv[arg_idx + 2], argv[arg_idx + 3], status, nullptr, pin);
         std::cout << (ok ? "Upload complete.\n" : ("Upload failed (HTTP " + std::to_string(status) + ")\n"));
         return ok ? 0 : 1;
     }

@@ -128,6 +128,20 @@ IcsTopology NatIcsEngine::plan_topology(const std::vector<NetworkInterface>& ifa
         NetworkInterface w = *best_wan;
         w.role = STARNET_ROLE_WAN_UPSTREAM;
         topo.wan = w;
+
+        // Avoid subnet collision if upstream WAN is already on the same subnet as our LAN gateway!
+        uint32_t lan_mask = starnet_prefix_to_mask(topo.prefix_len);
+        if (w.ipv4_addr != 0 && (w.ipv4_addr & lan_mask) == (topo.gateway_ip & lan_mask)) {
+            uint32_t cand1 = starnet_ipv4_make(192, 168, 138, 1);
+            uint32_t cand2 = starnet_ipv4_make(10, 137, 1, 1);
+            uint32_t wan_mask = w.ipv4_mask ? w.ipv4_mask : lan_mask;
+            if ((w.ipv4_addr & wan_mask) != (cand1 & wan_mask)) {
+                topo.gateway_ip = cand1;
+            } else {
+                topo.gateway_ip = cand2;
+            }
+            topo.prefix_len = 24;
+        }
     }
 
     // 2. Pick downstream LAN interfaces to share internet to automatically
@@ -222,10 +236,19 @@ IcsTopology NatIcsEngine::reconcile() {
     }
 
     if (cfg_.auto_ics) {
-        // Ensure firewall allows all StarNet protocols
-        hal_.ensure_firewall_rules(
-            {cfg_.file_share_port, cfg_.peripheral_port, cfg_.raw_print_port},
-            {cfg_.dhcp_port, cfg_.dns_port, cfg_.discovery_port, cfg_.mdns_port});
+        // Ensure firewall allows ALL active StarNet TCP & UDP protocols (including SMB2, proxy, NBNS/LLMNR/WSD/SSDP)
+        std::vector<uint16_t> tcp_ports = {cfg_.file_share_port, cfg_.peripheral_port, cfg_.raw_print_port};
+        if (cfg_.enable_smb2) tcp_ports.push_back(cfg_.smb2_port);
+        if (cfg_.enable_gateway_proxy) tcp_ports.push_back(cfg_.gateway_proxy_port);
+
+        std::vector<uint16_t> udp_ports = {cfg_.dhcp_port, cfg_.dns_port, cfg_.discovery_port, cfg_.mdns_port};
+        if (cfg_.enable_win_protocols) {
+            udp_ports.push_back(cfg_.nbns_port);
+            udp_ports.push_back(cfg_.llmnr_port);
+            udp_ports.push_back(cfg_.wsd_port);
+            udp_ports.push_back(cfg_.ssdp_port);
+        }
+        hal_.ensure_firewall_rules(tcp_ports, udp_ports);
 
         if (topo.wan.has_value()) {
             log_info("ICS", "WAN upstream detected: " + topo.wan->friendly_name +
@@ -244,21 +267,28 @@ IcsTopology NatIcsEngine::reconcile() {
                 hal_.configure_static_ipv4(lan.if_index, topo.gateway_ip, topo.prefix_len);
             }
 
+            uint32_t lan_mask = starnet_prefix_to_mask(topo.prefix_len);
+            uint32_t lan_net = topo.gateway_ip & lan_mask;
+
             NatRuleSpec nat_spec;
             nat_spec.name = "StarNet-AutoICS";
-            nat_spec.internal_subnet_cidr = cfg_.lan_subnet;
+            nat_spec.internal_subnet_cidr = format_ipv4(lan_net) + "/" + std::to_string(topo.prefix_len);
             nat_spec.wan_if_index = topo.wan ? topo.wan->if_index : 0;
             nat_spec.lan_if_index = topo.lan_shared.front().if_index;
             topo.nat_active = hal_.configure_nat(nat_spec);
 
-            // Configure and start DHCPv4 server for downstream devices
+            // Configure and start DHCPv4 server for downstream devices (re-base pool if subnet auto-shifted)
             DhcpConfig dhcp_cfg;
             dhcp_cfg.server_ip = topo.gateway_ip;
             dhcp_cfg.gateway_ip = topo.gateway_ip;
             dhcp_cfg.dns_ip = topo.gateway_ip;
-            dhcp_cfg.subnet_mask = starnet_prefix_to_mask(topo.prefix_len);
+            dhcp_cfg.subnet_mask = lan_mask;
             parse_ipv4(cfg_.dhcp_pool_start, dhcp_cfg.pool_start);
             parse_ipv4(cfg_.dhcp_pool_end, dhcp_cfg.pool_end);
+            if ((dhcp_cfg.pool_start & lan_mask) != lan_net || (dhcp_cfg.pool_end & lan_mask) != lan_net) {
+                dhcp_cfg.pool_start = lan_net | 50u;
+                dhcp_cfg.pool_end = lan_net | 240u;
+            }
             dhcp_cfg.lease_seconds = cfg_.dhcp_lease_seconds;
             dhcp_cfg.listen_port = cfg_.dhcp_port;
             dhcp_cfg.domain = cfg_.domain;
