@@ -122,3 +122,5 @@ iscc /DDistDir=..\dist installer\StarNetSetup.iss
 ## License
 
 MIT License — see [LICENSE](LICENSE).
+
+**Mirrors:** [GitHub](https://github.com/testednation/StarNet) · [GitLab](https://gitlab.com/ibay770/starnet) · [GitFlic](https://gitflic.ru/project/ibay770/starnet)
