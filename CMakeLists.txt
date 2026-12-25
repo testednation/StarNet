@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StarNet VERSION 1.4.1 LANGUAGES C CXX)
+project(StarNet VERSION 1.5.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -56,6 +56,7 @@ set(STARNET_CORE_SOURCES
     src/core/config.cpp
     src/core/socket_util.cpp
     src/core/dll_swap_manager.cpp
+    src/core/mesh_overlay.cpp
     src/core/qr_code.cpp
     src/ics/dhcp_server.cpp
     src/ics/dns_forwarder.cpp
@@ -66,6 +67,7 @@ set(STARNET_CORE_SOURCES
     src/sharing/file_share_engine.cpp
     src/sharing/smb2_server.cpp
     src/sharing/peripheral_engine.cpp
+    src/sharing/kvm_engine.cpp
     src/service/ipc_control.cpp
     src/service/service_host.cpp
     src/hal/net_hal_common.cpp
@@ -113,13 +115,19 @@ if(WIN32)
     set_target_properties(starnet_ws2_shim PROPERTIES PREFIX "")
 endif()
 
-# Drop-in Windows networking DLL proxies (wlanapi.dll & dnsapi.dll replacements with forwarding)
+# Drop-in Windows networking DLL proxies & Explorer COM Shell Namespace Extension
 if(WIN32)
-    set(WLAN_PROXY_SRCS src/proxies/wlanapi_proxy.c ${STARNET_XP_COMPAT_OBJS})
-    set(DNS_PROXY_SRCS  src/proxies/dnsapi_proxy.c  ${STARNET_XP_COMPAT_OBJS})
+    set(WLAN_PROXY_SRCS   src/proxies/wlanapi_proxy.c  ${STARNET_XP_COMPAT_OBJS})
+    set(DNS_PROXY_SRCS    src/proxies/dnsapi_proxy.c   ${STARNET_XP_COMPAT_OBJS})
+    set(IPHLP_PROXY_SRCS  src/proxies/iphlpapi_proxy.c ${STARNET_XP_COMPAT_OBJS})
+    set(WS2_PROXY_SRCS    src/proxies/ws2_32_proxy.c   ${STARNET_XP_COMPAT_OBJS})
+    set(SHELL_EXT_SRCS    src/shell/starnet_shell_ext.cpp src/shell/starnet_shell_ext.def
+                          ${STARNET_XP_COMPAT_OBJS} ${STARNET_WIN_RESOURCES})
     if(MSVC)
-        list(APPEND WLAN_PROXY_SRCS src/proxies/wlanapi_proxy.def)
-        list(APPEND DNS_PROXY_SRCS  src/proxies/dnsapi_proxy.def)
+        list(APPEND WLAN_PROXY_SRCS  src/proxies/wlanapi_proxy.def)
+        list(APPEND DNS_PROXY_SRCS   src/proxies/dnsapi_proxy.def)
+        list(APPEND IPHLP_PROXY_SRCS src/proxies/iphlpapi_proxy.def)
+        list(APPEND WS2_PROXY_SRCS   src/proxies/ws2_32_proxy.def)
     endif()
 
     add_library(starnet_wlanapi_proxy SHARED ${WLAN_PROXY_SRCS})
@@ -130,9 +138,24 @@ if(WIN32)
     target_link_libraries(starnet_dnsapi_proxy PRIVATE ws2_32 kernel32)
     set_target_properties(starnet_dnsapi_proxy PROPERTIES PREFIX "")
 
+    add_library(starnet_iphlpapi_proxy SHARED ${IPHLP_PROXY_SRCS})
+    target_link_libraries(starnet_iphlpapi_proxy PRIVATE kernel32)
+    set_target_properties(starnet_iphlpapi_proxy PROPERTIES PREFIX "")
+
+    add_library(starnet_ws2_32_proxy SHARED ${WS2_PROXY_SRCS})
+    target_link_libraries(starnet_ws2_32_proxy PRIVATE kernel32)
+    set_target_properties(starnet_ws2_32_proxy PROPERTIES PREFIX "")
+
+    add_library(starnet_shell_ext SHARED ${SHELL_EXT_SRCS})
+    target_link_libraries(starnet_shell_ext PRIVATE ole32 shell32 shlwapi advapi32 user32 gdi32 uuid)
+    set_target_properties(starnet_shell_ext PROPERTIES PREFIX "")
+
     if(MINGW)
         target_link_options(starnet_wlanapi_proxy PRIVATE -Wl,--kill-at)
         target_link_options(starnet_dnsapi_proxy PRIVATE -Wl,--kill-at)
+        target_link_options(starnet_iphlpapi_proxy PRIVATE -Wl,--kill-at)
+        target_link_options(starnet_ws2_32_proxy PRIVATE -Wl,--kill-at)
+        target_link_options(starnet_shell_ext PRIVATE -Wl,--kill-at -Wl,--enable-stdcall-fixup)
     endif()
 endif()
 
@@ -180,7 +203,14 @@ endif()
 
 set(STARNET_INSTALL_TARGETS starnetd starnet starnet_ws2_shim)
 if(WIN32)
-    list(APPEND STARNET_INSTALL_TARGETS starnet_tray starnet_wlanapi_proxy starnet_dnsapi_proxy)
+    list(APPEND STARNET_INSTALL_TARGETS
+        starnet_tray
+        starnet_wlanapi_proxy
+        starnet_dnsapi_proxy
+        starnet_iphlpapi_proxy
+        starnet_ws2_32_proxy
+        starnet_shell_ext
+    )
 endif()
 
 install(TARGETS ${STARNET_INSTALL_TARGETS}

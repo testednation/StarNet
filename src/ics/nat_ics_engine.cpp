@@ -106,28 +106,52 @@ IcsTopology NatIcsEngine::plan_topology(const std::vector<NetworkInterface>& ifa
         topo.gateway_ip = starnet_ipv4_make(192, 168, 137, 1);
     }
 
-    // 1. Pick WAN upstream adapter
-    const NetworkInterface* best_wan = nullptr;
+    // 1. Collect all healthy WAN upstream candidates (Ethernet, Wi-Fi, USB RNDIS tethering) ranked by metric
+    std::vector<NetworkInterface> wan_candidates;
     for (const auto& iface : ifaces) {
         if (iface.kind == STARNET_ADAPTER_LOOPBACK) continue;
         if (!cfg.wan_interface.empty()) {
             if (iface.friendly_name == cfg.wan_interface || iface.name == cfg.wan_interface) {
-                best_wan = &iface;
-                break;
+                if (iface.oper_up && iface.ipv4_addr != 0) {
+                    wan_candidates.insert(wan_candidates.begin(), iface);
+                }
+            } else if (iface.oper_up && iface.has_default_gateway && iface.ipv4_addr != 0) {
+                wan_candidates.push_back(iface);
             }
             continue;
         }
         if (iface.oper_up && iface.has_default_gateway && iface.ipv4_addr != 0) {
-            if (!best_wan || iface.metric < best_wan->metric) {
-                best_wan = &iface;
-            }
+            wan_candidates.push_back(iface);
         }
     }
 
-    if (best_wan) {
-        NetworkInterface w = *best_wan;
+    if (cfg.wan_interface.empty()) {
+        std::sort(wan_candidates.begin(), wan_candidates.end(),
+                  [](const NetworkInterface& a, const NetworkInterface& b) {
+                      if (a.metric != b.metric) return a.metric < b.metric;
+                      return a.if_index < b.if_index;
+                  });
+    } else if (wan_candidates.size() > 1) {
+        std::sort(wan_candidates.begin() + 1, wan_candidates.end(),
+                  [](const NetworkInterface& a, const NetworkInterface& b) {
+                      if (a.metric != b.metric) return a.metric < b.metric;
+                      return a.if_index < b.if_index;
+                  });
+    }
+
+    if (!wan_candidates.empty()) {
+        NetworkInterface w = wan_candidates[0];
         w.role = STARNET_ROLE_WAN_UPSTREAM;
         topo.wan = w;
+        if (!cfg.wan_interface.empty() &&
+            w.friendly_name != cfg.wan_interface && w.name != cfg.wan_interface) {
+            topo.failover_active = true;
+        }
+        for (size_t i = 1; i < wan_candidates.size(); ++i) {
+            NetworkInterface bw = wan_candidates[i];
+            bw.role = STARNET_ROLE_WAN_UPSTREAM;
+            topo.backup_wans.push_back(std::move(bw));
+        }
 
         // Avoid subnet collision if upstream WAN is already on the same subnet as our LAN gateway!
         uint32_t lan_mask = starnet_prefix_to_mask(topo.prefix_len);
@@ -153,9 +177,15 @@ IcsTopology NatIcsEngine::plan_topology(const std::vector<NetworkInterface>& ifa
                            });
     };
 
+    auto is_backup_wan = [&](uint32_t if_index) {
+        return std::any_of(topo.backup_wans.begin(), topo.backup_wans.end(),
+                           [&](const NetworkInterface& b) { return b.if_index == if_index; });
+    };
+
     for (auto iface : ifaces) {
         if (iface.kind == STARNET_ADAPTER_LOOPBACK) continue;
         if (topo.wan.has_value() && iface.if_index == topo.wan->if_index) continue;
+        if (is_backup_wan(iface.if_index) && !is_explicit_lan(iface)) continue;
 
         bool selected = false;
         if (!cfg.lan_interfaces.empty()) {

@@ -273,7 +273,7 @@ std::optional<std::string> WindowsNetProtocols::handle_wsd_packet(const std::str
         << "<soap:Body><wsd:ProbeMatches><wsd:ProbeMatch>"
         << "<wsa:EndpointReference><wsa:Address>urn:uuid:" << cfg_copy.uuid << "</wsa:Address></wsa:EndpointReference>"
         << "<wsd:Types>wsdp:Device pub:Computer</wsd:Types>"
-        << "<wsd:XAddrs>http://" << ip_str << ":" << cfg_copy.http_port << "/</wsd:XAddrs>"
+        << "<wsd:XAddrs>http://" << ip_str << ":" << cfg_copy.http_port << "/__starnet/wsd-meta</wsd:XAddrs>"
         << "<wsd:MetadataVersion>1</wsd:MetadataVersion>"
         << "<pub:Computer>" << cfg_copy.hostname << "/" << cfg_copy.workgroup << "</pub:Computer>"
         << "</wsd:ProbeMatch></wsd:ProbeMatches></soap:Body></soap:Envelope>";
@@ -295,11 +295,150 @@ std::optional<std::string> WindowsNetProtocols::handle_ssdp_packet(const std::st
     oss << "HTTP/1.1 200 OK\r\n"
         << "CACHE-CONTROL: max-age=1800\r\n"
         << "EXT:\r\n"
-        << "LOCATION: http://" << ip_str << ":" << cfg_copy.http_port << "/\r\n"
+        << "LOCATION: http://" << ip_str << ":" << cfg_copy.http_port << "/__starnet/upnp-device.xml\r\n"
         << "SERVER: StarNet/" << STARNET_VERSION_STR << " UPnP/1.1 " << cfg_copy.hostname << "\r\n"
         << "ST: upnp:rootdevice\r\n"
         << "USN: uuid:" << cfg_copy.uuid << "::upnp:rootdevice\r\n\r\n";
     return oss.str();
+}
+
+std::string WindowsNetProtocols::build_wsd_hello(const std::string& hostname, const std::string& uuid,
+                                                 uint32_t ipv4_host, uint16_t http_port) const {
+    std::string wg;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        wg = cfg_.workgroup;
+    }
+    std::string ip_str = format_ipv4(ipv4_host);
+    std::ostringstream oss;
+    oss << "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        << "<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\" "
+        << "xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" "
+        << "xmlns:wsd=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" "
+        << "xmlns:wsdp=\"http://schemas.xmlsoap.org/ws/2006/02/devprof\" "
+        << "xmlns:pub=\"http://schemas.microsoft.com/windows/pub/2005/07\">"
+        << "<soap:Header>"
+        << "<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>"
+        << "<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Hello</wsa:Action>"
+        << "<wsa:MessageID>urn:uuid:" << generate_uuid_v4() << "</wsa:MessageID>"
+        << "<wsd:AppSequence InstanceId=\"1\" MessageNumber=\"1\"/>"
+        << "</soap:Header>"
+        << "<soap:Body><wsd:Hello>"
+        << "<wsa:EndpointReference><wsa:Address>urn:uuid:" << uuid << "</wsa:Address></wsa:EndpointReference>"
+        << "<wsd:Types>wsdp:Device pub:Computer</wsd:Types>"
+        << "<wsd:XAddrs>http://" << ip_str << ":" << http_port << "/__starnet/wsd-meta</wsd:XAddrs>"
+        << "<wsd:MetadataVersion>1</wsd:MetadataVersion>"
+        << "<pub:Computer>" << hostname << "/" << wg << "</pub:Computer>"
+        << "</wsd:Hello></soap:Body></soap:Envelope>";
+    return oss.str();
+}
+
+std::string WindowsNetProtocols::build_ssdp_notify_alive(const std::string& hostname, const std::string& uuid,
+                                                         uint32_t ipv4_host, uint16_t http_port) const {
+    std::string ip_str = format_ipv4(ipv4_host);
+    std::ostringstream oss;
+    oss << "NOTIFY * HTTP/1.1\r\n"
+        << "HOST: 239.255.255.250:1900\r\n"
+        << "CACHE-CONTROL: max-age=1800\r\n"
+        << "LOCATION: http://" << ip_str << ":" << http_port << "/__starnet/upnp-device.xml\r\n"
+        << "NT: urn:schemas-upnp-org:device:Basic:1\r\n"
+        << "NTS: ssdp:alive\r\n"
+        << "SERVER: StarNet/" << STARNET_VERSION_STR << " UPnP/1.1 " << hostname << "\r\n"
+        << "USN: uuid:" << uuid << "::urn:schemas-upnp-org:device:Basic:1\r\n\r\n";
+    return oss.str();
+}
+
+void WindowsNetProtocols::announce_now() {
+    WindowsNetProtoConfig cfg_copy;
+    std::vector<PeerAnnouncement> peers_copy;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_copy = cfg_;
+        peers_copy = peers_;
+    }
+
+    auto send_mcast = [](const std::string& payload, const char* grp, uint16_t port) {
+        if (payload.empty() || port == 0) return;
+        auto s = create_udp_socket(0, 0, true, false);
+        if (!s.valid()) return;
+        uint32_t gip = 0;
+        if (!parse_ipv4(grp, gip)) return;
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(port);
+        dst.sin_addr.s_addr = htonl(gip);
+        sendto(s.get(), payload.data(), static_cast<int>(payload.size()), 0,
+               reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    };
+
+    auto announce_node = [&](const std::string& hname, const std::string& uid, uint32_t ip, uint16_t port) {
+        if (ip == 0 || hname.empty()) return;
+        if (cfg_copy.enable_wsd && cfg_copy.wsd_port != 0) {
+            send_mcast(build_wsd_hello(hname, uid, ip, port), WSD_SSDP_MCAST, cfg_copy.wsd_port);
+        }
+        if (cfg_copy.enable_ssdp && cfg_copy.ssdp_port != 0) {
+            send_mcast(build_ssdp_notify_alive(hname, uid, ip, port), WSD_SSDP_MCAST, cfg_copy.ssdp_port);
+        }
+    };
+
+    announce_node(cfg_copy.hostname, cfg_copy.uuid, cfg_copy.advertise_ipv4, cfg_copy.http_port);
+    for (const auto& p : peers_copy) {
+        announce_node(p.hostname, p.uuid.empty() ? cfg_copy.uuid : p.uuid, p.ipv4_host, p.http_port);
+    }
+}
+
+void WindowsNetProtocols::update_discovered_peers(const std::vector<PeerAnnouncement>& peers) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        peers_ = peers;
+    }
+    sync_explorer_network_shortcuts(peers);
+}
+
+void WindowsNetProtocols::sync_explorer_network_shortcuts(const std::vector<PeerAnnouncement>& peers) {
+#ifdef _WIN32
+    // Creates Explorer "Network Shortcuts" (NetHood) folders pointing to each discovered StarNet peer
+    // so devices are immediately clickable in Explorer's Network / My Network Places on XP through Win11.
+    const char* appdata = std::getenv("APPDATA");
+    if (!appdata || !appdata[0]) return;
+
+    std::string nh_dir = std::string(appdata) + R"(\Microsoft\Windows\Network Shortcuts)";
+    auto to_wide = [](const std::string& s) {
+        if (s.empty()) return std::wstring();
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        if (n <= 1) return std::wstring();
+        std::wstring w(static_cast<size_t>(n - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+        return w;
+    };
+
+    CreateDirectoryW(to_wide(nh_dir).c_str(), nullptr);
+    for (const auto& p : peers) {
+        if (p.hostname.empty() || p.ipv4_host == 0) continue;
+        std::string safe = p.hostname;
+        for (char& c : safe) {
+            if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+                c = '_';
+            }
+        }
+        std::string folder = nh_dir + "\\StarNet - " + safe;
+        CreateDirectoryW(to_wide(folder).c_str(), nullptr);
+        // Write desktop.ini + target.url so Explorer opens the peer's live WebDAV/HTTP folder
+        std::string ip_str = format_ipv4(p.ipv4_host);
+        std::string url_file = folder + "\\Open Share.url";
+        HANDLE h = CreateFileW(to_wide(url_file).c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            std::string body = "[InternetShortcut]\r\nURL=http://" + ip_str + ":" +
+                               std::to_string(p.http_port) + "/\r\n";
+            DWORD written = 0;
+            WriteFile(h, body.data(), static_cast<DWORD>(body.size()), &written, nullptr);
+            CloseHandle(h);
+        }
+    }
+#else
+    (void)peers;
+#endif
 }
 
 bool WindowsNetProtocols::start() {
@@ -326,19 +465,34 @@ bool WindowsNetProtocols::start() {
     if (cfg_.enable_llmnr) launch_listener(llmnr_sock_, cfg_.llmnr_port, LLMNR_MCAST_GROUP, 1, "LLMNR");
     if (cfg_.enable_wsd)   launch_listener(wsd_sock_, cfg_.wsd_port, WSD_SSDP_MCAST, 2, "WS-Discovery");
     if (cfg_.enable_ssdp)  launch_listener(ssdp_sock_, cfg_.ssdp_port, WSD_SSDP_MCAST, 3, "SSDP/UPnP");
+    if (cfg_.enable_wsd || cfg_.enable_ssdp) {
+        workers_.emplace_back(&WindowsNetProtocols::announce_loop, this);
+    }
     return true;
 }
 
 void WindowsNetProtocols::stop() {
     running_.store(false);
-    nbns_sock_.reset();
-    llmnr_sock_.reset();
-    wsd_sock_.reset();
-    ssdp_sock_.reset();
     for (auto& t : workers_) {
         if (t.joinable()) t.join();
     }
     workers_.clear();
+    nbns_sock_.reset();
+    llmnr_sock_.reset();
+    wsd_sock_.reset();
+    ssdp_sock_.reset();
+}
+
+void WindowsNetProtocols::announce_loop() {
+    announce_now();
+    int ticks = 0;
+    while (running_.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (++ticks >= 150) { // Re-announce every 30s
+            ticks = 0;
+            announce_now();
+        }
+    }
 }
 
 void WindowsNetProtocols::udp_loop(starnet_socket_t fd, int kind) {

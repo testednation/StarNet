@@ -1,5 +1,6 @@
 #include "starnet/config.hpp"
 #include "starnet/discovery_engine.hpp"
+#include "starnet/dll_swap_manager.hpp"
 #include "starnet/file_share_engine.hpp"
 #include "starnet/ipc_control.hpp"
 #include "starnet/net_hal.hpp"
@@ -43,6 +44,9 @@ constexpr UINT ID_TRAY_OPEN_WIFI    = 1000;
 constexpr UINT ID_TRAY_OPEN_DEVICES = 1001;
 constexpr UINT ID_TRAY_OPEN_ADAPTER = 1002;
 constexpr UINT ID_TRAY_OPEN_STACK   = 1003;
+constexpr UINT ID_TRAY_OPEN_DLLS    = 1022;
+constexpr UINT ID_TRAY_EXPLORER_NET = 1023;
+constexpr UINT ID_TRAY_ADBLOCK      = 1024;
 constexpr UINT ID_TRAY_OPEN_SHARE   = 1004;
 constexpr UINT ID_TRAY_COPY_IP      = 1005;
 constexpr UINT ID_TRAY_CLIP_SYNC    = 1006;
@@ -80,7 +84,15 @@ enum class FlyoutTab {
     Wifi     = 0,
     Devices  = 1,
     Adapters = 2,
-    Stack    = 3
+    Stack    = 3,
+    Dlls     = 4
+};
+
+constexpr const char* kManagedDllNames[4] = {
+    "wlanapi.dll",
+    "dnsapi.dll",
+    "iphlpapi.dll",
+    "ws2_32.dll"
 };
 
 struct TrayPeer {
@@ -97,8 +109,14 @@ struct TrayPeer {
 struct CardLayout {
     RECT card_rect{};
     RECT wake_btn{};
+    RECT mount_btn{};
     RECT browse_btn{};
     RECT send_btn{};
+};
+
+struct DllRowLayout {
+    RECT row_rect{};
+    RECT action_btn{};
 };
 
 struct WifiRowLayout {
@@ -182,6 +200,8 @@ struct AppState {
     std::vector<std::string> status_lines;
     std::vector<std::string> lease_lines;
     bool hotspot_active = false;
+    bool adblock_enabled = false;
+    bool dll_swapped[4]{false, false, false, false};
 
     int selected_index = 0;
     int hover_index = -1;
@@ -196,7 +216,7 @@ struct AppState {
     RECT btn_refresh{};
     RECT btn_local_share{};
     RECT btn_close{};
-    RECT tab_rects[4]{};
+    RECT tab_rects[5]{};
     RECT btn_clipboard{};
     RECT btn_auto_clip{};
     RECT btn_wifi_scan{};
@@ -215,6 +235,10 @@ struct AppState {
     RECT btn_reconcile{};
     RECT btn_net_reset{};
     RECT btn_console{};
+    RECT btn_adblock_toggle{};
+    RECT btn_explorer_net{};
+    RECT btn_dll_restore_all{};
+    DllRowLayout dll_rows[4]{};
     RECT drop_zone{};
     std::vector<CardLayout> cards;
     std::vector<WifiRowLayout> wifi_rows;
@@ -956,6 +980,26 @@ void poll_state_once(bool include_wifi) {
         }
     }
 
+    // 4. Poll AdBlock status & System DLL replacement state
+    bool adblock_on = false;
+    if (connected) {
+        if (auto abr = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "adblock-status")) {
+            adblock_on = (abr->find("ENABLED") != std::string::npos);
+        }
+    }
+    bool swapped_flags[4]{false, false, false, false};
+    {
+        starnet::DllSwapManager swap_mgr;
+        auto swaps = swap_mgr.list_swaps();
+        for (const auto& r : swaps) {
+            std::string lp = r.target_path;
+            for (char& c : lp) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            for (int i = 0; i < 4; ++i) {
+                if (lp.find(kManagedDllNames[i]) != std::string::npos) swapped_flags[i] = true;
+            }
+        }
+    }
+
     auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(g_app.mu);
@@ -988,6 +1032,8 @@ void poll_state_once(bool include_wifi) {
         g_app.peers = std::move(fetched_peers);
         if (!st_lines.empty()) g_app.status_lines = std::move(st_lines);
         g_app.lease_lines = std::move(ls_lines);
+        g_app.adblock_enabled = adblock_on;
+        for (int i = 0; i < 4; ++i) g_app.dll_swapped[i] = swapped_flags[i];
 
         if (primary_wan) {
             g_app.wan_name = primary_wan->friendly_name;
@@ -1009,6 +1055,86 @@ void poll_state_once(bool include_wifi) {
     if (g_app.hwnd) {
         PostMessageW(g_app.hwnd, WM_STARNET_REFRESHED, 0, 0);
     }
+}
+
+std::wstring tray_exe_dir() {
+    wchar_t buf[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L".";
+    std::wstring s(buf, n);
+    auto pos = s.find_last_of(L"\\/");
+    return (pos == std::wstring::npos) ? L"." : s.substr(0, pos);
+}
+
+void open_explorer_network() {
+    std::wstring dir = tray_exe_dir();
+    std::wstring dll = dir + L"\\starnet_shell_ext.dll";
+    // Ensure Shell Namespace Extension is registered in HKCU/HKLM if present alongside tray exe
+    if (GetFileAttributesW(dll.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring reg_args = L"/s \"" + dll + L"\"";
+        ShellExecuteW(nullptr, L"open", L"regsvr32.exe", reg_args.c_str(), nullptr, SW_HIDE);
+    }
+    ShellExecuteW(nullptr, L"open", L"explorer.exe",
+                  L"shell:::{7E4A91B2-5C3D-4F88-9A12-3D6E8F0B4C51}", nullptr, SW_SHOWNORMAL);
+    {
+        std::lock_guard<std::mutex> lk(g_app.mu);
+        g_app.status_text = "Opened StarNet Network in Windows Explorer";
+    }
+    if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
+}
+
+void run_elevated_starnet_cli(const std::wstring& args, const std::string& status_msg) {
+    std::wstring cli = tray_exe_dir() + L"\\starnet.exe";
+    ShellExecuteW(g_app.hwnd, L"runas", cli.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+    {
+        std::lock_guard<std::mutex> lk(g_app.mu);
+        g_app.status_text = status_msg;
+    }
+    if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
+    std::thread([]() {
+        Sleep(1500);
+        poll_state_once(false);
+    }).detach();
+}
+
+void toggle_adblock_async() {
+    std::thread([]() {
+        bool cur = false;
+        { std::lock_guard<std::mutex> lk(g_app.mu); cur = g_app.adblock_enabled; }
+        std::string cmd = cur ? "adblock-off" : "adblock-on";
+        auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, cmd);
+        {
+            std::lock_guard<std::mutex> lk(g_app.mu);
+            if (r.has_value()) {
+                g_app.adblock_enabled = !cur;
+                g_app.status_text = g_app.adblock_enabled ? "DNS Ad/Tracker Blocker ENABLED"
+                                                          : "DNS Ad/Tracker Blocker disabled";
+            } else {
+                g_app.status_text = "Start StarNetService to toggle DNS AdBlocker";
+            }
+        }
+        PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
+        poll_state_once(false);
+    }).detach();
+}
+
+void mount_peer_share_async(const TrayPeer& peer) {
+    std::thread([peer]() {
+        std::string url = "http://" + peer.ip + ":" + std::to_string(peer.fs_port) + "/Public";
+        std::string err;
+        bool ok = starnet::map_network_drive(url, "Z:", &err);
+        if (!ok) {
+            std::string unc = "\\\\" + peer.ip + "\\Public";
+            ok = starnet::map_network_drive(unc, "Z:", &err);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_app.mu);
+            g_app.status_text = ok ? ("Mounted " + peer.name + " as drive Z:")
+                                   : ("Mount Z: failed: " + (err.empty() ? "check WebClient/SMB" : err));
+        }
+        if (ok) ShellExecuteW(nullptr, L"open", L"Z:\\", nullptr, nullptr, SW_SHOWNORMAL);
+        PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
+    }).detach();
 }
 
 void trigger_wifi_connect_async(const std::string& ssid, const std::string& pass,
@@ -1446,8 +1572,9 @@ void paint_flyout(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
 
     FlyoutTab tab = FlyoutTab::Wifi;
-    bool pinned = false, daemon_ok = false, hotspot_on = false, auto_clip = false;
+    bool pinned = false, daemon_ok = false, hotspot_on = false, auto_clip = false, adblock_on = false;
     bool hardened = false, scanning = false, join_hidden = false, show_pass = false, force_key = false;
+    bool dll_swapped[4]{false, false, false, false};
     std::string wan_name, wan_ip, wan_ipv6, status_copy, diag_alert, exp_ssid;
     double rx_kbps = 0, tx_kbps = 0;
     std::deque<double> rx_hist, tx_hist;
@@ -1483,6 +1610,8 @@ void paint_flyout(HWND hwnd) {
         lease_lines_copy = g_app.lease_lines;
         hotspot_on = g_app.hotspot_active;
         auto_clip = g_app.auto_clipboard_sync;
+        adblock_on = g_app.adblock_enabled;
+        for (int i = 0; i < 4; ++i) dll_swapped[i] = g_app.dll_swapped[i];
         selected = g_app.selected_index;
         hovered = g_app.hover_index;
         hover_wifi = g_app.hover_wifi_index;
@@ -1558,11 +1687,11 @@ void paint_flyout(HWND hwnd) {
     DrawTextW(mem, L"Share", -1, &g_app.btn_local_share, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     DrawTextW(mem, L"X", -1, &g_app.btn_close, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // ---- 4-TAB BAR (Wi-Fi | Devices | Adapters | Stack) ----
+    // ---- 5-TAB BAR (Wi-Fi | Devices | Adapters | Stack | DLLs) ----
     int tab_y = header_h + S(6);
-    int tab_w = (w - S(42)) / 4;
-    const wchar_t* tab_labels[4] = {L"Wi-Fi", L"Devices", L"Adapters", L"Stack"};
-    for (int i = 0; i < 4; ++i) {
+    int tab_w = (w - S(48)) / 5;
+    const wchar_t* tab_labels[5] = {L"Wi-Fi", L"Devices", L"Adapters", L"Stack", L"DLLs"};
+    for (int i = 0; i < 5; ++i) {
         g_app.tab_rects[i] = {S(12) + i * (tab_w + S(6)), tab_y, S(12) + i * (tab_w + S(6)) + tab_w, tab_y + tabbar_h - S(6)};
         bool active = (static_cast<int>(tab) == i);
         draw_rounded_box(mem, g_app.tab_rects[i],
@@ -1597,6 +1726,10 @@ void paint_flyout(HWND hwnd) {
     g_app.btn_reconcile = {};
     g_app.btn_net_reset = {};
     g_app.btn_console = {};
+    g_app.btn_adblock_toggle = {};
+    g_app.btn_explorer_net = {};
+    g_app.btn_dll_restore_all = {};
+    for (int i = 0; i < 4; ++i) g_app.dll_rows[i] = {};
 
     RECT desired_ssid_rc{};
     RECT desired_pass_rc{};
@@ -1902,17 +2035,18 @@ void paint_flyout(HWND hwnd) {
                 bool is_hov = (static_cast<int>(i) == hovered);
 
                 CardLayout cl{};
-                cl.card_rect = {S(14), y, w - S(14), y + card_h};
-                if (!p.mac.empty()) cl.wake_btn = {w - S(186), y + S(22), w - S(138), y + S(50)};
-                cl.browse_btn = {w - S(132), y + S(22), w - S(78), y + S(50)};
-                cl.send_btn   = {w - S(72),  y + S(22), w - S(22), y + S(50)};
+                cl.card_rect  = {S(14), y, w - S(14), y + card_h};
+                cl.browse_btn = {w - S(124), y + S(8),  w - S(76), y + S(33)};
+                cl.send_btn   = {w - S(70),  y + S(8),  w - S(22), y + S(33)};
+                cl.mount_btn  = {w - S(124), y + S(40), w - S(76), y + S(65)};
+                if (!p.mac.empty()) cl.wake_btn = {w - S(70), y + S(40), w - S(22), y + S(65)};
                 g_app.cards.push_back(cl);
 
                 COLORREF fill = is_sel ? RGB(28, 50, 82) : (is_hov ? RGB(30, 40, 56) : RGB(25, 32, 46));
                 COLORREF bdr  = is_sel ? RGB(56, 152, 255) : RGB(52, 65, 88);
                 draw_rounded_box(mem, cl.card_rect, fill, bdr, 8);
 
-                int text_r = p.mac.empty() ? (w - S(138)) : (w - S(192));
+                int text_r = w - S(132);
                 SelectObject(mem, g_app.font_bold);
                 SetTextColor(mem, RGB(242, 248, 255));
                 RECT nr{S(24), y + S(8), text_r, y + S(28)};
@@ -1929,31 +2063,37 @@ void paint_flyout(HWND hwnd) {
                 RECT dr{S(24), y + S(49), text_r, y + S(65)};
                 DrawTextW(mem, L"Drop files or folders (multi-GB streaming)", -1, &dr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
+                draw_rounded_box(mem, cl.browse_btn, RGB(40, 54, 78), RGB(76, 98, 134), 6);
+                draw_rounded_box(mem, cl.send_btn, RGB(22, 118, 210), RGB(64, 162, 255), 6);
+                draw_rounded_box(mem, cl.mount_btn, RGB(28, 72, 68), RGB(62, 164, 148), 6);
+                SetTextColor(mem, RGB(238, 246, 255));
+                DrawTextW(mem, L"Open", -1, &cl.browse_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(mem, L"Send", -1, &cl.send_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(mem, L"Z:", -1, &cl.mount_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 if (!p.mac.empty()) {
                     draw_rounded_box(mem, cl.wake_btn, RGB(52, 46, 78), RGB(114, 98, 168), 6);
                     SetTextColor(mem, RGB(226, 218, 255));
                     DrawTextW(mem, L"Wake", -1, &cl.wake_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
-                draw_rounded_box(mem, cl.browse_btn, RGB(40, 54, 78), RGB(76, 98, 134), 6);
-                draw_rounded_box(mem, cl.send_btn, RGB(22, 118, 210), RGB(64, 162, 255), 6);
-                SetTextColor(mem, RGB(238, 246, 255));
-                DrawTextW(mem, L"Open", -1, &cl.browse_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                DrawTextW(mem, L"Send", -1, &cl.send_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
                 y += card_h + card_gap;
             }
         }
 
         int cby = content_bottom - S(30);
-        g_app.btn_clipboard = {S(14), cby, w - S(124), content_bottom - S(2)};
-        g_app.btn_auto_clip = {w - S(118), cby, w - S(14), content_bottom - S(2)};
+        g_app.btn_clipboard    = {S(14), cby, S(186), content_bottom - S(2)};
+        g_app.btn_auto_clip    = {S(192), cby, S(282), content_bottom - S(2)};
+        g_app.btn_explorer_net = {S(288), cby, w - S(14), content_bottom - S(2)};
         draw_rounded_box(mem, g_app.btn_clipboard, RGB(30, 42, 62), RGB(66, 94, 136), 6);
         draw_rounded_box(mem, g_app.btn_auto_clip, auto_clip ? RGB(22, 126, 82) : RGB(30, 42, 62),
                          auto_clip ? RGB(74, 222, 128) : RGB(66, 94, 136), 6);
+        draw_rounded_box(mem, g_app.btn_explorer_net, RGB(26, 74, 138), RGB(72, 152, 244), 6);
         SelectObject(mem, g_app.font_small);
         SetTextColor(mem, RGB(196, 224, 255));
-        DrawTextW(mem, L"Sync Clipboard <-> LAN Mesh", -1, &g_app.btn_clipboard, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"Sync Clipboard", -1, &g_app.btn_clipboard, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         DrawTextW(mem, auto_clip ? L"Auto: ON" : L"Auto: OFF", -1, &g_app.btn_auto_clip, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(mem, RGB(240, 248, 255));
+        DrawTextW(mem, L"Explorer Net", -1, &g_app.btn_explorer_net, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     // ---- TAB 2: NETWORK ADAPTERS, QUICK DNS & ICS ----
@@ -2017,7 +2157,7 @@ void paint_flyout(HWND hwnd) {
     }
 
     // ---- TAB 3: INFO & STACK DIAGNOSTICS ----
-    else {
+    else if (tab == FlyoutTab::Stack) {
         int y = content_top;
         RECT box{S(14), y, w - S(14), content_bottom - S(40)};
         draw_rounded_box(mem, box, RGB(22, 29, 42), RGB(50, 64, 88), 8);
@@ -2062,11 +2202,86 @@ void paint_flyout(HWND hwnd) {
             }
         }
 
-        g_app.btn_console = {S(14), content_bottom - S(32), w - S(14), content_bottom - S(4)};
+        int bw = (w - S(40)) / 3;
+        int by = content_bottom - S(32);
+        g_app.btn_adblock_toggle = {S(14), by, S(14) + bw, by + S(28)};
+        g_app.btn_explorer_net   = {S(20) + bw, by, S(20) + bw * 2, by + S(28)};
+        g_app.btn_console        = {S(26) + bw * 2, by, w - S(14), by + S(28)};
+
+        draw_rounded_box(mem, g_app.btn_adblock_toggle, adblock_on ? RGB(22, 126, 82) : RGB(36, 48, 68),
+                         adblock_on ? RGB(74, 222, 128) : RGB(70, 92, 126), 6);
+        draw_rounded_box(mem, g_app.btn_explorer_net, RGB(26, 74, 138), RGB(72, 152, 244), 6);
         draw_rounded_box(mem, g_app.btn_console, RGB(28, 86, 156), RGB(68, 152, 242), 6);
+
         SelectObject(mem, g_app.font_small);
         SetTextColor(mem, RGB(240, 248, 255));
-        DrawTextW(mem, L"Open StarNet Status & Wi-Fi Diagnostics Console", -1, &g_app.btn_console,
+        DrawTextW(mem, adblock_on ? L"AdBlock: ON" : L"AdBlock: OFF", -1, &g_app.btn_adblock_toggle,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"Explorer Net", -1, &g_app.btn_explorer_net,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"Diagnostics", -1, &g_app.btn_console,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // ---- TAB 4: DROP-IN SYSTEM DLLs & EXPLORER SHELL NAMESPACE ----
+    else {
+        int y = content_top;
+        SelectObject(mem, g_app.font_bold);
+        SetTextColor(mem, RGB(180, 208, 245));
+        RECT h1{S(16), y, w - S(16), y + S(18)};
+        DrawTextW(mem, L"Drop-In Windows System DLL Replacements", -1, &h1, DT_LEFT | DT_SINGLELINE);
+        y += S(22);
+
+        const wchar_t* dll_desc[4] = {
+            L"Wi-Fi Native API proxy (Win11 24H2 Location bypass)",
+            L"DNS Resolver proxy (*.starnet / AdBlock / cache)",
+            L"IP Helper proxy (Adapter & routing hooks)",
+            L"Winsock2 proxy (Per-app NIC bind & SOCKS5 policy)"
+        };
+
+        for (int i = 0; i < 4; ++i) {
+            bool active = dll_swapped[i];
+            RECT rr{S(14), y, w - S(14), y + S(56)};
+            RECT ab{w - S(104), y + S(14), w - S(22), y + S(42)};
+            g_app.dll_rows[i].row_rect = rr;
+            g_app.dll_rows[i].action_btn = ab;
+
+            draw_rounded_box(mem, rr, active ? RGB(22, 46, 42) : RGB(25, 33, 47),
+                             active ? RGB(56, 178, 128) : RGB(52, 65, 88), 8);
+
+            SelectObject(mem, g_app.font_bold);
+            SetTextColor(mem, active ? RGB(112, 242, 174) : RGB(236, 244, 255));
+            RECT nr{S(24), y + S(8), w - S(112), y + S(26)};
+            std::wstring label = utf8_to_wide(std::string(kManagedDllNames[i]) +
+                                              (active ? "  [STARNET PROXY]" : "  [WINDOWS ORIG]"));
+            DrawTextW(mem, label.c_str(), -1, &nr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            SelectObject(mem, g_app.font_small);
+            SetTextColor(mem, RGB(148, 172, 206));
+            RECT dr{S(24), y + S(30), w - S(112), y + S(48)};
+            DrawTextW(mem, dll_desc[i], -1, &dr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            draw_rounded_box(mem, ab, active ? RGB(106, 46, 42) : RGB(22, 108, 200),
+                             active ? RGB(214, 96, 86) : RGB(72, 168, 255), 6);
+            SetTextColor(mem, RGB(244, 248, 255));
+            DrawTextW(mem, active ? L"Restore" : L"Replace", -1, &ab, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            y += S(62);
+        }
+
+        int half_w = (w - S(34)) / 2;
+        int by = content_bottom - S(32);
+        g_app.btn_dll_restore_all = {S(14), by, S(14) + half_w, by + S(28)};
+        g_app.btn_explorer_net    = {S(20) + half_w, by, w - S(14), by + S(28)};
+
+        draw_rounded_box(mem, g_app.btn_dll_restore_all, RGB(94, 42, 38), RGB(194, 90, 78), 6);
+        draw_rounded_box(mem, g_app.btn_explorer_net, RGB(24, 94, 178), RGB(72, 168, 255), 6);
+
+        SelectObject(mem, g_app.font_small);
+        SetTextColor(mem, RGB(244, 248, 255));
+        DrawTextW(mem, L"Restore All Originals", -1, &g_app.btn_dll_restore_all,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, L"Open Explorer Network", -1, &g_app.btn_explorer_net,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -2282,15 +2497,15 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (PtInRect(&g_app.btn_local_share, pt)) { open_local_share_folder(); return 0; }
 
-            // 4-Tab switching
-            for (int i = 0; i < 4; ++i) {
+            // 5-Tab switching
+            for (int i = 0; i < 5; ++i) {
                 if (PtInRect(&g_app.tab_rects[i], pt)) {
                     collapse_inline_wifi_editor();
                     {
                         std::lock_guard<std::mutex> lk(g_app.mu);
                         g_app.active_tab = static_cast<FlyoutTab>(i);
                     }
-                    if (i == 0) std::thread([]() { poll_state_once(true); }).detach();
+                    if (i == 0 || i == 4) std::thread([active_scan = (i == 0)]() { poll_state_once(active_scan); }).detach();
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -2489,6 +2704,27 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (PtInRect(&g_app.btn_console, pt)) { open_status_console(); return 0; }
+            if (PtInRect(&g_app.btn_adblock_toggle, pt)) { toggle_adblock_async(); return 0; }
+            if (PtInRect(&g_app.btn_explorer_net, pt)) { open_explorer_network(); return 0; }
+            if (PtInRect(&g_app.btn_dll_restore_all, pt)) {
+                run_elevated_starnet_cli(L"swap restore --all", "Restoring all Windows original DLLs...");
+                return 0;
+            }
+            for (int i = 0; i < 4; ++i) {
+                if (PtInRect(&g_app.dll_rows[i].action_btn, pt)) {
+                    bool is_swapped = false;
+                    { std::lock_guard<std::mutex> lk(g_app.mu); is_swapped = g_app.dll_swapped[i]; }
+                    std::wstring wname = utf8_to_wide(kManagedDllNames[i]);
+                    if (is_swapped) {
+                        run_elevated_starnet_cli(L"swap restore " + wname,
+                                                 std::string("Restoring original ") + kManagedDllNames[i] + "...");
+                    } else {
+                        run_elevated_starnet_cli(L"swap apply " + wname + L" --both",
+                                                 std::string("Applying StarNet proxy for ") + kManagedDllNames[i] + "...");
+                    }
+                    return 0;
+                }
+            }
 
             std::vector<TrayPeer> peers_copy;
             { std::lock_guard<std::mutex> lk(g_app.mu); peers_copy = g_app.peers; }
@@ -2504,6 +2740,10 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         { std::lock_guard<std::mutex> lk(g_app.mu); g_app.status_text = "Sent Wake-on-LAN to " + pname; }
                         PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
                     }).detach();
+                    return 0;
+                }
+                if (PtInRect(&g_app.cards[i].mount_btn, pt)) {
+                    mount_peer_share_async(peers_copy[i]);
                     return 0;
                 }
                 if (PtInRect(&g_app.cards[i].browse_btn, pt)) {
@@ -2673,7 +2913,10 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_DEVICES, L"Devices & Drag-Drop Flyout");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_ADAPTER, L"Adapters, DNS & ICS");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_STACK, L"Stack Info & DHCP Leases");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_DLLS, L"System DLLs & Proxy Manager");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_EXPLORER_NET, L"Open StarNet Network in Explorer");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, ID_TRAY_ADBLOCK, L"Toggle DNS Ad/Tracker Blocker");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_RESCUE, L"Revive Disappeared Wi-Fi (Win11 Fix)");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_HARDEN, L"Harden Wi-Fi Against Win11 Dropouts");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_NET_RESET, L"Full Native Network Reset (DNS/ARP/DHCP)");
@@ -2705,6 +2948,9 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (cmd == ID_TRAY_OPEN_DEVICES) { FlyoutTab t = FlyoutTab::Devices;  open_or_toggle_flyout(hwnd, true, &t, true); }
                 else if (cmd == ID_TRAY_OPEN_ADAPTER)   { FlyoutTab t = FlyoutTab::Adapters; open_or_toggle_flyout(hwnd, true, &t, true); }
                 else if (cmd == ID_TRAY_OPEN_STACK)     { FlyoutTab t = FlyoutTab::Stack;    open_or_toggle_flyout(hwnd, true, &t, true); }
+                else if (cmd == ID_TRAY_OPEN_DLLS)      { FlyoutTab t = FlyoutTab::Dlls;     open_or_toggle_flyout(hwnd, true, &t, true); std::thread([]() { poll_state_once(false); }).detach(); }
+                else if (cmd == ID_TRAY_EXPLORER_NET)   { open_explorer_network(); }
+                else if (cmd == ID_TRAY_ADBLOCK)        { toggle_adblock_async(); }
                 else if (cmd == ID_TRAY_WIFI_RESCUE)    { trigger_wifi_rescue_async(); }
                 else if (cmd == ID_TRAY_WIFI_HARDEN) {
                     std::thread([]() {

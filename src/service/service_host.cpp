@@ -103,6 +103,7 @@ bool ServiceHost::start(const Config& cfg) {
     // 2. Start Zero-Config File & Folder Sharing (HTTP/WebDAV + native SMB2)
     file_share_.set_pairing_pin(cfg_.pairing_pin);
     if (cfg_.enable_file_sharing) {
+        file_share_.set_device_identity(cfg_.node_name, "8d4f6a2e-7a9b-4e15-9c61-" + cfg_.node_name);
         file_share_.start(cfg_.file_share_port, cfg_.shares);
     }
     if (cfg_.enable_smb2) {
@@ -125,7 +126,7 @@ bool ServiceHost::start(const Config& cfg) {
         peripherals_.start(pcfg);
     }
 
-    // 5. Start Zero-Config Discovery (UDP Beacon + mDNS) and wire peers -> DNS
+    // 5. Start Zero-Config Discovery (UDP Beacon + mDNS) and wire peers -> DNS + Explorer Network Pane
     if (cfg_.enable_discovery) {
         DiscoveryConfig dcfg;
         dcfg.node_name = cfg_.node_name;
@@ -142,6 +143,13 @@ bool ServiceHost::start(const Config& cfg) {
             if (peer.ipv4 != 0 && !peer.node_name.empty()) {
                 dns_.set_local_record(peer.node_name, peer.ipv4);
             }
+            auto all_peers = discovery_.list_peers();
+            std::vector<WindowsNetProtocols::PeerAnnouncement> anns;
+            anns.reserve(all_peers.size());
+            for (const auto& p : all_peers) {
+                anns.push_back({p.node_name, "starnet-" + p.node_name, p.ipv4, p.file_share_port});
+            }
+            win_protocols_.update_discovered_peers(anns);
         });
         sync_discovery_advertisement();
         discovery_.start();
@@ -189,6 +197,8 @@ void ServiceHost::stop() {
     log_info("StarNet", "Shutting down StarNet subsystems...");
     if (watchdog_thread_.joinable()) watchdog_thread_.join();
     ipc_.stop();
+    kvm_.stop();
+    mesh_.stop();
     win_protocols_.stop();
     discovery_.stop();
     peripherals_.stop();
@@ -655,6 +665,92 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
             return "PORTAL " + *url + "\n";
         }
         return "OK no captive portal detected\n";
+    }
+    if (verb == "clipboard-history") {
+        auto hist = file_share_.get_clipboard_history();
+        if (hist.empty()) return "Clipboard history is empty.\n";
+        std::ostringstream oss;
+        for (size_t i = 0; i < hist.size(); ++i) oss << (i + 1) << ". " << hist[i] << "\n";
+        return oss.str();
+    }
+    if (verb == "adblock-status") {
+        std::ostringstream oss;
+        oss << "AdBlock: " << (dns_.adblock_enabled() ? "ON" : "OFF")
+            << "  domains=" << dns_.blocked_domain_count()
+            << "  blocked_queries=" << dns_.blocked_queries_count()
+            << "  total_queries=" << dns_.total_queries_count() << "\n";
+        return oss.str();
+    }
+    if (verb == "adblock-on") {
+        dns_.set_adblock_enabled(true);
+        return "OK DNS ad-blocker enabled (" + std::to_string(dns_.blocked_domain_count()) + " domains)\n";
+    }
+    if (verb == "adblock-off") {
+        dns_.set_adblock_enabled(false);
+        return "OK DNS ad-blocker disabled\n";
+    }
+    if (verb == "adblock-add") {
+        std::string dom;
+        iss >> dom;
+        if (dom.empty()) return "ERR usage: adblock-add <domain>\n";
+        dns_.add_blocked_domain(dom);
+        return "OK blocked " + dom + "\n";
+    }
+    if (verb == "adblock-del") {
+        std::string dom;
+        iss >> dom;
+        if (dom.empty()) return "ERR usage: adblock-del <domain>\n";
+        dns_.remove_blocked_domain(dom);
+        return "OK unblocked " + dom + "\n";
+    }
+    if (verb == "adblock-load") {
+        std::string path;
+        std::getline(iss, path);
+        while (!path.empty() && path.front() == ' ') path.erase(path.begin());
+        size_t added = dns_.load_blocklist_file(path);
+        return "OK loaded " + std::to_string(added) + " domains from " + path + "\n";
+    }
+    if (verb == "adblock-log") {
+        auto log = dns_.recent_queries();
+        if (log.empty()) return "No recent DNS queries.\n";
+        std::ostringstream oss;
+        for (const auto& q : log) {
+            oss << (q.blocked ? "[BLOCKED] " : "[ALLOW]   ") << q.domain << " (type=" << q.qtype << ")\n";
+        }
+        return oss.str();
+    }
+    if (verb == "mesh-status") {
+        auto peers = mesh_.list_peers();
+        std::ostringstream oss;
+        oss << "Mesh: " << (mesh_.is_running() ? ("UDP:" + std::to_string(mesh_.bound_port())) : "standby")
+            << "  pubkey=" << mesh_.public_key_hex() << "\n";
+        for (const auto& p : peers) {
+            oss << "  peer " << p.name << "  ep=" << p.endpoint_ip << ":" << p.endpoint_port
+                << "  rx=" << p.rx_packets << "  tx=" << p.tx_packets << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "mesh-start") {
+        uint16_t port = 47895;
+        iss >> port;
+        return mesh_.start(port) ? ("OK mesh started on UDP:" + std::to_string(mesh_.bound_port()) + "\n")
+                                 : "ERR failed to start mesh\n";
+    }
+    if (verb == "mesh-add") {
+        std::string name, ip, pub;
+        uint16_t port = 47895;
+        if (!(iss >> name >> ip >> port >> pub)) return "ERR usage: mesh-add <name> <ip> <port> <pubkey_hex>\n";
+        return mesh_.add_peer(name, ip, port, pub) ? ("OK added mesh peer " + name + "\n") : "ERR invalid peer/key\n";
+    }
+    if (verb == "kvm-start") {
+        uint16_t port = 47894;
+        iss >> port;
+        return kvm_.start(port) ? ("OK Software KVM listening on TCP:" + std::to_string(kvm_.bound_port()) + "\n")
+                                : "ERR failed to start Software KVM\n";
+    }
+    if (verb == "kvm-status") {
+        return std::string("KVM: ") + (kvm_.is_running() ? ("TCP:" + std::to_string(kvm_.bound_port())) : "standby") +
+               "  events=" + std::to_string(kvm_.received_events()) + "\n";
     }
     return "ERR unknown command: " + verb + "\n";
 }

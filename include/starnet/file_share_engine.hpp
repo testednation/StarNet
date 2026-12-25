@@ -48,11 +48,17 @@ public:
     void set_pairing_pin(const std::string& pin);
     std::string pairing_pin() const;
 
-    // Zero-config LAN Shared Clipboard (GET/PUT /__starnet/clipboard and /__starnet/clipboard_image)
+    // Zero-config LAN Shared Clipboard (GET/PUT /__starnet/clipboard, /history and /__starnet/clipboard_image)
     std::string get_clipboard() const;
     void set_clipboard(const std::string& text);
+    std::vector<std::string> get_clipboard_history() const;
     std::string get_clipboard_image() const;
     void set_clipboard_image(const std::string& png_bytes);
+
+    // Device identity served via /__starnet/upnp-device.xml & /__starnet/wsd-meta for Explorer Network Pane
+    void set_device_identity(const std::string& hostname, const std::string& uuid);
+    std::string build_upnp_device_xml(const std::string& host_hdr) const;
+    std::string build_wsd_metadata_xml() const;
 
 private:
     void accept_loop();
@@ -66,7 +72,10 @@ private:
     std::unordered_map<std::string, ShareFolderConfig> shares_;
     std::string pairing_pin_;
     std::string clipboard_text_;
+    std::vector<std::string> clipboard_history_;
     std::string clipboard_image_;
+    std::string device_hostname_ = "StarNet-Host";
+    std::string device_uuid_ = "8d4f6a2e-7a9b-4e15-9c61-5e2b7f9a4c10";
 
     UniqueSocket listener_;
     std::atomic<bool> running_{false};

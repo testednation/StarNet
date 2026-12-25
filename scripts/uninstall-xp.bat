@@ -6,7 +6,10 @@ echo ===========================================================================
 
 set "INSTALL_DIR=%ProgramFiles%\StarNet"
 
-echo [1/4] Reversing any renamed/replaced networking DLLs (wlanapi, dnsapi, etc.)...
+echo [1/4] Unregistering Explorer Shell Namespace & reversing replaced networking DLLs...
+if exist "%INSTALL_DIR%\starnet_shell_ext.dll" (
+    regsvr32 /u /s "%INSTALL_DIR%\starnet_shell_ext.dll"
+)
 if exist "%INSTALL_DIR%\starnet.exe" (
     "%INSTALL_DIR%\starnet.exe" swap restore --all
 ) else if exist "%~dp0..\starnet.exe" (

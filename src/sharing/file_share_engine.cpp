@@ -386,6 +386,84 @@ std::string FileShareEngine::get_clipboard() const {
 void FileShareEngine::set_clipboard(const std::string& text) {
     std::lock_guard<std::mutex> lk(mu_);
     clipboard_text_ = text;
+    if (!text.empty()) {
+        if (clipboard_history_.empty() || clipboard_history_.back() != text) {
+            clipboard_history_.push_back(text);
+            if (clipboard_history_.size() > 10) clipboard_history_.erase(clipboard_history_.begin());
+        }
+    }
+}
+
+std::vector<std::string> FileShareEngine::get_clipboard_history() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return clipboard_history_;
+}
+
+void FileShareEngine::set_device_identity(const std::string& hostname, const std::string& uuid) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!hostname.empty()) device_hostname_ = hostname;
+    if (!uuid.empty()) device_uuid_ = uuid;
+}
+
+std::string FileShareEngine::build_upnp_device_xml(const std::string& host_hdr) const {
+    std::string hname, uid;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        hname = device_hostname_;
+        uid = device_uuid_;
+    }
+    std::string pres_url = host_hdr.empty()
+                               ? ("http://127.0.0.1:" + std::to_string(bound_port_.load()) + "/")
+                               : ("http://" + host_hdr + "/");
+    std::ostringstream xml;
+    xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n"
+        << "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">\r\n"
+        << "  <specVersion><major>1</major><minor>0</minor></specVersion>\r\n"
+        << "  <device>\r\n"
+        << "    <deviceType>urn:schemas-upnp-org:device:Basic:1</deviceType>\r\n"
+        << "    <friendlyName>" << xml_escape(hname) << " (StarNet)</friendlyName>\r\n"
+        << "    <manufacturer>StarNet</manufacturer>\r\n"
+        << "    <manufacturerURL>https://github.com/testednation/StarNet</manufacturerURL>\r\n"
+        << "    <modelDescription>StarNet Automatic Device &amp; File Sharing Node</modelDescription>\r\n"
+        << "    <modelName>StarNet Node</modelName>\r\n"
+        << "    <modelNumber>" << STARNET_VERSION_STR << "</modelNumber>\r\n"
+        << "    <UDN>uuid:" << xml_escape(uid) << "</UDN>\r\n"
+        << "    <presentationURL>" << xml_escape(pres_url) << "</presentationURL>\r\n"
+        << "  </device>\r\n"
+        << "</root>\r\n";
+    return xml.str();
+}
+
+std::string FileShareEngine::build_wsd_metadata_xml() const {
+    std::string hname, uid;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        hname = device_hostname_;
+        uid = device_uuid_;
+    }
+    std::ostringstream xml;
+    xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        << "<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\" "
+        << "xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" "
+        << "xmlns:wsx=\"http://schemas.xmlsoap.org/ws/2004/09/mex\" "
+        << "xmlns:wsdp=\"http://schemas.xmlsoap.org/ws/2006/02/devprof\" "
+        << "xmlns:pub=\"http://schemas.microsoft.com/windows/pub/2005/07\">"
+        << "<soap:Header>"
+        << "<wsa:Action>http://schemas.xmlsoap.org/ws/2004/09/transfer/GetResponse</wsa:Action>"
+        << "</soap:Header>"
+        << "<soap:Body><wsx:Metadata>"
+        << "<wsx:MetadataSection Dialect=\"http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisModel\">"
+        << "<wsdp:ThisModel><wsdp:Manufacturer>StarNet</wsdp:Manufacturer>"
+        << "<wsdp:ModelName>StarNet Network Node</wsdp:ModelName>"
+        << "<wsdp:ModelNumber>" << STARNET_VERSION_STR << "</wsdp:ModelNumber>"
+        << "</wsdp:ThisModel></wsx:MetadataSection>"
+        << "<wsx:MetadataSection Dialect=\"http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisDevice\">"
+        << "<wsdp:ThisDevice><wsdp:FriendlyName>" << xml_escape(hname) << "</wsdp:FriendlyName>"
+        << "<wsdp:FirmwareVersion>" << STARNET_VERSION_STR << "</wsdp:FirmwareVersion>"
+        << "<wsdp:SerialNumber>" << xml_escape(uid) << "</wsdp:SerialNumber>"
+        << "</wsdp:ThisDevice></wsx:MetadataSection>"
+        << "</wsx:Metadata></soap:Body></soap:Envelope>";
+    return xml.str();
 }
 
 std::string FileShareEngine::get_clipboard_image() const {
@@ -585,6 +663,33 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             return;
         }
         send_http_response(client.get(), 405, "Method Not Allowed", "text/plain", "Use GET or PUT\n");
+        return;
+    }
+
+    if (url_path == "/__starnet/clipboard/history") {
+        if (!check_pin()) {
+            send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
+            return;
+        }
+        auto hist = get_clipboard_history();
+        std::ostringstream out;
+        for (size_t i = 0; i < hist.size(); ++i) out << (i + 1) << ". " << hist[i] << "\n";
+        send_http_response(client.get(), 200, "OK", "text/plain; charset=utf-8", out.str());
+        return;
+    }
+
+    // UPnP/SSDP Device Description XML for Windows Explorer "Network" Pane
+    if (url_path == "/__starnet/upnp-device.xml") {
+        std::string host_hdr = headers.count("host") ? headers["host"] : "";
+        send_http_response(client.get(), 200, "OK", "text/xml; charset=utf-8",
+                           build_upnp_device_xml(host_hdr));
+        return;
+    }
+
+    // WS-Transfer / Function Discovery Metadata XML for Windows 7-11 Explorer "Network" Pane
+    if (url_path == "/__starnet/wsd-meta") {
+        send_http_response(client.get(), 200, "OK", "application/soap+xml; charset=utf-8",
+                           build_wsd_metadata_xml());
         return;
     }
 

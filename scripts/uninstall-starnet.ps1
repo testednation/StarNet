@@ -5,6 +5,12 @@ param(
 
 $ErrorActionPreference = "SilentlyContinue"
 
+$shellDll = Join-Path $InstallDir "starnet_shell_ext.dll"
+if (Test-Path $shellDll) {
+    Write-Host "[StarNet] Unregistering Windows Explorer Shell Namespace Extension..." -ForegroundColor Yellow
+    & regsvr32.exe /u /s $shellDll
+}
+
 Write-Host "[StarNet] Restoring any renamed/replaced Windows networking DLLs..." -ForegroundColor Yellow
 $cli = Join-Path $InstallDir "starnet.exe"
 if (Test-Path $cli) {

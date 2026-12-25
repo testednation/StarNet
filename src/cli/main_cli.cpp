@@ -2,6 +2,8 @@
 #include "starnet/dll_swap_manager.hpp"
 #include "starnet/file_share_engine.hpp"
 #include "starnet/ipc_control.hpp"
+#include "starnet/kvm_engine.hpp"
+#include "starnet/mesh_overlay.hpp"
 #include "starnet/nat_ics_engine.hpp"
 #include "starnet/net_hal.hpp"
 #include "starnet/netstack_shim.h"
@@ -20,6 +22,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace {
@@ -56,9 +59,10 @@ std::string default_proxy_for_dll(const std::string& exe_dir, const std::string&
 #else
     constexpr char kSep = '/';
 #endif
-    if (base == "wlanapi.dll") return exe_dir + kSep + "starnet_wlanapi_proxy.dll";
-    if (base == "dnsapi.dll")  return exe_dir + kSep + "starnet_dnsapi_proxy.dll";
-    if (base == "ws2_32.dll")  return exe_dir + kSep + "starnet_ws2_shim.dll";
+    if (base == "wlanapi.dll")  return exe_dir + kSep + "starnet_wlanapi_proxy.dll";
+    if (base == "dnsapi.dll")   return exe_dir + kSep + "starnet_dnsapi_proxy.dll";
+    if (base == "iphlpapi.dll") return exe_dir + kSep + "starnet_iphlpapi_proxy.dll";
+    if (base == "ws2_32.dll")   return exe_dir + kSep + "starnet_ws2_32_proxy.dll";
     return "";
 }
 
@@ -78,7 +82,10 @@ void print_help() {
               << "  wifi harden <on|off>               Disable/restore Win11 Wi-Fi power-off (PnPCapabilities)\n"
               << "  hotspot start <ssid> <pass>        Start Mobile Hotspot (Win10/11 WinRT + Win7 HostedNet)\n"
               << "  hotspot stop                       Stop Mobile Hotspot\n\n"
-              << "1:1 Windows Networking Stack Parity & Repair Commands (zero external tools):\n"
+              << "1:1 Windows Networking Stack Parity, Explorer Integration & Repair:\n"
+              << "  shell <install|uninstall|open>     Register/open Windows Explorer StarNet Network namespace\n"
+              << "  mount <unc_or_url> <drive_letter>  Map peer SMB2/WebDAV share to drive letter (e.g. Z:)\n"
+              << "  unmount <drive_letter>             Disconnect mapped network drive\n"
               << "  ipconfig                           Show all adapters (IPv4/IPv6, MAC, GW, 64-bit RX/TX)\n"
               << "  ping <host_or_ip> [count]          Native ICMP Echo ping\n"
               << "  traceroute <host_or_ip> [max_hops] Native ICMP TTL traceroute\n"
@@ -95,17 +102,22 @@ void print_help() {
               << "  wol <peer_name | mac_addr>         Send Wake-on-LAN magic packet\n"
               << "  speedtest <ip> [mb]                Run direct LAN download/upload throughput test\n"
               << "  doctor                             Inspect elevation, Wi-Fi health & planned ICS\n\n"
-              << "Transactional DLL Rename/Replace & Uninstall Rollback:\n"
+              << "Transactional DLL Rename/Replace, Per-App Binding & Uninstall Rollback:\n"
               << "  swap status                        List active DLL replacements & verify SHA-256\n"
               << "  swap verify [--repair]             Detect Windows Update overwrites & optionally re-apply\n"
               << "  swap apply <dll> [--proxy <file>] [--rename-to <name>] [--dir <dir>|--wow64|--both]\n"
-              << "  swap restore <dll | --all>         Reverse replacement(s) & restore exact original(s)\n\n"
-              << "Daemon Control, Security & Automatic Device Sharing:\n"
+              << "  swap restore <dll | --all>         Reverse replacement(s) & restore exact original(s)\n"
+              << "  swap app-bind <app_dir> [--bind-ip <ip>] [--lan-only] [--proxy <ip:port>]\n"
+              << "  swap app-unbind <app_dir>          Remove per-app split-tunnel policy\n\n"
+              << "Ad-Blocker, Encrypted Mesh, Software KVM & Automatic Device Sharing:\n"
+              << "  adblock <status|on|off|add <dom>|del <dom>|load <file>|log>\n"
+              << "  mesh <status|keygen|start [port]|add <name> <ip> <port> <pubkey>>\n"
+              << "  kvm <status|start [port]|move <ip> <dx> <dy>|key <ip> <vk>>\n"
               << "  status | peers | leases | dns | shares | devices | reconcile\n"
               << "  pin <set <pin> | clear>            Set/clear LAN Pairing PIN for write/clipboard protection\n"
               << "  share-add <name> <path> [ro|rw]    Export a folder live over WebDAV & SMB2\n"
               << "  portforward <list | add <tcp|udp> <lp> <ip> <tp> | del <id>>\n"
-              << "  clipboard <get | set <text...>>    Read or update shared LAN clipboard\n"
+              << "  clipboard <get | set <text...> | history>\n"
               << "  remote-devices <ip> [port] | print <ip> <device_id> <file>\n"
               << "  download <ip> <url_path> <out>     Streaming multi-GB download from peer\n"
               << "  upload <ip> <url_path> <in>        Streaming multi-GB upload to peer\n";
@@ -651,7 +663,36 @@ int run_swap(int argc, char* argv[], int arg_idx, const char* argv0) {
         return 0;
     }
 
-    std::cerr << "Unknown swap action '" << sub << "'. Expected: status, verify, apply, or restore.\n";
+    if (sub == "app-bind") {
+        std::string bind_ip, socks5;
+        bool lan_only = false;
+        for (int i = arg_idx + 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--bind-ip" && i + 1 < argc) bind_ip = argv[++i];
+            else if (a == "--lan-only") lan_only = true;
+            else if (a == "--proxy" && i + 1 < argc) socks5 = argv[++i];
+        }
+        if (target_arg.empty()) {
+            std::cerr << "Usage: starnet swap app-bind <app_dir_or_exe> [--bind-ip <ip>] [--lan-only] [--proxy <ip:port>]\n";
+            return 1;
+        }
+        std::string ws2_proxy = default_proxy_for_dll(executable_dir(argv0), "ws2_32.dll");
+        auto res = mgr.apply_app_bind(target_arg, ws2_proxy, bind_ip, lan_only, socks5);
+        std::cout << (res.ok ? "[StarNet AppBind] OK: " : "[StarNet AppBind] FAILED: ") << res.message << "\n";
+        return res.ok ? 0 : 1;
+    }
+
+    if (sub == "app-unbind") {
+        if (target_arg.empty()) {
+            std::cerr << "Usage: starnet swap app-unbind <app_dir_or_exe>\n";
+            return 1;
+        }
+        auto res = mgr.remove_app_bind(target_arg);
+        std::cout << (res.ok ? "[StarNet AppBind] OK: " : "[StarNet AppBind] FAILED: ") << res.message << "\n";
+        return res.ok ? 0 : 1;
+    }
+
+    std::cerr << "Unknown swap action '" << sub << "'. Expected: status, verify, apply, restore, app-bind, or app-unbind.\n";
     return 1;
 }
 
@@ -705,6 +746,111 @@ int main(int argc, char* argv[]) {
     if (cmd == "doctor")   return run_doctor();
     if (cmd == "swap")     return run_swap(argc, argv, arg_idx, argv[0]);
     if (cmd == "wifi")     return run_wifi(argc, argv, arg_idx, endpoint);
+
+    if (cmd == "mount") {
+        if (arg_idx + 2 >= argc) {
+            std::cerr << "Usage: starnet mount <unc_or_webdav_url> <drive_letter>\n";
+            return 1;
+        }
+        std::string err;
+        bool ok = starnet::map_network_drive(argv[arg_idx + 1], argv[arg_idx + 2], &err);
+        std::cout << (ok ? ("Mounted " + std::string(argv[arg_idx + 1]) + " as " + argv[arg_idx + 2] + "\n")
+                         : ("Mount failed: " + err + "\n"));
+        return ok ? 0 : 1;
+    }
+
+    if (cmd == "unmount") {
+        if (arg_idx + 1 >= argc) {
+            std::cerr << "Usage: starnet unmount <drive_letter>\n";
+            return 1;
+        }
+        bool ok = starnet::unmap_network_drive(argv[arg_idx + 1]);
+        std::cout << (ok ? "Disconnected network drive.\n" : "Failed to disconnect drive.\n");
+        return ok ? 0 : 1;
+    }
+
+    if (cmd == "shell") {
+        std::string sub = (arg_idx + 1 < argc) ? argv[arg_idx + 1] : "open";
+#ifdef _WIN32
+        std::string dll = executable_dir(argv[0]) + "\\starnet_shell_ext.dll";
+        auto to_w = [](const std::string& s) {
+            int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+            std::wstring w(n > 1 ? static_cast<size_t>(n - 1) : 0, L'\0');
+            if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+            return w;
+        };
+        if (sub == "install") {
+            std::wstring args = L"/s \"" + to_w(dll) + L"\"";
+            ShellExecuteW(nullptr, L"open", L"regsvr32.exe", args.c_str(), nullptr, SW_HIDE);
+            std::cout << "Registered StarNet Windows Explorer Shell Namespace Extension (" << dll << ").\n";
+            return 0;
+        }
+        if (sub == "uninstall") {
+            std::wstring args = L"/u /s \"" + to_w(dll) + L"\"";
+            ShellExecuteW(nullptr, L"open", L"regsvr32.exe", args.c_str(), nullptr, SW_HIDE);
+            std::cout << "Unregistered StarNet Windows Explorer Shell Namespace Extension.\n";
+            return 0;
+        }
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", L"shell:::{7E4A91B2-5C3D-4F88-9A12-3D6E8F0B4C51}", nullptr, SW_SHOWNORMAL);
+        return 0;
+#else
+        std::cout << "Windows Explorer Shell Namespace Extension ('starnet_shell_ext.dll') is Windows-only (requested: " << sub << ").\n";
+        return 0;
+#endif
+    }
+
+    if (cmd == "adblock") {
+        std::string sub = (arg_idx + 1 < argc) ? argv[arg_idx + 1] : "status";
+        std::ostringstream ipc_cmd;
+        ipc_cmd << "adblock-" << sub;
+        for (int i = arg_idx + 2; i < argc; ++i) ipc_cmd << " " << argv[i];
+        auto resp = starnet::IpcClient::send_command(endpoint, ipc_cmd.str());
+        if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+        std::cout << *resp;
+        return 0;
+    }
+
+    if (cmd == "mesh") {
+        std::string sub = (arg_idx + 1 < argc) ? argv[arg_idx + 1] : "status";
+        if (sub == "keygen") {
+            auto priv = starnet::MeshOverlay::generate_private_key();
+            auto pub = starnet::MeshOverlay::x25519_public_from_private(priv);
+            std::cout << "X25519 Private Key: " << starnet::MeshOverlay::key_to_hex(priv) << "\n"
+                      << "X25519 Public  Key: " << starnet::MeshOverlay::key_to_hex(pub) << "\n";
+            return 0;
+        }
+        std::ostringstream ipc_cmd;
+        ipc_cmd << "mesh-" << sub;
+        for (int i = arg_idx + 2; i < argc; ++i) ipc_cmd << " " << argv[i];
+        auto resp = starnet::IpcClient::send_command(endpoint, ipc_cmd.str());
+        if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+        std::cout << *resp;
+        return 0;
+    }
+
+    if (cmd == "kvm") {
+        std::string sub = (arg_idx + 1 < argc) ? argv[arg_idx + 1] : "status";
+        if (sub == "move" && arg_idx + 4 < argc) {
+            starnet::KvmEvent ev{starnet::KvmEventType::MouseMove, std::atoi(argv[arg_idx + 3]), std::atoi(argv[arg_idx + 4]), 0};
+            bool ok = starnet::KvmEngine::send_event(argv[arg_idx + 2], 47894, ev);
+            std::cout << (ok ? "Sent KVM mouse move.\n" : "Failed to send KVM event.\n");
+            return ok ? 0 : 1;
+        }
+        if (sub == "key" && arg_idx + 3 < argc) {
+            int vk = std::atoi(argv[arg_idx + 3]);
+            bool ok = starnet::KvmEngine::send_event(argv[arg_idx + 2], 47894, {starnet::KvmEventType::KeyEvent, vk, 0, 1}) &&
+                      starnet::KvmEngine::send_event(argv[arg_idx + 2], 47894, {starnet::KvmEventType::KeyEvent, vk, 0, 0});
+            std::cout << (ok ? "Sent KVM key tap.\n" : "Failed to send KVM key.\n");
+            return ok ? 0 : 1;
+        }
+        std::ostringstream ipc_cmd;
+        ipc_cmd << "kvm-" << sub;
+        for (int i = arg_idx + 2; i < argc; ++i) ipc_cmd << " " << argv[i];
+        auto resp = starnet::IpcClient::send_command(endpoint, ipc_cmd.str());
+        if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+        std::cout << *resp;
+        return 0;
+    }
 
     if (cmd == "ping") {
         if (arg_idx + 1 >= argc) {
@@ -935,18 +1081,20 @@ int main(int argc, char* argv[]) {
 
     if (cmd == "clipboard") {
         if (arg_idx + 1 >= argc) {
-            std::cerr << "Usage: starnet clipboard <get | set <text...>>\n";
+            std::cerr << "Usage: starnet clipboard <get | set <text...> | history>\n";
             return 1;
         }
         std::string sub = argv[arg_idx + 1];
         std::ostringstream ipc_cmd;
         if (sub == "get") {
             ipc_cmd << "clipboard-get";
+        } else if (sub == "history") {
+            ipc_cmd << "clipboard-history";
         } else if (sub == "set") {
             ipc_cmd << "clipboard-set";
             for (int i = arg_idx + 2; i < argc; ++i) ipc_cmd << " " << argv[i];
         } else {
-            std::cerr << "Usage: starnet clipboard <get | set <text...>>\n";
+            std::cerr << "Usage: starnet clipboard <get | set <text...> | history>\n";
             return 1;
         }
         auto resp = starnet::IpcClient::send_command(endpoint, ipc_cmd.str());

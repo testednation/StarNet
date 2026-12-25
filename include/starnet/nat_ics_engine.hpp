@@ -71,6 +71,7 @@ private:
 
 struct IcsTopology {
     std::optional<NetworkInterface> wan;
+    std::vector<NetworkInterface> backup_wans; // Multi-WAN ranked failover uplinks
     std::vector<NetworkInterface> lan_shared;
     std::vector<NetworkInterface> all_interfaces;
     uint32_t gateway_ip = 0;
@@ -78,6 +79,7 @@ struct IcsTopology {
     bool nat_active = false;
     bool dhcp_active = false;
     bool dns_active = false;
+    bool failover_active = false;
 };
 
 class NatIcsEngine {

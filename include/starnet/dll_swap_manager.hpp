@@ -54,6 +54,20 @@ public:
     // Verify all active swaps (detect Windows Update / SFC overwrites) and optionally re-apply
     std::vector<SwapResult> verify_and_repair(bool repair = false);
 
+    // Per-app split-tunnel / NIC binding (app-local ws2_32.dll proxy + starnet_app_policy.ini, no System32 edits)
+    SwapResult apply_app_bind(const std::string& app_dir_or_exe,
+                              const std::string& ws2_proxy_dll_path,
+                              const std::string& bind_ip,
+                              bool lan_only,
+                              const std::string& socks5_proxy = "");
+    SwapResult remove_app_bind(const std::string& app_dir_or_exe);
+
+    // Boot-safe auto-rollback watchdog (auto-reverses all swaps if network boot fails consecutively)
+    void arm_boot_guard();
+    void mark_boot_healthy();
+    bool record_boot_failure_and_maybe_rollback(int max_failures = 2);
+    int boot_guard_failure_count() const;
+
     // Resolve standard networking DLL name (e.g., "wlanapi.dll") to System32 or custom dir
     static std::string resolve_target_path(const std::string& dll_name_or_path,
                                            const std::string& override_dir = "");
@@ -61,6 +75,7 @@ public:
 private:
     std::string manifest_path() const;
     std::string backups_dir() const;
+    std::string boot_guard_path() const;
     bool load_manifest(std::vector<SwapRecord>& out) const;
     bool save_manifest(const std::vector<SwapRecord>& records) const;
 

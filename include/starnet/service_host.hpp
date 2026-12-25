@@ -6,6 +6,8 @@
 #include "starnet/dns_forwarder.hpp"
 #include "starnet/file_share_engine.hpp"
 #include "starnet/ipc_control.hpp"
+#include "starnet/kvm_engine.hpp"
+#include "starnet/mesh_overlay.hpp"
 #include "starnet/nat_ics_engine.hpp"
 #include "starnet/net_hal.hpp"
 #include "starnet/peripheral_engine.hpp"
@@ -51,6 +53,8 @@ public:
     FileShareEngine& file_share() { return file_share_; }
     Smb2Server& smb2() { return smb2_; }
     PeripheralEngine& peripherals() { return peripherals_; }
+    MeshOverlay& mesh() { return mesh_; }
+    KvmEngine& kvm() { return kvm_; }
 
 #ifdef _WIN32
     static bool install_windows_service(const std::string& exe_path, const std::string& config_path);
@@ -76,6 +80,8 @@ private:
     FileShareEngine file_share_;
     Smb2Server smb2_;
     PeripheralEngine peripherals_;
+    MeshOverlay mesh_;
+    KvmEngine kvm_;
     IpcServer ipc_;
     std::atomic<bool> running_{false};
     std::thread watchdog_thread_;

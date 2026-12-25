@@ -30,12 +30,14 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 | **Internet Connection Sharing, Failover & NAT (`SharedAccess`)** | Auto WAN/LAN hot-plug detection (`NotifyIpInterfaceChange` / `NotifyAddrChange`), automatic ICS subnet collision avoidance (`192.168.137.x` → `192.168.138.x`), optional multi-WAN ICMP failover, native COM `INetSharingManager`, kernel forwarding, plus **HTTP CONNECT / SOCKS5 Gateway Proxy (`TCP 47893`)** |
 | **Port Forwarding (`netsh interface portproxy`)** | Built-in multi-threaded TCP & UDP [`PortForwarder`](include/starnet/port_forwarder.hpp) with live byte counters |
 | **DHCPv4 Server & DNS Proxy** | RFC 2131 DHCPv4 server (`UDP 67`) + RFC 1035 DNS proxy (`UDP 53`: `A`, `AAAA`, reverse `PTR`, TTL cache + `flushdns`) |
-| **Windows Name Resolution, Discovery & WoL** | Native **NBNS (`137`)**, **LLMNR (`5355`)**, **mDNS (`5353`)**, **WS-Discovery (`3702`)**, **SSDP/UPnP (`1900`)**, StarNet UDP mesh beacons (`47890`) with MAC caching for zero-config **Wake-on-LAN (`starnet wol`)** |
-| **File, Folder, Clipboard & Speedtest (`LanmanServer`)** | Native zero-dependency **SMB2 (`0x0202`) Server** with full RFC 3629 UTF-8 ↔ UTF-16LE filenames + **Unlimited Multi-GB Streaming HTTP/1.1 & WebDAV (`TCP 47891`)** + optional **LAN Pairing PIN** + **Text & Image Clipboard Sync** + built-in **LAN Speedtest (`/__starnet/speedtest`)** |
+| **Windows Name Resolution, Discovery & Explorer Network Pane** | Native **NBNS (`137`)**, **LLMNR (`5355`)**, **mDNS (`5353`)**, **WS-Discovery (`3702`)**, **SSDP/UPnP (`1900`)** with live UPnP Device XML (`/__starnet/upnp-device.xml`), WS-Transfer Metadata (`/__starnet/wsd-meta`), unsolicited WSD `Hello` / SSDP `NOTIFY ssdp:alive` peer mirroring, automatic `NetHood` Network Shortcuts, and StarNet UDP beacons (`47890`) with MAC caching for **Wake-on-LAN (`starnet wol`)** |
+| **Explorer Shell Namespace Extension (`starnet_shell_ext.dll`)** | Pure zero-ATL Win32 COM Shell Folder (`IShellFolder2`, `IPersistFolder2`, `IEnumIDList`, `IContextMenu`, `IExtractIconW`) pinning **StarNet Network** directly inside Windows Explorer's Navigation Pane, Network Neighborhood / My Network Places, and This PC |
+| **File, Folder, Drive Mount, Clipboard & Software KVM** | Native zero-dependency **SMB2 (`0x0202`) Server** (full RFC 3629 UTF-8 ↔ UTF-16LE) + **Multi-GB Streaming HTTP/1.1 & WebDAV (`TCP 47891`)** + **1-Click Network Drive Mount (`starnet mount`)** + **LAN Pairing PIN** + **Text/Image Clipboard Sync & History** + **LAN Speedtest** + **Software KVM (`TCP 47894`, native `SendInput`)** |
+| **Encrypted UDP Mesh & Native DNS Ad-Blocker** | Zero-dependency RFC 7748 **X25519** + RFC 8439 **ChaCha20-Poly1305** encrypted UDP **MeshOverlay (`UDP 47895`)** + native **DNS Ad/Tracker Blocker** with hosts file loader & live query log (`starnet adblock`) |
 | **Peripheral Sharing** | Auto-shared Printers (`EnumPrintersW` / `WritePrinter` + JetDirect `TCP 9100`), Serial/COM TCP bridge (`HARDWARE\DEVICEMAP\SERIALCOMM`), and USB device catalog (`SetupDiGetClassDevsW` / sysfs) |
-| **Taskbar Wi-Fi Icon & 4-Tab Flyout (`starnet_tray.exe`)** | Dedicated **live Wi-Fi signal taskbar icon** (with Win11 fault badge) + StarNet tray icon, Per-Monitor DPI v2 scaling, multi-monitor taskbar-edge anchoring, live RX/TX sparkline, **Win11-style inline expandable Wi-Fi connect cards** (inline dark password box, Show/Hide, Enter-to-connect, Hidden SSID, native GDI Wi-Fi QR popup, 1-click **Revive Wi-Fi** & **Harden Win11**), Quick DNS switcher, Auto-Clipboard sync, Wake-on-LAN, and streaming multi-GB drag-and-drop |
+| **Taskbar Wi-Fi Icon & 5-Tab Flyout (`starnet_tray.exe`)** | Dedicated **live Wi-Fi signal taskbar icon** (with Win11 fault badge) + StarNet tray icon, Per-Monitor DPI v2 scaling, multi-monitor taskbar-edge anchoring, live RX/TX sparkline, **Win11-style inline expandable Wi-Fi connect cards**, 1-click **Revive Wi-Fi** & **Harden Win11**, per-peer **Mount (Z:) / Open / Send / Wake**, **AdBlock toggle**, **Open Explorer Network**, and **System DLLs** replace/restore manager |
 | **Drop-In Winsock2 C Shim (`starnet_ws2_shim.dll`)** | Pure-C `starnet_getaddrinfo`, `starnet_freeaddrinfo`, `starnet_getnameinfo`, `starnet_connect_host`, and `starnet_shim_resolve_ipv4` |
-| **Transactional DLL Rename/Replace & Rollback (`starnet swap`)** | Rename & replace `wlanapi.dll` (with Win11 24H2 Location fallback via `StarNetService`), `dnsapi.dll`, or custom DLLs (`--both` for System32+SysWOW64), FIPS 180-4 SHA-256 verified backups, Windows Update drift detection (`swap verify --repair`), and **automatic atomic rollback on uninstall** |
+| **Transactional DLL Rename/Replace, Per-App Binding & Rollback (`starnet swap`)** | Rename & replace `wlanapi.dll` (with Win11 24H2 Location fallback), `dnsapi.dll`, `iphlpapi.dll`, `ws2_32.dll`, or custom DLLs (`--both` for System32+SysWOW64), per-app NIC binding / LAN-only sandbox / SOCKS5 redirect (`starnet swap app-bind`), FIPS 180-4 SHA-256 verified backups, Windows Update drift detection (`swap verify --repair`), boot-safe auto-rollback guard, and **automatic atomic rollback on uninstall** |
 
 ---
 
@@ -55,11 +57,12 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 ## Installation
 
 ### Unified Windows Installer (Recommended)
-Download **`StarNet-Setup-1.4.1-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
-- Optionally enable **Rename & replace Windows `wlanapi.dll` / `dnsapi.dll`** during setup (unchecked by default).
-- Uninstalling StarNet **always** runs `starnet.exe swap restore --all` first to restore every replaced DLL back to its exact SHA-256-verified original.
+Download **`StarNet-Setup-1.5.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
+- Registers the **Windows Explorer Shell Namespace Extension (`starnet_shell_ext.dll`)** by default so **StarNet Network** appears directly in Explorer's Navigation Pane and Network Neighborhood.
+- Optionally enable **Rename & replace Windows `wlanapi.dll` / `dnsapi.dll` / `iphlpapi.dll` / `ws2_32.dll`** during setup (unchecked by default).
+- Uninstalling StarNet **always** unregisters `starnet_shell_ext.dll` and runs `starnet.exe swap restore --all` first to restore every replaced DLL back to its exact SHA-256-verified original.
 
-On Windows XP SP3, extract **`StarNet-1.4.1-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly reverse all replacements and uninstall, zero PowerShell required).
+On Windows XP SP3, extract **`StarNet-1.5.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly unregister the Shell Extension, reverse all DLL replacements, and uninstall, zero PowerShell required).
 
 ---
 
@@ -75,6 +78,9 @@ starnet wifi diag                                 # Diagnose Win11 Code 10/43/45
 starnet wifi rescue                               # Auto-revive disappeared/crashed Win11 Wi-Fi adapter
 starnet wifi harden on                            # Permanently disable Win11 Wi-Fi power-off dropouts
 starnet hotspot start StarNetAP MyPass123         # Start Win10/11 WinRT or Win7 HostedNet hotspot
+starnet shell open | install | uninstall          # Open or register Explorer StarNet Network namespace
+starnet mount \\192.168.137.50\Public Z:          # Map peer SMB2/WebDAV share to drive letter Z:
+starnet unmount Z:                                # Disconnect mapped network drive
 starnet ipconfig                                  # IPv4/IPv6, MAC, gateway, MTU, 64-bit RX/TX traffic
 starnet ping 192.168.137.1 4                      # Native ICMP Echo ping (no ping.exe)
 starnet traceroute 1.1.1.1 20                     # Native ICMP TTL traceroute
@@ -85,7 +91,12 @@ starnet adapter dns "Wi-Fi" 1.1.1.1,1.0.0.1       # Quick DNS switch (or 'auto' 
 starnet wol MediaPC                               # Send Wake-on-LAN magic packet by peer name or MAC
 starnet speedtest 192.168.137.50 16               # Direct LAN download/upload throughput benchmark
 starnet pin set 482910                            # Enable LAN Pairing PIN protection
+starnet adblock status | on | off | log           # Native DNS Ad/Tracker Blocker & live query log
+starnet mesh keygen | status | start              # X25519 + ChaCha20-Poly1305 encrypted UDP mesh
+starnet kvm status | start | move <ip> <dx> <dy>  # Zero-dependency LAN Software KVM
+starnet clipboard get | set <text> | history      # Shared LAN clipboard & rolling history
 starnet swap apply wlanapi.dll --both             # Swap System32 + SysWOW64 with verified backups
+starnet swap app-bind C:\MyApp --bind-ip 10.0.0.2 # Per-app NIC binding / --lan-only / --proxy
 starnet swap verify --repair                      # Detect & repair Windows Update DLL overwrites
 starnet swap restore --all                        # Reverse every replacement back to exact original
 starnet status | peers | leases | shares | doctor # Live stack diagnostics & automatic topology

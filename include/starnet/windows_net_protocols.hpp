@@ -59,13 +59,32 @@ public:
     std::optional<std::string> handle_wsd_packet(const std::string& xml) const;
     std::optional<std::string> handle_ssdp_packet(const std::string& req) const;
 
+    // Unsolicited Explorer Network Pane discovery announcements (WS-Discovery Hello + SSDP NOTIFY)
+    std::string build_wsd_hello(const std::string& hostname, const std::string& uuid,
+                                uint32_t ipv4_host, uint16_t http_port) const;
+    std::string build_ssdp_notify_alive(const std::string& hostname, const std::string& uuid,
+                                        uint32_t ipv4_host, uint16_t http_port) const;
+    void announce_now();
+
+    // Update discovered LAN peers so StarNet proxies them into Explorer's Network Pane & NetHood shortcuts
+    struct PeerAnnouncement {
+        std::string hostname;
+        std::string uuid;
+        uint32_t ipv4_host = 0;
+        uint16_t http_port = STARNET_FILESHARE_PORT;
+    };
+    void update_discovered_peers(const std::vector<PeerAnnouncement>& peers);
+    static void sync_explorer_network_shortcuts(const std::vector<PeerAnnouncement>& peers);
+
 private:
     void udp_loop(starnet_socket_t fd, int kind);
+    void announce_loop();
     std::optional<uint32_t> resolve_name(const std::string& name) const;
 
     mutable std::mutex mu_;
     WindowsNetProtoConfig cfg_{};
     NameLookupFn lookup_;
+    std::vector<PeerAnnouncement> peers_;
 
     UniqueSocket nbns_sock_;
     UniqueSocket llmnr_sock_;

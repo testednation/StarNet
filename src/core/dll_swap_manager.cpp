@@ -663,4 +663,136 @@ std::vector<SwapResult> DllSwapManager::verify_and_repair(bool repair) {
     return results;
 }
 
+std::string DllSwapManager::boot_guard_path() const {
+    return state_dir_ + kSep + "boot_guard.ini";
+}
+
+SwapResult DllSwapManager::apply_app_bind(const std::string& app_dir_or_exe,
+                                          const std::string& ws2_proxy_dll_path,
+                                          const std::string& bind_ip,
+                                          bool lan_only,
+                                          const std::string& socks5_proxy) {
+    SwapResult res;
+    if (app_dir_or_exe.empty() || ws2_proxy_dll_path.empty()) {
+        res.message = "App folder/exe path and ws2_32 proxy DLL path are required";
+        return res;
+    }
+    if (!file_exists(ws2_proxy_dll_path)) {
+        res.message = "Proxy DLL not found: " + ws2_proxy_dll_path;
+        return res;
+    }
+
+    std::string dir = app_dir_or_exe;
+    if (file_exists(dir)) dir = path_dir(dir);
+    while (!dir.empty() && (dir.back() == '\\' || dir.back() == '/')) dir.pop_back();
+    if (!ensure_dir(dir)) {
+        res.message = "Target application directory does not exist: " + dir;
+        return res;
+    }
+
+    std::string local_ws2 = dir + kSep + "ws2_32.dll";
+    std::string policy_path = dir + kSep + "starnet_app_policy.ini";
+
+    if (file_exists(local_ws2)) {
+        auto swap_r = apply_swap(local_ws2, ws2_proxy_dll_path);
+        if (!swap_r.ok) return swap_r;
+        res = swap_r;
+    } else {
+        if (!copy_file_binary(ws2_proxy_dll_path, local_ws2)) {
+            res.message = "Failed to copy app-local ws2_32.dll to " + local_ws2;
+            return res;
+        }
+        auto ph = sha256_file(local_ws2).value_or("");
+        res.record.target_path = local_ws2;
+        res.record.proxy_source_path = ws2_proxy_dll_path;
+        res.record.proxy_sha256 = ph;
+    }
+
+    std::ofstream pf(policy_path, std::ios::trunc);
+    if (!pf.is_open()) {
+        res.ok = false;
+        res.message = "Failed to write policy file: " + policy_path;
+        return res;
+    }
+    pf << "# StarNet Per-App Network Policy\n";
+    if (!bind_ip.empty()) pf << "bind_ip=" << bind_ip << "\n";
+    pf << "lan_only=" << (lan_only ? "1" : "0") << "\n";
+    if (!socks5_proxy.empty()) pf << "socks5_proxy=" << socks5_proxy << "\n";
+    pf.close();
+
+    res.ok = true;
+    res.message = "Installed per-app network policy in " + dir;
+    return res;
+}
+
+SwapResult DllSwapManager::remove_app_bind(const std::string& app_dir_or_exe) {
+    SwapResult res;
+    std::string dir = app_dir_or_exe;
+    if (file_exists(dir)) dir = path_dir(dir);
+    while (!dir.empty() && (dir.back() == '\\' || dir.back() == '/')) dir.pop_back();
+
+    std::string local_ws2 = dir + kSep + "ws2_32.dll";
+    std::string policy_path = dir + kSep + "starnet_app_policy.ini";
+
+    auto swaps = list_swaps();
+    bool tracked = false;
+    for (const auto& s : swaps) {
+        if (normalize_cmp(s.target_path) == normalize_cmp(local_ws2)) {
+            tracked = true;
+            break;
+        }
+    }
+    if (tracked) {
+        res = restore_one(local_ws2);
+    } else if (file_exists(local_ws2)) {
+        remove_or_defer_file(local_ws2);
+        res.ok = true;
+    } else {
+        res.ok = true;
+    }
+    if (file_exists(policy_path)) remove_or_defer_file(policy_path);
+    if (res.ok) res.message = "Removed per-app network policy from " + dir;
+    return res;
+}
+
+void DllSwapManager::arm_boot_guard() {
+    if (!ensure_dir(state_dir_)) return;
+    std::ofstream f(boot_guard_path(), std::ios::trunc);
+    if (f.is_open()) f << "armed=1\nfailures=0\n";
+}
+
+void DllSwapManager::mark_boot_healthy() {
+    if (!ensure_dir(state_dir_)) return;
+    std::ofstream f(boot_guard_path(), std::ios::trunc);
+    if (f.is_open()) f << "armed=0\nfailures=0\n";
+}
+
+int DllSwapManager::boot_guard_failure_count() const {
+    std::ifstream f(boot_guard_path());
+    if (!f.is_open()) return 0;
+    std::string line;
+    int fails = 0;
+    while (std::getline(f, line)) {
+        if (line.rfind("failures=", 0) == 0) fails = std::atoi(line.c_str() + 9);
+    }
+    return fails;
+}
+
+bool DllSwapManager::record_boot_failure_and_maybe_rollback(int max_failures) {
+    if (list_swaps().empty()) return false;
+    int fails = boot_guard_failure_count() + 1;
+    if (ensure_dir(state_dir_)) {
+        std::ofstream f(boot_guard_path(), std::ios::trunc);
+        if (f.is_open()) f << "armed=1\nfailures=" << fails << "\n";
+    }
+    if (fails >= max_failures) {
+        log_warn("DllSwap", "Boot-safe watchdog triggered after " + std::to_string(fails) +
+                            " consecutive failures — rolling back all DLL swaps!");
+        restore_all();
+        mark_boot_healthy();
+        return true;
+    }
+    return false;
+}
+
 } // namespace starnet

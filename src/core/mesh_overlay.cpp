@@ -1,0 +1,637 @@
+#include "starnet/mesh_overlay.hpp"
+#include "starnet/log.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <random>
+
+namespace starnet {
+
+namespace {
+
+// ============================================================================
+// Pure-C++ RFC 7748 X25519 (Curve25519 Montgomery ladder, 16x16-bit limbs)
+// ============================================================================
+using Fe = int64_t[16];
+
+void fe_set(Fe o, const Fe a) {
+    for (int i = 0; i < 16; ++i) o[i] = a[i];
+}
+
+void fe_car(Fe o) {
+    for (int i = 0; i < 16; ++i) {
+        o[i] += (1LL << 16);
+        int64_t c = o[i] >> 16;
+        o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
+        o[i] -= c << 16;
+    }
+}
+
+void fe_sel(Fe p, Fe q, int b) {
+    int64_t c = ~(static_cast<int64_t>(b) - 1);
+    for (int i = 0; i < 16; ++i) {
+        int64_t t = c & (p[i] ^ q[i]);
+        p[i] ^= t;
+        q[i] ^= t;
+    }
+}
+
+void fe_unpack(Fe o, const uint8_t n[32]) {
+    for (int i = 0; i < 16; ++i) {
+        o[i] = static_cast<int64_t>(n[2 * i]) + (static_cast<int64_t>(n[2 * i + 1]) << 8);
+    }
+    o[15] &= 0x7FFF;
+}
+
+void fe_pack(uint8_t o[32], const Fe n) {
+    Fe t, m;
+    for (int i = 0; i < 16; ++i) t[i] = n[i];
+    fe_car(t);
+    fe_car(t);
+    fe_car(t);
+    for (int j = 0; j < 2; ++j) {
+        m[0] = t[0] - 0xFFED;
+        for (int i = 1; i < 15; ++i) {
+            m[i] = t[i] - 0xFFFF - ((m[i - 1] >> 16) & 1);
+            m[i - 1] &= 0xFFFF;
+        }
+        m[15] = t[15] - 0x7FFF - ((m[14] >> 16) & 1);
+        int b = static_cast<int>((m[15] >> 16) & 1);
+        m[14] &= 0xFFFF;
+        fe_sel(t, m, 1 - b);
+    }
+    for (int i = 0; i < 16; ++i) {
+        o[2 * i] = static_cast<uint8_t>(t[i] & 0xFF);
+        o[2 * i + 1] = static_cast<uint8_t>((t[i] >> 8) & 0xFF);
+    }
+}
+
+void fe_add(Fe o, const Fe a, const Fe b) {
+    for (int i = 0; i < 16; ++i) o[i] = a[i] + b[i];
+}
+
+void fe_sub(Fe o, const Fe a, const Fe b) {
+    for (int i = 0; i < 16; ++i) o[i] = a[i] - b[i];
+}
+
+void fe_mul(Fe o, const Fe a, const Fe b) {
+    int64_t t[31]{};
+    for (int i = 0; i < 16; ++i) {
+        for (int j = 0; j < 16; ++j) {
+            t[i + j] += a[i] * b[j];
+        }
+    }
+    for (int i = 0; i < 15; ++i) t[i] += 38 * t[i + 16];
+    for (int i = 0; i < 16; ++i) o[i] = t[i];
+    fe_car(o);
+    fe_car(o);
+}
+
+void fe_sq(Fe o, const Fe a) {
+    fe_mul(o, a, a);
+}
+
+void fe_inv(Fe o, const Fe i) {
+    Fe c;
+    fe_set(c, i);
+    for (int a = 253; a >= 0; --a) {
+        fe_sq(c, c);
+        if (a != 2 && a != 4) fe_mul(c, c, i);
+    }
+    fe_set(o, c);
+}
+
+// ============================================================================
+// Pure-C++ RFC 8439 ChaCha20 + Poly1305 AEAD
+// ============================================================================
+inline uint32_t load_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline void store_le32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+
+inline void store_le64(uint8_t* p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFF);
+}
+
+inline uint32_t rotl32(uint32_t x, int n) {
+    return (x << n) | (x >> (32 - n));
+}
+
+inline void qr(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+    a += b; d ^= a; d = rotl32(d, 16);
+    c += d; b ^= c; b = rotl32(b, 12);
+    a += b; d ^= a; d = rotl32(d, 8);
+    c += d; b ^= c; b = rotl32(b, 7);
+}
+
+void chacha20_block(const Key32& key, uint32_t counter, const Nonce12& nonce, uint8_t out[64]) {
+    uint32_t state[16] = {
+        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+        load_le32(&key[0]),  load_le32(&key[4]),  load_le32(&key[8]),  load_le32(&key[12]),
+        load_le32(&key[16]), load_le32(&key[20]), load_le32(&key[24]), load_le32(&key[28]),
+        counter,
+        load_le32(&nonce[0]), load_le32(&nonce[4]), load_le32(&nonce[8])
+    };
+    uint32_t w[16];
+    std::memcpy(w, state, sizeof(w));
+    for (int i = 0; i < 10; ++i) {
+        qr(w[0], w[4], w[8],  w[12]);
+        qr(w[1], w[5], w[9],  w[13]);
+        qr(w[2], w[6], w[10], w[14]);
+        qr(w[3], w[7], w[11], w[15]);
+        qr(w[0], w[5], w[10], w[15]);
+        qr(w[1], w[6], w[11], w[12]);
+        qr(w[2], w[7], w[8],  w[13]);
+        qr(w[3], w[4], w[9],  w[14]);
+    }
+    for (int i = 0; i < 16; ++i) store_le32(out + i * 4, w[i] + state[i]);
+}
+
+void chacha20_xor(const Key32& key, uint32_t counter, const Nonce12& nonce,
+                  const uint8_t* in, uint8_t* out, size_t len) {
+    uint8_t block[64];
+    size_t off = 0;
+    while (off < len) {
+        chacha20_block(key, counter++, nonce, block);
+        size_t chunk = std::min<size_t>(64, len - off);
+        for (size_t i = 0; i < chunk; ++i) out[off + i] = static_cast<uint8_t>(in[off + i] ^ block[i]);
+        off += chunk;
+    }
+}
+
+class Poly1305 {
+public:
+    explicit Poly1305(const uint8_t key32[32]) {
+        r0_ = (load_le32(key32 + 0)) & 0x3ffffffu;
+        r1_ = (load_le32(key32 + 3) >> 2) & 0x3ffff03u;
+        r2_ = (load_le32(key32 + 6) >> 4) & 0x3ffc0ffu;
+        r3_ = (load_le32(key32 + 9) >> 6) & 0x3f03fffu;
+        r4_ = (load_le32(key32 + 12) >> 8) & 0x00fffffu;
+        s1_ = r1_ * 5; s2_ = r2_ * 5; s3_ = r3_ * 5; s4_ = r4_ * 5;
+        pad0_ = load_le32(key32 + 16);
+        pad1_ = load_le32(key32 + 20);
+        pad2_ = load_le32(key32 + 24);
+        pad3_ = load_le32(key32 + 28);
+    }
+
+    void update(const uint8_t* data, size_t len) {
+        size_t i = 0;
+        if (left_ > 0) {
+            size_t want = std::min<size_t>(16 - left_, len);
+            std::memcpy(buf_ + left_, data, want);
+            left_ += want;
+            i += want;
+            if (left_ == 16) {
+                block(buf_, false);
+                left_ = 0;
+            }
+        }
+        while (len - i >= 16) {
+            block(data + i, false);
+            i += 16;
+        }
+        if (i < len) {
+            left_ = len - i;
+            std::memcpy(buf_, data + i, left_);
+        }
+    }
+
+    void pad16(size_t data_len) {
+        size_t rem = data_len % 16;
+        if (rem != 0) {
+            uint8_t zeros[16]{};
+            update(zeros, 16 - rem);
+        }
+    }
+
+    Tag16 finish() {
+        if (left_ > 0) {
+            buf_[left_] = 1;
+            for (size_t i = left_ + 1; i < 16; ++i) buf_[i] = 0;
+            block(buf_, true);
+        }
+
+        uint32_t c;
+        c = h1_ >> 26; h1_ &= 0x3ffffffu; h2_ += c;
+        c = h2_ >> 26; h2_ &= 0x3ffffffu; h3_ += c;
+        c = h3_ >> 26; h3_ &= 0x3ffffffu; h4_ += c;
+        c = h4_ >> 26; h4_ &= 0x3ffffffu; h0_ += c * 5;
+        c = h0_ >> 26; h0_ &= 0x3ffffffu; h1_ += c;
+
+        uint32_t g0 = h0_ + 5; c = g0 >> 26; g0 &= 0x3ffffffu;
+        uint32_t g1 = h1_ + c; c = g1 >> 26; g1 &= 0x3ffffffu;
+        uint32_t g2 = h2_ + c; c = g2 >> 26; g2 &= 0x3ffffffu;
+        uint32_t g3 = h3_ + c; c = g3 >> 26; g3 &= 0x3ffffffu;
+        uint32_t g4 = h4_ + c - (1u << 26);
+
+        uint32_t mask = (g4 >> 31) - 1u;
+        g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; g4 &= mask;
+        mask = ~mask;
+        h0_ = (h0_ & mask) | g0;
+        h1_ = (h1_ & mask) | g1;
+        h2_ = (h2_ & mask) | g2;
+        h3_ = (h3_ & mask) | g3;
+        h4_ = (h4_ & mask) | g4;
+
+        h0_ = (h0_ | (h1_ << 26)) & 0xffffffffu;
+        h1_ = ((h1_ >> 6) | (h2_ << 20)) & 0xffffffffu;
+        h2_ = ((h2_ >> 12) | (h3_ << 14)) & 0xffffffffu;
+        h3_ = ((h3_ >> 18) | (h4_ << 8)) & 0xffffffffu;
+
+        uint64_t f;
+        f = static_cast<uint64_t>(h0_) + pad0_;             h0_ = static_cast<uint32_t>(f);
+        f = static_cast<uint64_t>(h1_) + pad1_ + (f >> 32); h1_ = static_cast<uint32_t>(f);
+        f = static_cast<uint64_t>(h2_) + pad2_ + (f >> 32); h2_ = static_cast<uint32_t>(f);
+        f = static_cast<uint64_t>(h3_) + pad3_ + (f >> 32); h3_ = static_cast<uint32_t>(f);
+
+        Tag16 tag{};
+        store_le32(&tag[0], h0_);
+        store_le32(&tag[4], h1_);
+        store_le32(&tag[8], h2_);
+        store_le32(&tag[12], h3_);
+        return tag;
+    }
+
+private:
+    void block(const uint8_t m[16], bool is_final_partial) {
+        uint32_t hibit = is_final_partial ? 0u : (1u << 24);
+        h0_ += (load_le32(m + 0)) & 0x3ffffffu;
+        h1_ += (load_le32(m + 3) >> 2) & 0x3ffffffu;
+        h2_ += (load_le32(m + 6) >> 4) & 0x3ffffffu;
+        h3_ += (load_le32(m + 9) >> 6) & 0x3ffffffu;
+        h4_ += (load_le32(m + 12) >> 8) | hibit;
+
+        uint64_t d0 = static_cast<uint64_t>(h0_) * r0_ + static_cast<uint64_t>(h1_) * s4_ +
+                      static_cast<uint64_t>(h2_) * s3_ + static_cast<uint64_t>(h3_) * s2_ +
+                      static_cast<uint64_t>(h4_) * s1_;
+        uint64_t d1 = static_cast<uint64_t>(h0_) * r1_ + static_cast<uint64_t>(h1_) * r0_ +
+                      static_cast<uint64_t>(h2_) * s4_ + static_cast<uint64_t>(h3_) * s3_ +
+                      static_cast<uint64_t>(h4_) * s2_;
+        uint64_t d2 = static_cast<uint64_t>(h0_) * r2_ + static_cast<uint64_t>(h1_) * r1_ +
+                      static_cast<uint64_t>(h2_) * r0_ + static_cast<uint64_t>(h3_) * s4_ +
+                      static_cast<uint64_t>(h4_) * s3_;
+        uint64_t d3 = static_cast<uint64_t>(h0_) * r3_ + static_cast<uint64_t>(h1_) * r2_ +
+                      static_cast<uint64_t>(h2_) * r1_ + static_cast<uint64_t>(h3_) * r0_ +
+                      static_cast<uint64_t>(h4_) * s4_;
+        uint64_t d4 = static_cast<uint64_t>(h0_) * r4_ + static_cast<uint64_t>(h1_) * r3_ +
+                      static_cast<uint64_t>(h2_) * r2_ + static_cast<uint64_t>(h3_) * r1_ +
+                      static_cast<uint64_t>(h4_) * r0_;
+
+        uint32_t c;
+        c = static_cast<uint32_t>(d0 >> 26); h0_ = static_cast<uint32_t>(d0) & 0x3ffffffu; d1 += c;
+        c = static_cast<uint32_t>(d1 >> 26); h1_ = static_cast<uint32_t>(d1) & 0x3ffffffu; d2 += c;
+        c = static_cast<uint32_t>(d2 >> 26); h2_ = static_cast<uint32_t>(d2) & 0x3ffffffu; d3 += c;
+        c = static_cast<uint32_t>(d3 >> 26); h3_ = static_cast<uint32_t>(d3) & 0x3ffffffu; d4 += c;
+        c = static_cast<uint32_t>(d4 >> 26); h4_ = static_cast<uint32_t>(d4) & 0x3ffffffu; h0_ += c * 5;
+        c = h0_ >> 26; h0_ &= 0x3ffffffu; h1_ += c;
+    }
+
+    uint32_t r0_ = 0, r1_ = 0, r2_ = 0, r3_ = 0, r4_ = 0;
+    uint32_t s1_ = 0, s2_ = 0, s3_ = 0, s4_ = 0;
+    uint32_t pad0_ = 0, pad1_ = 0, pad2_ = 0, pad3_ = 0;
+    uint32_t h0_ = 0, h1_ = 0, h2_ = 0, h3_ = 0, h4_ = 0;
+    uint8_t buf_[16]{};
+    size_t left_ = 0;
+};
+
+constexpr uint8_t kMeshMagic[4] = {'S', 'N', 'M', '1'};
+
+} // namespace
+
+MeshOverlay::MeshOverlay() {
+    set_private_key(generate_private_key());
+}
+
+MeshOverlay::~MeshOverlay() {
+    stop();
+}
+
+Key32 MeshOverlay::x25519_scalarmult(const Key32& scalar, const Key32& point) {
+    uint8_t z[32];
+    std::memcpy(z, scalar.data(), 32);
+    z[0] &= 248;
+    z[31] = static_cast<uint8_t>((z[31] & 127) | 64);
+
+    Fe x{}, a{}, b{}, c{}, d{}, e{}, f{};
+    fe_unpack(x, point.data());
+    fe_set(b, x);
+    a[0] = 1;
+    d[0] = 1;
+    Fe _121665{};
+    _121665[0] = 0xDB41;
+    _121665[1] = 1;
+
+    for (int i = 254; i >= 0; --i) {
+        int r = (z[i >> 3] >> (i & 7)) & 1;
+        fe_sel(a, b, r);
+        fe_sel(c, d, r);
+        fe_add(e, a, c);
+        fe_sub(a, a, c);
+        fe_add(c, b, d);
+        fe_sub(b, b, d);
+        fe_sq(d, e);
+        fe_sq(f, a);
+        fe_mul(a, c, a);
+        fe_mul(c, b, e);
+        fe_add(e, a, c);
+        fe_sub(a, a, c);
+        fe_sq(b, a);
+        fe_sub(c, d, f);
+        fe_mul(a, c, _121665);
+        fe_add(a, a, d);
+        fe_mul(c, c, a);
+        fe_mul(a, d, f);
+        fe_mul(d, b, x);
+        fe_sq(b, e);
+        fe_sel(a, b, r);
+        fe_sel(c, d, r);
+    }
+
+    fe_inv(c, c);
+    fe_mul(a, a, c);
+    Key32 out{};
+    fe_pack(out.data(), a);
+    return out;
+}
+
+Key32 MeshOverlay::x25519_public_from_private(const Key32& priv) {
+    Key32 base{};
+    base[0] = 9;
+    return x25519_scalarmult(priv, base);
+}
+
+Key32 MeshOverlay::generate_private_key() {
+    std::random_device rd;
+    std::mt19937_64 gen((static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()));
+    Key32 k{};
+    for (size_t i = 0; i < 32; ++i) k[i] = static_cast<uint8_t>(gen() & 0xFF);
+    k[0] &= 248;
+    k[31] = static_cast<uint8_t>((k[31] & 127) | 64);
+    return k;
+}
+
+std::vector<uint8_t> MeshOverlay::chacha20_poly1305_encrypt(
+    const Key32& key, const Nonce12& nonce,
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* plaintext, size_t pt_len,
+    Tag16& out_tag) {
+    uint8_t poly_key[64];
+    chacha20_block(key, 0, nonce, poly_key);
+
+    std::vector<uint8_t> ct(pt_len);
+    if (pt_len > 0) chacha20_xor(key, 1, nonce, plaintext, ct.data(), pt_len);
+
+    Poly1305 poly(poly_key);
+    if (aad && aad_len > 0) {
+        poly.update(aad, aad_len);
+        poly.pad16(aad_len);
+    }
+    if (pt_len > 0) {
+        poly.update(ct.data(), pt_len);
+        poly.pad16(pt_len);
+    }
+    uint8_t lens[16];
+    store_le64(lens, aad_len);
+    store_le64(lens + 8, pt_len);
+    poly.update(lens, 16);
+    out_tag = poly.finish();
+    return ct;
+}
+
+std::optional<std::vector<uint8_t>> MeshOverlay::chacha20_poly1305_decrypt(
+    const Key32& key, const Nonce12& nonce,
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* ciphertext, size_t ct_len,
+    const Tag16& tag) {
+    uint8_t poly_key[64];
+    chacha20_block(key, 0, nonce, poly_key);
+
+    Poly1305 poly(poly_key);
+    if (aad && aad_len > 0) {
+        poly.update(aad, aad_len);
+        poly.pad16(aad_len);
+    }
+    if (ct_len > 0) {
+        poly.update(ciphertext, ct_len);
+        poly.pad16(ct_len);
+    }
+    uint8_t lens[16];
+    store_le64(lens, aad_len);
+    store_le64(lens + 8, ct_len);
+    poly.update(lens, 16);
+    Tag16 calc = poly.finish();
+
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 16; ++i) diff |= static_cast<uint8_t>(calc[i] ^ tag[i]);
+    if (diff != 0) return std::nullopt;
+
+    std::vector<uint8_t> pt(ct_len);
+    if (ct_len > 0) chacha20_xor(key, 1, nonce, ciphertext, pt.data(), ct_len);
+    return pt;
+}
+
+std::string MeshOverlay::key_to_hex(const Key32& k) {
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (uint8_t b : k) {
+        out.push_back(hex[(b >> 4) & 0xF]);
+        out.push_back(hex[b & 0xF]);
+    }
+    return out;
+}
+
+std::optional<Key32> MeshOverlay::hex_to_key(const std::string& hex) {
+    if (hex.size() != 64) return std::nullopt;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    Key32 out{};
+    for (size_t i = 0; i < 32; ++i) {
+        int hi = nibble(hex[i * 2]);
+        int lo = nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return std::nullopt;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return out;
+}
+
+void MeshOverlay::set_private_key(const Key32& priv) {
+    std::lock_guard<std::mutex> lk(mu_);
+    priv_key_ = priv;
+    pub_key_ = x25519_public_from_private(priv_key_);
+    for (auto& p : peers_) {
+        p.shared_secret = x25519_scalarmult(priv_key_, p.public_key);
+    }
+}
+
+Key32 MeshOverlay::private_key() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return priv_key_;
+}
+
+Key32 MeshOverlay::public_key() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pub_key_;
+}
+
+bool MeshOverlay::start(uint16_t port, FrameCallback on_frame) {
+    if (running_.load()) return true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_frame_ = std::move(on_frame);
+    }
+    sock_ = create_udp_socket(port, 0, true, false);
+    if (!sock_.valid()) {
+        log_warn("Mesh", "Failed to bind encrypted mesh UDP socket on port " + std::to_string(port));
+        return false;
+    }
+    bound_port_.store(get_bound_port(sock_.get()));
+    running_.store(true);
+    worker_ = std::thread(&MeshOverlay::recv_loop, this);
+    log_info("Mesh", "Encrypted X25519/ChaCha20-Poly1305 mesh listening on UDP " + std::to_string(bound_port_.load()));
+    return true;
+}
+
+void MeshOverlay::stop() {
+    if (!running_.exchange(false)) return;
+    if (worker_.joinable()) worker_.join();
+    sock_.reset();
+    bound_port_.store(0);
+}
+
+bool MeshOverlay::add_peer(const std::string& name, const std::string& endpoint_ip, uint16_t endpoint_port,
+                           const std::string& pubkey_hex, uint32_t virtual_ip) {
+    auto pk = hex_to_key(pubkey_hex);
+    if (!pk.has_value() || name.empty() || endpoint_ip.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    peers_.erase(std::remove_if(peers_.begin(), peers_.end(),
+                                [&](const MeshPeer& p) { return p.name == name; }),
+                 peers_.end());
+    MeshPeer peer;
+    peer.name = name;
+    peer.endpoint_ip = endpoint_ip;
+    peer.endpoint_port = endpoint_port;
+    peer.public_key = *pk;
+    peer.shared_secret = x25519_scalarmult(priv_key_, peer.public_key);
+    peer.virtual_ip = virtual_ip;
+    peers_.push_back(std::move(peer));
+    return true;
+}
+
+bool MeshOverlay::remove_peer(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t before = peers_.size();
+    peers_.erase(std::remove_if(peers_.begin(), peers_.end(),
+                                [&](const MeshPeer& p) { return p.name == name; }),
+                 peers_.end());
+    return peers_.size() != before;
+}
+
+std::vector<MeshPeer> MeshOverlay::list_peers() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return peers_;
+}
+
+bool MeshOverlay::send_frame(const std::string& peer_name, const uint8_t* payload, size_t len) {
+    if (!sock_.valid() || !payload) return false;
+    Key32 secret{};
+    std::string ep_ip;
+    uint16_t ep_port = 0;
+    uint64_t ctr = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = std::find_if(peers_.begin(), peers_.end(),
+                               [&](const MeshPeer& p) { return p.name == peer_name; });
+        if (it == peers_.end()) return false;
+        secret = it->shared_secret;
+        ep_ip = it->endpoint_ip;
+        ep_port = it->endpoint_port;
+        ctr = tx_counter_++;
+        it->tx_packets++;
+    }
+
+    uint32_t ip_host = 0;
+    if (!parse_ipv4(ep_ip, ip_host)) return false;
+
+    Nonce12 nonce{};
+    store_le64(nonce.data() + 4, ctr);
+    Tag16 tag{};
+    auto ct = chacha20_poly1305_encrypt(secret, nonce, kMeshMagic, 4, payload, len, tag);
+
+    std::vector<uint8_t> wire;
+    wire.reserve(4 + 12 + ct.size() + 16);
+    wire.insert(wire.end(), kMeshMagic, kMeshMagic + 4);
+    wire.insert(wire.end(), nonce.begin(), nonce.end());
+    wire.insert(wire.end(), ct.begin(), ct.end());
+    wire.insert(wire.end(), tag.begin(), tag.end());
+
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(ep_port);
+    dst.sin_addr.s_addr = htonl(ip_host);
+    auto sent = sendto(sock_.get(), reinterpret_cast<const char*>(wire.data()),
+                       static_cast<int>(wire.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    return sent == static_cast<decltype(sent)>(wire.size());
+}
+
+void MeshOverlay::recv_loop() {
+    std::vector<uint8_t> buf(4096);
+    while (running_.load()) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock_.get(), &rfds);
+        timeval tv{0, 150000};
+        int ready = select(static_cast<int>(sock_.get()) + 1, &rfds, nullptr, nullptr, &tv);
+        if (ready <= 0) continue;
+
+        sockaddr_in from{};
+        socklen_t flen = sizeof(from);
+        auto n = recvfrom(sock_.get(), reinterpret_cast<char*>(buf.data()),
+                          static_cast<int>(buf.size()), 0,
+                          reinterpret_cast<sockaddr*>(&from), &flen);
+        if (n < 32) continue;
+        if (std::memcmp(buf.data(), kMeshMagic, 4) != 0) continue;
+
+        Nonce12 nonce{};
+        std::memcpy(nonce.data(), buf.data() + 4, 12);
+        size_t ct_len = static_cast<size_t>(n) - 4 - 12 - 16;
+        Tag16 tag{};
+        std::memcpy(tag.data(), buf.data() + 16 + ct_len, 16);
+
+        std::string matched_name;
+        std::vector<uint8_t> plaintext;
+        FrameCallback cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& p : peers_) {
+                auto pt = chacha20_poly1305_decrypt(p.shared_secret, nonce, kMeshMagic, 4,
+                                                    buf.data() + 16, ct_len, tag);
+                if (pt.has_value()) {
+                    p.rx_packets++;
+                    p.last_seen = std::chrono::steady_clock::now();
+                    matched_name = p.name;
+                    plaintext = std::move(*pt);
+                    cb = on_frame_;
+                    break;
+                }
+            }
+        }
+        if (cb && !matched_name.empty()) {
+            cb(matched_name, plaintext);
+        }
+    }
+}
+
+} // namespace starnet

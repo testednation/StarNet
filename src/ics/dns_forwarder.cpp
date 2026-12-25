@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 
 namespace starnet {
 
@@ -194,6 +196,87 @@ void DnsForwarder::configure(const DnsConfig& cfg) {
     std::lock_guard<std::mutex> lk(mu_);
     cfg_ = cfg;
     cfg_.local_domain = normalize_name(cfg_.local_domain);
+    adblock_enabled_.store(cfg.enable_adblock);
+    if (blocked_domains_.empty()) {
+        static const char* kDefaultBlocked[] = {
+            "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+            "adservice.google.com", "pagead2.googlesyndication.com",
+            "ads.facebook.com", "pixel.facebook.com",
+            "telemetry.microsoft.com", "vortex.data.microsoft.com",
+            "settings-win.data.microsoft.com", "ads.yahoo.com", "adnxs.com"
+        };
+        for (const char* d : kDefaultBlocked) blocked_domains_.insert(d);
+    }
+}
+
+void DnsForwarder::set_adblock_enabled(bool enabled) {
+    adblock_enabled_.store(enabled);
+}
+
+void DnsForwarder::add_blocked_domain(const std::string& domain) {
+    std::string norm = normalize_name(domain);
+    if (norm.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    blocked_domains_.insert(norm);
+}
+
+void DnsForwarder::remove_blocked_domain(const std::string& domain) {
+    std::string norm = normalize_name(domain);
+    if (norm.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    blocked_domains_.erase(norm);
+}
+
+size_t DnsForwarder::load_blocklist_file(const std::string& path) {
+    std::ifstream f(path);
+    if (!f.is_open()) return 0;
+    size_t added = 0;
+    std::string line;
+    std::lock_guard<std::mutex> lk(mu_);
+    while (std::getline(f, line)) {
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        std::istringstream ss(line);
+        std::string tok1, tok2;
+        if (!(ss >> tok1)) continue;
+        std::string dom = (ss >> tok2) ? tok2 : tok1;
+        dom = normalize_name(dom);
+        if (!dom.empty() && dom != "localhost" && dom.find('.') != std::string::npos) {
+            if (blocked_domains_.insert(dom).second) ++added;
+        }
+    }
+    return added;
+}
+
+bool DnsForwarder::is_domain_blocked(const std::string& qname) const {
+    if (!adblock_enabled_.load()) return false;
+    std::string norm = normalize_name(qname);
+    if (norm.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (blocked_domains_.count(norm) > 0) return true;
+    size_t pos = norm.find('.');
+    while (pos != std::string::npos) {
+        std::string parent = norm.substr(pos + 1);
+        if (blocked_domains_.count(parent) > 0) return true;
+        pos = norm.find('.', pos + 1);
+    }
+    return false;
+}
+
+size_t DnsForwarder::blocked_domain_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return blocked_domains_.size();
+}
+
+void DnsForwarder::record_query_log(const std::string& domain, uint16_t qtype, bool blocked) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (query_log_.size() >= 64) query_log_.erase(query_log_.begin());
+    query_log_.push_back({domain, qtype, blocked});
+}
+
+std::vector<DnsQueryLogEntry> DnsForwarder::recent_queries() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return query_log_;
 }
 
 void DnsForwarder::set_local_record(const std::string& hostname, uint32_t ipv4_host) {
@@ -385,6 +468,18 @@ std::optional<std::vector<uint8_t>> DnsForwarder::handle_query(const uint8_t* qu
     uint16_t qclass = read_be16(query + pos + 2);
     size_t q_end = pos + 4;
     std::string norm = normalize_name(qname);
+    total_queries_.fetch_add(1);
+
+    // 0. Built-in DNS Ad/Tracker Blocker sinkhole (0.0.0.0 for A, NXDOMAIN otherwise)
+    if (is_domain_blocked(norm)) {
+        blocked_queries_.fetch_add(1);
+        record_query_log(norm, qtype, true);
+        if (qclass == DNS_CLASS_IN && qtype == DNS_TYPE_A) {
+            return build_a_response(query, q_end, 0u, 60);
+        }
+        return build_nxdomain_response(query, q_end);
+    }
+    record_query_log(norm, qtype, false);
 
     // 1. Check authoritative local LAN records first (A, AAAA, and reverse PTR)
     if (qclass == DNS_CLASS_IN && qtype == DNS_TYPE_A) {

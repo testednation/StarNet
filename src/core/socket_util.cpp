@@ -319,4 +319,117 @@ uint16_t get_bound_port(starnet_socket_t fd) {
     return ntohs(addr.sin_port);
 }
 
+std::vector<uint8_t> build_wol_magic_packet(const starnet_mac_t& mac) {
+    std::vector<uint8_t> pkt(102, 0xFF);
+    for (int i = 0; i < 16; ++i) {
+        std::memcpy(pkt.data() + 6 + i * 6, mac.bytes, 6);
+    }
+    return pkt;
+}
+
+bool send_wake_on_lan(const starnet_mac_t& mac, const std::string& broadcast_ip, uint16_t port) {
+    auto pkt = build_wol_magic_packet(mac);
+    auto sock = create_udp_socket(0, 0, true, false);
+    if (!sock.valid()) return false;
+
+    uint32_t ip_host = 0xFFFFFFFFu;
+    if (!broadcast_ip.empty()) {
+        parse_ipv4(broadcast_ip, ip_host);
+    }
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    dst.sin_addr.s_addr = htonl(ip_host);
+    auto sent = sendto(sock.get(), reinterpret_cast<const char*>(pkt.data()),
+                       static_cast<int>(pkt.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    return sent == static_cast<decltype(sent)>(pkt.size());
+}
+
+bool map_network_drive(const std::string& unc_or_url, const std::string& drive_letter, std::string* err_out) {
+#ifdef _WIN32
+    HMODULE mpr = LoadLibraryA("mpr.dll");
+    if (!mpr) {
+        if (err_out) *err_out = "Unable to load mpr.dll";
+        return false;
+    }
+    struct SnNetResourceW {
+        DWORD dwScope;
+        DWORD dwType;
+        DWORD dwDisplayType;
+        DWORD dwUsage;
+        LPWSTR lpLocalName;
+        LPWSTR lpRemoteName;
+        LPWSTR lpComment;
+        LPWSTR lpProvider;
+    };
+    using WNetAddFn = DWORD (WINAPI*)(SnNetResourceW*, LPCWSTR, LPCWSTR, DWORD);
+    FARPROC fp = GetProcAddress(mpr, "WNetAddConnection2W");
+    WNetAddFn fn = nullptr;
+    if (fp) std::memcpy(&fn, &fp, sizeof(fn));
+    if (!fn) {
+        FreeLibrary(mpr);
+        if (err_out) *err_out = "WNetAddConnection2W unavailable";
+        return false;
+    }
+
+    auto to_wide = [](const std::string& s) {
+        if (s.empty()) return std::wstring();
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        if (n <= 1) return std::wstring();
+        std::wstring w(static_cast<size_t>(n - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+        return w;
+    };
+
+    std::string drv = drive_letter;
+    if (drv.size() == 1) drv.push_back(':');
+    std::wstring wdrv = to_wide(drv);
+    std::wstring wrem = to_wide(unc_or_url);
+
+    SnNetResourceW nr{};
+    nr.dwType = 1; // RESOURCETYPE_DISK
+    nr.lpLocalName = wdrv.empty() ? nullptr : wdrv.data();
+    nr.lpRemoteName = wrem.data();
+
+    DWORD rc = fn(&nr, nullptr, nullptr, 0);
+    FreeLibrary(mpr);
+    if (rc != 0) {
+        if (err_out) *err_out = "WNetAddConnection2W error " + std::to_string(rc);
+        return false;
+    }
+    return true;
+#else
+    (void)unc_or_url;
+    (void)drive_letter;
+    if (err_out) *err_out = "Drive letter mounting is Windows-only (use WebDAV/SMB2 mount on Linux)";
+    return false;
+#endif
+}
+
+bool unmap_network_drive(const std::string& drive_letter) {
+#ifdef _WIN32
+    HMODULE mpr = LoadLibraryA("mpr.dll");
+    if (!mpr) return false;
+    using WNetCancelFn = DWORD (WINAPI*)(LPCWSTR, DWORD, BOOL);
+    FARPROC fp = GetProcAddress(mpr, "WNetCancelConnection2W");
+    WNetCancelFn fn = nullptr;
+    if (fp) std::memcpy(&fn, &fp, sizeof(fn));
+    if (!fn) { FreeLibrary(mpr); return false; }
+
+    std::string drv = drive_letter;
+    if (drv.size() == 1) drv.push_back(':');
+    int n = MultiByteToWideChar(CP_UTF8, 0, drv.c_str(), -1, nullptr, 0);
+    std::wstring wdrv(n > 1 ? static_cast<size_t>(n - 1) : 0, L'\0');
+    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, drv.c_str(), -1, wdrv.data(), n);
+
+    DWORD rc = fn(wdrv.c_str(), 0, TRUE);
+    FreeLibrary(mpr);
+    return rc == 0;
+#else
+    (void)drive_letter;
+    return false;
+#endif
+}
+
 } // namespace starnet

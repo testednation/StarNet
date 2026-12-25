@@ -5,7 +5,9 @@
 #include "starnet/dns_forwarder.hpp"
 #include "starnet/file_share_engine.hpp"
 #include "starnet/ipc_control.hpp"
+#include "starnet/kvm_engine.hpp"
 #include "starnet/log.hpp"
+#include "starnet/mesh_overlay.hpp"
 #include "starnet/nat_ics_engine.hpp"
 #include "starnet/net_hal.hpp"
 #include "starnet/netstack_shim.h"
@@ -1114,6 +1116,198 @@ void test_v14_wifi_ipc_wol_and_swap_repair() {
     fs::remove_all(root, ec);
 }
 
+void test_mesh_overlay_rfc_crypto_and_tunnel() {
+    // 1. Official RFC 7748 Section 6.1 X25519 test vector
+    auto alice_priv = starnet::MeshOverlay::hex_to_key("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    auto bob_priv   = starnet::MeshOverlay::hex_to_key("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    EXPECT_TRUE(alice_priv.has_value() && bob_priv.has_value());
+
+    auto alice_pub = starnet::MeshOverlay::x25519_public_from_private(*alice_priv);
+    auto bob_pub   = starnet::MeshOverlay::x25519_public_from_private(*bob_priv);
+    EXPECT_EQ(starnet::MeshOverlay::key_to_hex(alice_pub),
+              std::string("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"));
+    EXPECT_EQ(starnet::MeshOverlay::key_to_hex(bob_pub),
+              std::string("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"));
+
+    auto shared_ab = starnet::MeshOverlay::x25519_scalarmult(*alice_priv, bob_pub);
+    auto shared_ba = starnet::MeshOverlay::x25519_scalarmult(*bob_priv, alice_pub);
+    EXPECT_EQ(starnet::MeshOverlay::key_to_hex(shared_ab),
+              std::string("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"));
+    EXPECT_EQ(starnet::MeshOverlay::key_to_hex(shared_ba),
+              std::string("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"));
+
+    // 2. Official RFC 8439 Section 2.8.2 ChaCha20-Poly1305 AEAD test vector
+    auto key = starnet::MeshOverlay::hex_to_key("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    EXPECT_TRUE(key.has_value());
+    starnet::Nonce12 nonce{0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47};
+    const uint8_t aad[12] = {0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7};
+    const std::string pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    starnet::Tag16 tag{};
+    auto ct = starnet::MeshOverlay::chacha20_poly1305_encrypt(
+        *key, nonce, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(pt.data()), pt.size(), tag);
+
+    const uint8_t expected_tag[16] = {
+        0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a,
+        0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91
+    };
+    EXPECT_EQ(std::memcmp(tag.data(), expected_tag, 16), 0);
+
+    auto dec = starnet::MeshOverlay::chacha20_poly1305_decrypt(*key, nonce, aad, sizeof(aad), ct.data(), ct.size(), tag);
+    EXPECT_TRUE(dec.has_value());
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(dec->data()), dec->size()), pt);
+
+    // Tamper detection check
+    ct[0] ^= 0xFF;
+    EXPECT_TRUE(!starnet::MeshOverlay::chacha20_poly1305_decrypt(*key, nonce, aad, sizeof(aad), ct.data(), ct.size(), tag).has_value());
+
+    // 3. Live two-node encrypted UDP MeshOverlay round-trip
+    starnet::MeshOverlay node_a, node_b;
+    std::mutex mu;
+    std::string received_msg;
+    EXPECT_TRUE(node_a.start(0));
+    EXPECT_TRUE(node_b.start(0, [&](const std::string&, const std::vector<uint8_t>& data) {
+        std::lock_guard<std::mutex> lk(mu);
+        received_msg.assign(reinterpret_cast<const char*>(data.data()), data.size());
+    }));
+    EXPECT_TRUE(node_a.add_peer("node-b", "127.0.0.1", node_b.bound_port(), node_b.public_key_hex()));
+    EXPECT_TRUE(node_b.add_peer("node-a", "127.0.0.1", node_a.bound_port(), node_a.public_key_hex()));
+
+    const std::string secret_frame = "STARNET-ENCRYPTED-MESH-FRAME-OK";
+    EXPECT_TRUE(node_a.send_frame("node-b", reinterpret_cast<const uint8_t*>(secret_frame.data()), secret_frame.size()));
+    for (int i = 0; i < 20; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        std::lock_guard<std::mutex> lk(mu);
+        if (!received_msg.empty()) break;
+    }
+    EXPECT_EQ(received_msg, secret_frame);
+    node_a.stop();
+    node_b.stop();
+}
+
+void test_v150_adblock_multiwan_wol_kvm_explorer_bootguard() {
+    // 1. Native DNS Ad/Tracker Blocker + Query Log
+    starnet::DnsForwarder dns;
+    starnet::DnsConfig dcfg;
+    dcfg.local_domain = "starnet";
+    dcfg.enable_adblock = true;
+    dns.configure(dcfg);
+    auto ad_q = starnet::DnsForwarder::build_a_query(0x4242, "sub.doubleclick.net");
+    auto ad_r = dns.handle_query(ad_q.data(), ad_q.size(), false);
+    EXPECT_TRUE(ad_r.has_value());
+    EXPECT_EQ(read_be32(ad_r->data() + ad_r->size() - 4), 0u); // Sinkholed to 0.0.0.0
+    EXPECT_EQ(dns.blocked_queries_count(), 1ull);
+    EXPECT_TRUE(!dns.recent_queries().empty() && dns.recent_queries().back().blocked);
+
+    // 2. Multi-WAN Auto-Failover Topology Planner
+    starnet::NetworkInterface wan1;
+    wan1.if_index = 1; wan1.friendly_name = "Ethernet-WAN"; wan1.kind = STARNET_ADAPTER_ETHERNET;
+    wan1.oper_up = true; wan1.has_default_gateway = true; wan1.metric = 10;
+    wan1.ipv4_addr = starnet_ipv4_make(10, 0, 0, 2); wan1.ipv4_gateway = starnet_ipv4_make(10, 0, 0, 1);
+
+    starnet::NetworkInterface wan2;
+    wan2.if_index = 2; wan2.friendly_name = "USB-Tether-Backup"; wan2.kind = STARNET_ADAPTER_USB_RNDIS;
+    wan2.oper_up = true; wan2.has_default_gateway = true; wan2.metric = 35;
+    wan2.ipv4_addr = starnet_ipv4_make(172, 20, 10, 2); wan2.ipv4_gateway = starnet_ipv4_make(172, 20, 10, 1);
+
+    starnet::NetworkInterface lan;
+    lan.if_index = 3; lan.friendly_name = "LAN-Share"; lan.kind = STARNET_ADAPTER_ETHERNET;
+    lan.oper_up = true; lan.has_default_gateway = false;
+
+    auto cfg = starnet::Config::load_default();
+    auto topo1 = starnet::NatIcsEngine::plan_topology({wan1, wan2, lan}, cfg);
+    EXPECT_TRUE(topo1.wan.has_value() && topo1.wan->if_index == 1u);
+    EXPECT_EQ(topo1.backup_wans.size(), static_cast<size_t>(1));
+    EXPECT_EQ(topo1.lan_shared.size(), static_cast<size_t>(1));
+
+    // Simulate primary WAN down -> backup USB tethering automatically promoted!
+    wan1.oper_up = false;
+    auto topo2 = starnet::NatIcsEngine::plan_topology({wan1, wan2, lan}, cfg);
+    EXPECT_TRUE(topo2.wan.has_value() && topo2.wan->if_index == 2u);
+
+    // 3. Wake-on-LAN 102-byte Magic Packet
+    starnet_mac_t mac{{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}};
+    auto wol = starnet::build_wol_magic_packet(mac);
+    EXPECT_EQ(wol.size(), static_cast<size_t>(102));
+    EXPECT_EQ(wol[0], 0xFF); EXPECT_EQ(wol[5], 0xFF);
+    EXPECT_EQ(wol[6], 0xAA); EXPECT_EQ(wol[101], 0xFF);
+
+    // 4. Software KVM wire codec & loopback delivery
+    starnet::KvmEngine kvm;
+    std::mutex kmu;
+    starnet::KvmEvent got_ev{};
+    bool got = false;
+    EXPECT_TRUE(kvm.start(0, [&](const starnet::KvmEvent& ev) {
+        std::lock_guard<std::mutex> lk(kmu);
+        got_ev = ev;
+        got = true;
+    }));
+    EXPECT_TRUE(starnet::KvmEngine::send_event("127.0.0.1", kvm.bound_port(),
+                                               {starnet::KvmEventType::MouseMove, 42, -17, 0}));
+    for (int i = 0; i < 20; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::lock_guard<std::mutex> lk(kmu);
+        if (got) break;
+    }
+    EXPECT_TRUE(got);
+    EXPECT_EQ(got_ev.dx, 42);
+    EXPECT_EQ(got_ev.dy, -17);
+    kvm.stop();
+
+    // 5. Explorer Network Pane UPnP/WSD XML endpoints & WSD Hello / SSDP NOTIFY
+    starnet::FileShareEngine fse;
+    fse.set_device_identity("WORKSTATION-1", "test-uuid-1234");
+    EXPECT_TRUE(fse.start(0, {}));
+    int st = 0;
+    auto upnp = starnet::FileShareClient::http_get("127.0.0.1", fse.bound_port(), "/__starnet/upnp-device.xml", st);
+    EXPECT_EQ(st, 200);
+    EXPECT_TRUE(upnp.has_value() && upnp->find("WORKSTATION-1 (StarNet)") != std::string::npos);
+
+    auto wsd_meta = starnet::FileShareClient::http_get("127.0.0.1", fse.bound_port(), "/__starnet/wsd-meta", st);
+    EXPECT_EQ(st, 200);
+    EXPECT_TRUE(wsd_meta.has_value() && wsd_meta->find("<wsdp:FriendlyName>WORKSTATION-1</wsdp:FriendlyName>") != std::string::npos);
+
+    fse.set_clipboard("Clip-1");
+    fse.set_clipboard("Clip-2");
+    auto hist = starnet::FileShareClient::http_get("127.0.0.1", fse.bound_port(), "/__starnet/clipboard/history", st);
+    EXPECT_EQ(st, 200);
+    EXPECT_TRUE(hist.has_value() && hist->find("Clip-1") != std::string::npos && hist->find("Clip-2") != std::string::npos);
+    fse.stop();
+
+    starnet::WindowsNetProtocols wnp;
+    auto hello = wnp.build_wsd_hello("WORKSTATION-1", "u1", starnet_ipv4_make(192, 168, 137, 10), 47891);
+    EXPECT_TRUE(hello.find("/__starnet/wsd-meta") != std::string::npos);
+    auto notify = wnp.build_ssdp_notify_alive("WORKSTATION-1", "u1", starnet_ipv4_make(192, 168, 137, 10), 47891);
+    EXPECT_TRUE(notify.find("/__starnet/upnp-device.xml") != std::string::npos);
+
+    // 6. Per-App Split-Tunnel Policy & Boot-Safe Auto-Rollback Watchdog
+    fs::path root = fs::temp_directory_path() / "starnet_v150_guard_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "app", ec);
+    fs::create_directories(root / "sys", ec);
+    fs::create_directories(root / "state", ec);
+
+    {
+        std::ofstream f(root / "proxy.dll", std::ios::binary); f << "PROXY-BYTES";
+        std::ofstream o(root / "sys" / "iphlpapi.dll", std::ios::binary); o << "ORIG-IPHLPAPI";
+    }
+    starnet::DllSwapManager mgr((root / "state").string());
+    auto ab = mgr.apply_app_bind((root / "app").string(), (root / "proxy.dll").string(), "192.168.1.5", true, "127.0.0.1:47893");
+    EXPECT_TRUE(ab.ok);
+    EXPECT_TRUE(fs::exists(root / "app" / "ws2_32.dll"));
+    EXPECT_TRUE(fs::exists(root / "app" / "starnet_app_policy.ini"));
+    EXPECT_TRUE(mgr.remove_app_bind((root / "app").string()).ok);
+    EXPECT_TRUE(!fs::exists(root / "app" / "starnet_app_policy.ini"));
+
+    // Boot-guard auto-rollback on 2 consecutive startup failures
+    EXPECT_TRUE(mgr.apply_swap((root / "sys" / "iphlpapi.dll").string(), (root / "proxy.dll").string()).ok);
+    mgr.arm_boot_guard();
+    EXPECT_TRUE(!mgr.record_boot_failure_and_maybe_rollback(2)); // 1st failure
+    EXPECT_TRUE(mgr.record_boot_failure_and_maybe_rollback(2));  // 2nd failure -> auto rollback!
+    EXPECT_EQ(mgr.list_swaps().size(), static_cast<size_t>(0));
+    fs::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1138,6 +1332,8 @@ int main() {
     test_ics_subnet_collision_and_firewall_ports();
     test_streaming_transfer_pin_image_clip_and_speedtest();
     test_v14_wifi_ipc_wol_and_swap_repair();
+    test_mesh_overlay_rfc_crypto_and_tunnel();
+    test_v150_adblock_multiwan_wol_kvm_explorer_bootguard();
 
     starnet::SocketRuntime::shutdown();
 

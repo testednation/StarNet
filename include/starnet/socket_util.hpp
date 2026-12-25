@@ -71,4 +71,12 @@ UniqueSocket create_tcp_listener(uint16_t bind_port, uint32_t bind_ip = 0, int b
 UniqueSocket tcp_connect(const std::string& host_ip, uint16_t port, uint32_t timeout_ms = 3000);
 uint16_t get_bound_port(starnet_socket_t fd);
 
+// Wake-on-LAN (Magic Packet: 6x 0xFF + 16x MAC over UDP broadcast)
+std::vector<uint8_t> build_wol_magic_packet(const starnet_mac_t& mac);
+bool send_wake_on_lan(const starnet_mac_t& mac, const std::string& broadcast_ip = "255.255.255.255", uint16_t port = 9);
+
+// Map/Unmap a peer SMB2 or WebDAV share to a Windows drive letter (e.g. "Z:")
+bool map_network_drive(const std::string& unc_or_url, const std::string& drive_letter, std::string* err_out = nullptr);
+bool unmap_network_drive(const std::string& drive_letter);
+
 } // namespace starnet

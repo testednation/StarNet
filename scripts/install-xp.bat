@@ -14,6 +14,12 @@ copy /Y "%~dp0..\starnet_tray.exe" "%INSTALL_DIR%\" >nul
 copy /Y "%~dp0..\starnet_ws2_shim.dll" "%INSTALL_DIR%\" >nul
 if exist "%~dp0..\starnet_wlanapi_proxy.dll" copy /Y "%~dp0..\starnet_wlanapi_proxy.dll" "%INSTALL_DIR%\" >nul
 if exist "%~dp0..\starnet_dnsapi_proxy.dll" copy /Y "%~dp0..\starnet_dnsapi_proxy.dll" "%INSTALL_DIR%\" >nul
+if exist "%~dp0..\starnet_iphlpapi_proxy.dll" copy /Y "%~dp0..\starnet_iphlpapi_proxy.dll" "%INSTALL_DIR%\" >nul
+if exist "%~dp0..\starnet_ws2_32_proxy.dll" copy /Y "%~dp0..\starnet_ws2_32_proxy.dll" "%INSTALL_DIR%\" >nul
+if exist "%~dp0..\starnet_shell_ext.dll" (
+    copy /Y "%~dp0..\starnet_shell_ext.dll" "%INSTALL_DIR%\" >nul
+    regsvr32 /s "%INSTALL_DIR%\starnet_shell_ext.dll"
+)
 
 echo [2/5] Writing default StarNet configuration...
 if not exist "%INSTALL_DIR%\starnet.ini" (
@@ -33,5 +39,6 @@ start "" "%INSTALL_DIR%\starnet_tray.exe"
 
 echo.
 echo StarNet installed and running on Windows XP SP3!
+echo StarNet Network is also registered in My Network Places / Explorer.
 echo Run "%INSTALL_DIR%\starnet.exe" status to inspect live connections.
 pause
