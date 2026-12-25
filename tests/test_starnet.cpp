@@ -15,8 +15,11 @@
 #include "starnet/port_forwarder.hpp"
 #include "starnet/qr_code.hpp"
 #include "starnet/service_host.hpp"
+#include "starnet/dhcp_client.hpp"
 #include "starnet/smb2_server.hpp"
 #include "starnet/socket_util.hpp"
+#include "starnet/wifi_80211_protocol.hpp"
+#include "starnet/wifi_crypto.hpp"
 #include "starnet/windows_net_protocols.hpp"
 
 #include <algorithm>
@@ -1308,6 +1311,266 @@ void test_v150_adblock_multiwan_wol_kvm_explorer_bootguard() {
     fs::remove_all(root, ec);
 }
 
+void test_v15_autonomous_80211_crypto_handshake_vault_and_dhcp_client() {
+    using namespace starnet::wifi;
+
+    // 1. IEEE 802.11i / RFC 6070 PBKDF2-HMAC-SHA1 test vector:
+    //    password="password", ssid="IEEE", 4096 rounds ->
+    //    f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e
+    std::array<uint8_t, 32> pmk{};
+    EXPECT_TRUE(derive_wpa_pmk("password", "IEEE", pmk));
+    static constexpr uint8_t kExpectedPmk[32] = {
+        0xf4,0x2c,0x6f,0xc5,0x2d,0xf0,0xeb,0xef,0x9e,0xbb,0x4b,0x90,0xb3,0x8a,0x5f,0x90,
+        0x2e,0x83,0xfe,0x1b,0x13,0x5a,0x70,0xe2,0x3a,0xed,0x76,0x2e,0x97,0x10,0xa1,0x2e
+    };
+    EXPECT_TRUE(std::memcmp(pmk.data(), kExpectedPmk, 32) == 0);
+
+    // 2. FIPS 197 AES-128 known vector (encrypt + decrypt roundtrip)
+    static constexpr uint8_t kAesKey[16] = {
+        0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f
+    };
+    static constexpr uint8_t kAesPt[16] = {
+        0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
+    };
+    static constexpr uint8_t kAesCtExp[16] = {
+        0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a
+    };
+    uint8_t ct[16]{}, pt_back[16]{};
+    aes128_encrypt_block(kAesKey, kAesPt, ct);
+    EXPECT_TRUE(std::memcmp(ct, kAesCtExp, 16) == 0);
+    aes128_decrypt_block(kAesKey, ct, pt_back);
+    EXPECT_TRUE(std::memcmp(pt_back, kAesPt, 16) == 0);
+
+    // 3. RFC 3394 AES-128 Key Wrap & Key Unwrap official test vector
+    static constexpr uint8_t kWrapExp[24] = {
+        0x1f,0xa6,0x8b,0x0a,0x81,0x12,0xb4,0x47,0xae,0xf3,0x4b,0xd8,
+        0xfb,0x5a,0x7b,0x82,0x9d,0x3e,0x86,0x23,0x71,0xd2,0xcf,0xe5
+    };
+    std::vector<uint8_t> wrapped, unwrapped;
+    EXPECT_TRUE(aes128_key_wrap(kAesKey, kAesPt, 16, wrapped));
+    EXPECT_EQ(wrapped.size(), static_cast<size_t>(24));
+    EXPECT_TRUE(std::memcmp(wrapped.data(), kWrapExp, 24) == 0);
+    EXPECT_TRUE(aes128_key_unwrap(kAesKey, wrapped.data(), wrapped.size(), unwrapped));
+    EXPECT_EQ(unwrapped.size(), static_cast<size_t>(16));
+    EXPECT_TRUE(std::memcmp(unwrapped.data(), kAesPt, 16) == 0);
+
+    // 4. RFC 4493 AES-128-CMAC official test vector (key=2b7e..., empty msg -> bb1d6929e95937287fa37d129b756746)
+    static constexpr uint8_t kCmacKey[16] = {
+        0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c
+    };
+    static constexpr uint8_t kCmacEmptyExp[16] = {
+        0xbb,0x1d,0x69,0x29,0xe9,0x59,0x37,0x28,0x7f,0xa3,0x7d,0x12,0x9b,0x75,0x67,0x46
+    };
+    auto cmac_empty = aes128_cmac(kCmacKey, nullptr, 0);
+    EXPECT_TRUE(std::memcmp(cmac_empty.data(), kCmacEmptyExp, 16) == 0);
+
+    // 5. IEEE 802.11 Beacon IE Parser & RSN IE Builder
+    auto rsn = build_rsn_ie(Dot11Cipher::CCMP128, Dot11Cipher::CCMP128, Dot11Akm::Wpa2Psk);
+    std::vector<uint8_t> beacon_ies;
+    std::string ssid = "StarNet-Direct-Test";
+    beacon_ies.push_back(0); // SSID IE
+    beacon_ies.push_back(static_cast<uint8_t>(ssid.size()));
+    beacon_ies.insert(beacon_ies.end(), ssid.begin(), ssid.end());
+    beacon_ies.push_back(3); beacon_ies.push_back(1); beacon_ies.push_back(6); // DS Channel 6
+    beacon_ies.insert(beacon_ies.end(), rsn.begin(), rsn.end());
+
+    auto parsed = parse_beacon_ies(beacon_ies.data(), beacon_ies.size());
+    EXPECT_EQ(parsed.ssid, ssid);
+    EXPECT_EQ(parsed.ds_channel, static_cast<uint32_t>(6));
+    EXPECT_TRUE(parsed.has_rsn);
+    EXPECT_EQ(parsed.auth_string(), std::string("WPA2-PSK"));
+    EXPECT_EQ(parsed.cipher_string(), std::string("AES"));
+
+    // 6. Full End-to-End AP Simulator <-> WpaSupplicantStateMachine 4-Way Handshake + GTK Unwrap + Group Rekey
+    const uint8_t ap_mac[6]  = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33};
+    const uint8_t sta_mac[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x44, 0x55};
+    const std::string pass = "SuperSecretWiFi2026!";
+
+    uint8_t anonce[32], snonce[32];
+    for (int i = 0; i < 32; ++i) {
+        anonce[i] = static_cast<uint8_t>(0x10 + i);
+        snonce[i] = static_cast<uint8_t>(0x80 + i);
+    }
+
+    WpaSupplicantStateMachine sup;
+    sup.init(ssid, pass, sta_mac, ap_mac, Dot11Akm::Wpa2Psk, Dot11Cipher::CCMP128, Dot11Cipher::CCMP128);
+    sup.set_fixed_snonce_for_test(snonce);
+
+    // Helper: AP constructs an Ethernet EAPOL-Key frame
+    auto make_ap_frame = [&](uint16_t key_info, uint64_t replay, const uint8_t* nonce,
+                             const std::vector<uint8_t>& kdata, const uint8_t* kck_for_mic) {
+        const size_t body = 95 + kdata.size();
+        std::vector<uint8_t> f(14 + 4 + body, 0);
+        std::memcpy(f.data(), sta_mac, 6);
+        std::memcpy(f.data() + 6, ap_mac, 6);
+        f[12] = 0x88; f[13] = 0x8E;
+        uint8_t* ep = f.data() + 14;
+        ep[0] = 0x02; ep[1] = 0x03;
+        ep[2] = static_cast<uint8_t>((body >> 8) & 0xFF);
+        ep[3] = static_cast<uint8_t>(body & 0xFF);
+        uint8_t* kd = ep + 4;
+        kd[0] = 0x02; // RSN
+        kd[1] = static_cast<uint8_t>((key_info >> 8) & 0xFF);
+        kd[2] = static_cast<uint8_t>(key_info & 0xFF);
+        kd[3] = 0; kd[4] = 16; // CCMP 16 bytes
+        for (int i = 7; i >= 0; --i) { kd[5 + i] = static_cast<uint8_t>(replay & 0xFF); replay >>= 8; }
+        if (nonce) std::memcpy(kd + 13, nonce, 32);
+        kd[93] = static_cast<uint8_t>((kdata.size() >> 8) & 0xFF);
+        kd[94] = static_cast<uint8_t>(kdata.size() & 0xFF);
+        if (!kdata.empty()) std::memcpy(kd + 95, kdata.data(), kdata.size());
+        if (kck_for_mic) {
+            auto mic = WpaSupplicantStateMachine::compute_eapol_mic(2, kck_for_mic, ep, 4 + body);
+            std::memcpy(kd + 77, mic.data(), 16);
+        }
+        return f;
+    };
+
+    // AP derives its own matching PMK + PTK
+    std::array<uint8_t, 32> ap_pmk{};
+    EXPECT_TRUE(derive_wpa_pmk(pass, ssid, ap_pmk));
+    auto ap_ptk = derive_wpa_ptk(ap_pmk, ap_mac, sta_mac, anonce, snonce, false, false);
+
+    // Step A: AP sends Msg 1/4 (Ver 2, Pairwise=1, Ack=1 -> 0x008A)
+    auto msg1 = make_ap_frame(0x008Au, 1, anonce, {}, nullptr);
+    auto r1 = sup.process_rx_frame(msg1.data(), msg1.size());
+    EXPECT_TRUE(r1.consumed);
+    EXPECT_TRUE(r1.send_frame);
+    EXPECT_TRUE(sup.state() == HandshakeState::SentMsg2);
+    // Verify Supplicant's Msg 2/4 MIC with AP's KCK!
+    EXPECT_TRUE(r1.tx_frame.size() > 14 + 4 + 95);
+    std::vector<uint8_t> m2_ep(r1.tx_frame.begin() + 14, r1.tx_frame.end());
+    std::array<uint8_t, 16> m2_rx_mic{};
+    std::memcpy(m2_rx_mic.data(), m2_ep.data() + 4 + 77, 16);
+    std::memset(m2_ep.data() + 4 + 77, 0, 16);
+    auto m2_exp_mic = WpaSupplicantStateMachine::compute_eapol_mic(2, ap_ptk.kck.data(), m2_ep.data(), m2_ep.size());
+    EXPECT_TRUE(constant_time_equal(m2_rx_mic.data(), m2_exp_mic.data(), 16));
+
+    // Step B: AP wraps a 16-byte GTK inside GTK KDE + pads to 8-byte multiple + sends Msg 3/4
+    const uint8_t ap_gtk[16] = {
+        0xCA,0xFE,0xBA,0xBE,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC
+    };
+    std::vector<uint8_t> kde = {0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x01 /*key_id=1*/, 0x00};
+    kde.insert(kde.end(), ap_gtk, ap_gtk + 16); // total 24 bytes (already multiple of 8)
+    std::vector<uint8_t> wrapped_gtk;
+    EXPECT_TRUE(aes128_key_wrap(ap_ptk.kek.data(), kde.data(), kde.size(), wrapped_gtk));
+
+    // Msg 3/4 Key Info: Ver 2 | Pairwise(0x0008) | Install(0x0040) | Ack(0x0080) | MIC(0x0100) | Secure(0x0200) | Encrypted(0x1000) = 0x13CA
+    auto msg3 = make_ap_frame(0x13CAu, 2, anonce, wrapped_gtk, ap_ptk.kck.data());
+    auto r3 = sup.process_rx_frame(msg3.data(), msg3.size());
+    EXPECT_TRUE(r3.consumed);
+    EXPECT_TRUE(r3.send_frame);
+    EXPECT_TRUE(r3.ptk_installed);
+    EXPECT_TRUE(r3.gtk_installed);
+    EXPECT_TRUE(r3.handshake_complete);
+    EXPECT_TRUE(sup.state() == HandshakeState::Completed);
+    EXPECT_TRUE(std::memcmp(sup.ptk().tk.data(), ap_ptk.tk.data(), 16) == 0);
+    EXPECT_EQ(sup.gtk().key_id, static_cast<uint8_t>(1));
+    EXPECT_EQ(sup.gtk().key_len, static_cast<size_t>(16));
+    EXPECT_TRUE(std::memcmp(sup.gtk().key.data(), ap_gtk, 16) == 0);
+
+    // Step C: AP rotates Group Key (Group Msg 1/2: Pairwise=0, Ack=1, MIC=1, Secure=1, Encrypted=1 -> 0x1382)
+    const uint8_t new_gtk[16] = {
+        0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xA0,0xB0,0xC0,0xD0,0xE0,0xF0,0x01
+    };
+    std::vector<uint8_t> kde2 = {0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x02 /*key_id=2*/, 0x00};
+    kde2.insert(kde2.end(), new_gtk, new_gtk + 16);
+    std::vector<uint8_t> wrapped_gtk2;
+    EXPECT_TRUE(aes128_key_wrap(ap_ptk.kek.data(), kde2.data(), kde2.size(), wrapped_gtk2));
+    uint8_t zero_nonce[32]{};
+    auto gmsg1 = make_ap_frame(0x1382u, 3, zero_nonce, wrapped_gtk2, ap_ptk.kck.data());
+    auto rg = sup.process_rx_frame(gmsg1.data(), gmsg1.size());
+    EXPECT_TRUE(rg.consumed);
+    EXPECT_TRUE(rg.send_frame);
+    EXPECT_TRUE(rg.gtk_installed);
+    EXPECT_EQ(sup.gtk().key_id, static_cast<uint8_t>(2));
+    EXPECT_TRUE(std::memcmp(sup.gtk().key.data(), new_gtk, 16) == 0);
+
+    // Step D: Wrong passphrase must fail Msg 3/4 MIC verification!
+    WpaSupplicantStateMachine bad_sup;
+    bad_sup.init(ssid, "WrongPassword123", sta_mac, ap_mac, Dot11Akm::Wpa2Psk, Dot11Cipher::CCMP128, Dot11Cipher::CCMP128);
+    bad_sup.set_fixed_snonce_for_test(snonce);
+    bad_sup.process_rx_frame(msg1.data(), msg1.size());
+    auto rbad = bad_sup.process_rx_frame(msg3.data(), msg3.size());
+    EXPECT_TRUE(!rbad.handshake_complete);
+    EXPECT_TRUE(bad_sup.state() == HandshakeState::Failed);
+
+    // 7. Standalone Encrypted Local Wi-Fi Profile Vault
+    fs::path vpath = fs::temp_directory_path() / "starnet_test_vault.dat";
+    std::error_code ec;
+    fs::remove(vpath, ec);
+    {
+        WifiProfileVault vault(vpath.string());
+        VaultWifiProfile vp;
+        vp.ssid = "HomeWiFi-5G";
+        vp.passphrase = "UltraSecretPass99";
+        vp.auth = "WPA2-PSK";
+        vp.cipher = "AES";
+        EXPECT_TRUE(vault.save_profile(vp));
+
+        // Verify raw file on disk does NOT contain plaintext passphrase
+        std::ifstream vf(vpath, std::ios::binary);
+        std::string disk_bytes((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+        EXPECT_TRUE(disk_bytes.find("UltraSecretPass99") == std::string::npos);
+
+        auto loaded = vault.get_profile("HomeWiFi-5G");
+        EXPECT_TRUE(loaded.has_value());
+        EXPECT_EQ(loaded->passphrase, std::string("UltraSecretPass99"));
+        EXPECT_EQ(vault.list_profiles().size(), static_cast<size_t>(1));
+        EXPECT_TRUE(vault.delete_profile("HomeWiFi-5G"));
+        EXPECT_EQ(vault.list_profiles().size(), static_cast<size_t>(0));
+    }
+    fs::remove(vpath, ec);
+
+    // 8. From-Scratch RFC 2131 DHCPv4 Client + L2 Ethernet/IPv4/UDP Framer
+    const uint32_t xid = 0xAABB1122u;
+    auto disc = DhcpClientProtocol::build_discover(sta_mac, xid, "StarNetPC");
+    auto l2_disc = DhcpClientProtocol::wrap_l2_broadcast_frame(sta_mac, disc, 42);
+    EXPECT_TRUE(l2_disc.size() >= 14 + 20 + 8 + 300);
+    EXPECT_EQ(l2_disc[12], static_cast<uint8_t>(0x08));
+    EXPECT_EQ(l2_disc[13], static_cast<uint8_t>(0x00));
+
+    // Synthesize a router's L2 DHCP OFFER frame and verify unwrap + parse
+    std::vector<uint8_t> offer_dhcp(240, 0);
+    offer_dhcp[0] = 2; // BOOTREPLY
+    offer_dhcp[4] = 0xAA; offer_dhcp[5] = 0xBB; offer_dhcp[6] = 0x11; offer_dhcp[7] = 0x22;
+    offer_dhcp[16] = 192; offer_dhcp[17] = 168; offer_dhcp[18] = 50; offer_dhcp[19] = 42; // yiaddr
+    offer_dhcp[236] = 0x63; offer_dhcp[237] = 0x82; offer_dhcp[238] = 0x53; offer_dhcp[239] = 0x63;
+    // Opt 53 = OFFER(2), Opt 1 = 255.255.255.0, Opt 3 = 192.168.50.1, Opt 6 = 1.1.1.1, Opt 54 = 192.168.50.1, End
+    std::vector<uint8_t> opts = {
+        53, 1, 2,
+        1, 4, 255, 255, 255, 0,
+        3, 4, 192, 168, 50, 1,
+        6, 4, 1, 1, 1, 1,
+        54, 4, 192, 168, 50, 1,
+        255
+    };
+    offer_dhcp.insert(offer_dhcp.end(), opts.begin(), opts.end());
+    // Wrap into Ethernet + IPv4 + UDP (67 -> 68)
+    size_t ulen = 8 + offer_dhcp.size();
+    size_t ilen = 20 + ulen;
+    std::vector<uint8_t> l2_offer(14 + ilen, 0);
+    std::memcpy(l2_offer.data(), sta_mac, 6);
+    std::memcpy(l2_offer.data() + 6, ap_mac, 6);
+    l2_offer[12] = 0x08; l2_offer[13] = 0x00;
+    l2_offer[14] = 0x45; l2_offer[14 + 9] = 17;
+    l2_offer[14 + 20 + 0] = 0; l2_offer[14 + 20 + 1] = 67; // src port 67
+    l2_offer[14 + 20 + 2] = 0; l2_offer[14 + 20 + 3] = 68; // dst port 68
+    l2_offer[14 + 20 + 4] = static_cast<uint8_t>((ulen >> 8) & 0xFF);
+    l2_offer[14 + 20 + 5] = static_cast<uint8_t>(ulen & 0xFF);
+    std::memcpy(l2_offer.data() + 14 + 20 + 8, offer_dhcp.data(), offer_dhcp.size());
+
+    std::vector<uint8_t> unwrapped_dhcp;
+    EXPECT_TRUE(DhcpClientProtocol::unwrap_l2_dhcp_reply(l2_offer.data(), l2_offer.size(), sta_mac, unwrapped_dhcp));
+    auto parsed_offer = DhcpClientProtocol::parse_reply(unwrapped_dhcp.data(), unwrapped_dhcp.size(), xid);
+    EXPECT_TRUE(parsed_offer.has_value());
+    EXPECT_TRUE(parsed_offer->valid);
+    EXPECT_EQ(parsed_offer->offered_ip, starnet_ipv4_make(192, 168, 50, 42));
+    EXPECT_EQ(parsed_offer->gateway_ip, starnet_ipv4_make(192, 168, 50, 1));
+    EXPECT_EQ(DhcpClientProtocol::mask_to_prefix_len(parsed_offer->subnet_mask), static_cast<uint8_t>(24));
+    EXPECT_EQ(parsed_offer->dns_servers.size(), static_cast<size_t>(1));
+    EXPECT_EQ(parsed_offer->dns_servers[0], starnet_ipv4_make(1, 1, 1, 1));
+}
+
 } // namespace
 
 int main() {
@@ -1334,6 +1597,7 @@ int main() {
     test_v14_wifi_ipc_wol_and_swap_repair();
     test_mesh_overlay_rfc_crypto_and_tunnel();
     test_v150_adblock_multiwan_wol_kvm_explorer_bootguard();
+    test_v15_autonomous_80211_crypto_handshake_vault_and_dhcp_client();
 
     starnet::SocketRuntime::shutdown();
 

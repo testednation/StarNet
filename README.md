@@ -57,25 +57,27 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 ## Installation
 
 ### Unified Windows Installer (Recommended)
-Download **`StarNet-Setup-1.5.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
+Download **`StarNet-Setup-1.6.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
 - Registers the **Windows Explorer Shell Namespace Extension (`starnet_shell_ext.dll`)** by default so **StarNet Network** appears directly in Explorer's Navigation Pane and Network Neighborhood.
 - Optionally enable **Rename & replace Windows `wlanapi.dll` / `dnsapi.dll` / `iphlpapi.dll` / `ws2_32.dll`** during setup (unchecked by default).
 - Uninstalling StarNet **always** unregisters `starnet_shell_ext.dll` and runs `starnet.exe swap restore --all` first to restore every replaced DLL back to its exact SHA-256-verified original.
 
-On Windows XP SP3, extract **`StarNet-1.5.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly unregister the Shell Extension, reverse all DLL replacements, and uninstall, zero PowerShell required).
+On Windows XP SP3, extract **`StarNet-1.6.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly unregister the Shell Extension, reverse all DLL replacements, and uninstall, zero PowerShell required).
 
 ---
 
 ## CLI Quick Reference (1:1 Windows Networking Parity)
 
 ```text
-starnet wifi [scan]                               # Scan Wi-Fi (bypasses Win11 24H2 Location lockout)
-starnet wifi connect "MyWiFi" "Pass123"           # Connect directly (bypasses broken Win11 Quick Settings)
+starnet wifi [scan]                               # Scan Wi-Fi (Direct NDIS 802.11 — zero WlanSvc/Location block)
+starnet wifi connect "MyWiFi" "Pass123" [--direct]# Connect (pure Direct 802.11 + 802.11i 4-Way Handshake + DHCP)
+starnet wifi mode [auto|direct|wlanapi]           # Switch Wi-Fi engine (direct = ZERO Microsoft WlanSvc/Dhcp!)
+starnet wifi takeover                             # Stop MS WlanSvc and take full Direct 802.11 hardware control
 starnet wifi disconnect                           # Disconnect active Wi-Fi
-starnet wifi profiles --keys                      # List saved Wi-Fi profiles & keys
+starnet wifi profiles --keys                      # List saved Wi-Fi profiles (StarNet encrypted vault + WlanSvc)
 starnet wifi qr                                   # Print scannable Wi-Fi QR code in terminal
-starnet wifi diag                                 # Diagnose Win11 Code 10/43/45, WlanSvc & radio state
-starnet wifi rescue                               # Auto-revive disappeared/crashed Win11 Wi-Fi adapter
+starnet wifi diag                                 # Diagnose Direct 802.11, Win11 Code 10/43/45, WlanSvc & radio
+starnet wifi rescue                               # Auto-revive disappeared/crashed Win11 Wi-Fi adapter & radio
 starnet wifi harden on                            # Permanently disable Win11 Wi-Fi power-off dropouts
 starnet hotspot start StarNetAP MyPass123         # Start Win10/11 WinRT or Win7 HostedNet hotspot
 starnet shell open | install | uninstall          # Open or register Explorer StarNet Network namespace

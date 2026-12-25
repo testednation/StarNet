@@ -106,11 +106,26 @@ struct WifiConnectResult {
     std::string message;
 };
 
+enum class WifiEngineMode : int {
+    Auto = 0,         // Bulletproof: Direct NDIS 802.11 + WlanAPI merge/auto-fallback
+    DirectOnly = 1,   // Pure StarNet Direct NDIS 802.11 + 802.11i Supplicant + StarNet DHCP (Zero MS Services)
+    WlanApiFirst = 2  // Try WlanAPI first, auto-fallback to Direct NDIS 802.11
+};
+
+inline std::string wifi_engine_mode_name(WifiEngineMode m) {
+    switch (m) {
+        case WifiEngineMode::DirectOnly:   return "direct";
+        case WifiEngineMode::WlanApiFirst: return "wlanapi";
+        default:                           return "auto";
+    }
+}
+
 struct WifiAdapterDiag {
     std::string description;
     std::string device_instance_id;
     std::string if_guid;
     bool present_in_wlanapi = false;
+    bool ndis_direct_available = false; // True when StarNet can drive NIC directly via \\.\Ndisuio (Zero WlanSvc)
     uint32_t pnp_problem_code = 0; // 0=OK, 10=FailedStart, 22=Disabled, 43=Stopped, 45=Disconnected
     bool radio_hw_on = true;
     bool radio_sw_on = true;
@@ -227,6 +242,13 @@ public:
     }
     virtual bool harden_wifi_power_management(bool enable) {
         (void)enable;
+        return false;
+    }
+    virtual void set_wifi_engine_mode(WifiEngineMode mode) { (void)mode; }
+    virtual WifiEngineMode wifi_engine_mode() const { return WifiEngineMode::Auto; }
+    virtual bool is_direct_wifi_available() { return false; }
+    virtual bool takeover_wifi_direct(bool stop_wlansvc) {
+        (void)stop_wlansvc;
         return false;
     }
 

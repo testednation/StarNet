@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StarNet VERSION 1.5.0 LANGUAGES C CXX)
+project(StarNet VERSION 1.6.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -70,6 +70,10 @@ set(STARNET_CORE_SOURCES
     src/sharing/kvm_engine.cpp
     src/service/ipc_control.cpp
     src/service/service_host.cpp
+    src/wifi/wifi_crypto.cpp
+    src/wifi/wifi_80211_protocol.cpp
+    src/wifi/dhcp_client.cpp
+    src/wifi/ndis_direct_wifi_win32.cpp
     src/hal/net_hal_common.cpp
 )
 

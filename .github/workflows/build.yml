@@ -71,7 +71,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.5.0" }
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.6.0" }
 
           Copy-Item -Force "Output\StarNet-Setup-*.exe" "release-out\StarNet-Setup-$ver-Unified.exe"
           Copy-Item -Force "dist\linux\StarNet-linux-x86_64.tar.gz" "release-out\StarNet-$ver-linux-x86_64.tar.gz"
@@ -107,25 +107,31 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $notes = @"
-          ## StarNet $tag
+          $notesTemplate = @'
+          ## StarNet __TAG__
 
-          Zero-dependency native C/C++ drop-in replacement for the Windows networking, Internet Connection Sharing (ICS), zero-config discovery, file sharing, peripheral sharing, encrypted mesh, and Windows Explorer Network integration stack across **Windows XP SP3** and **Windows 7–11 (32-bit & 64-bit)**.
+          Zero-dependency native C/C++ drop-in replacement for the Windows networking, Wi-Fi, Internet Connection Sharing (ICS), zero-config discovery, file sharing, peripheral sharing, encrypted mesh, and Windows Explorer Network integration stack across **Windows XP SP3** and **Windows 7–11 (32-bit & 64-bit)**.
 
           ### Included Assets
-          - **\`StarNet-Setup-*-Unified.exe\`** — Unified Inno Setup installer bundling **Windows 7–11 x64**, **Windows 7–11 32-bit**, and **Windows XP SP3** builds (auto-detects OS & architecture, registers Explorer Shell Namespace Extension, optional DLL replacement & guaranteed automatic rollback on uninstall).
-          - **\`StarNet-*-win64-win7-11-portable.zip\`** — Portable 64-bit binaries + drop-in \`wlanapi\` / \`dnsapi\` / \`iphlpapi\` / \`ws2_32\` proxy DLLs + Explorer \`starnet_shell_ext.dll\`.
-          - **\`StarNet-*-win32-win7-11-portable.zip\`** — Portable 32-bit binaries + drop-in proxy DLLs + Explorer \`starnet_shell_ext.dll\`.
-          - **\`StarNet-*-winxp-sp3-portable.zip\`** — Portable 32-bit PE 5.01 binaries + all 4 proxy DLLs + Explorer \`starnet_shell_ext.dll\` for Windows XP SP3 / Server 2003 (verified zero Vista+ imports).
-          - **\`StarNet-*-linux-x86_64.tar.gz\`** — Native Linux x86_64 binaries.
-          - **\`SHA256SUMS.txt\`** — SHA-256 verification checksums.
+          - **`StarNet-Setup-*-Unified.exe`** — Unified Inno Setup installer bundling **Windows 7–11 x64**, **Windows 7–11 32-bit**, and **Windows XP SP3** builds (auto-detects OS & architecture, registers Explorer Shell Namespace Extension, optional DLL replacement & guaranteed automatic rollback on uninstall).
+          - **`StarNet-*-win64-win7-11-portable.zip`** — Portable 64-bit binaries + drop-in `wlanapi` / `dnsapi` / `iphlpapi` / `ws2_32` proxy DLLs + Explorer `starnet_shell_ext.dll`.
+          - **`StarNet-*-win32-win7-11-portable.zip`** — Portable 32-bit binaries + drop-in proxy DLLs + Explorer `starnet_shell_ext.dll`.
+          - **`StarNet-*-winxp-sp3-portable.zip`** — Portable 32-bit PE 5.01 binaries + all 4 proxy DLLs + Explorer `starnet_shell_ext.dll` for Windows XP SP3 / Server 2003 (verified zero Vista+ imports).
+          - **`StarNet-*-linux-x86_64.tar.gz`** — Native Linux x86_64 binaries.
+          - **`SHA256SUMS.txt`** — SHA-256 verification checksums.
 
-          ### Highlights
-          - **Windows Explorer Shell Namespace Extension & Network Pane Integration (\`starnet_shell_ext.dll\`)**: Native zero-ATL COM Shell Folder (\`IShellFolder2\`, \`IPersistFolder2\`, \`IEnumIDList\`, \`IContextMenu\`, \`IExtractIconW\`) pinned directly into Explorer's Navigation Pane, Network Neighborhood / My Network Places, and This PC — plus real UPnP/SSDP Device XML (\`/__starnet/upnp-device.xml\`), WS-Transfer Metadata (\`/__starnet/wsd-meta\`), unsolicited WS-Discovery \`Hello\` / SSDP \`NOTIFY ssdp:alive\` peer mirroring, and automatic \`NetHood\` Network Shortcuts so StarNet peers appear natively inside Windows Explorer's Network Pane.
-          - **Expanded Drop-In DLL Stack, Per-App Binding & Boot-Safe Rollback**: New \`starnet_iphlpapi_proxy.dll\` and \`starnet_ws2_32_proxy.dll\` (per-app NIC binding, LAN-only sandbox, transparent SOCKS5 proxy via \`starnet swap app-bind\`), boot-safe auto-rollback watchdog, Windows Update drift detection (\`swap verify --repair\`), and a dedicated **System DLLs** tab inside \`starnet_tray.exe\`.
-          - **Encrypted UDP Mesh Overlay, DNS Ad-Blocker, Multi-WAN Failover & Software KVM**: Zero-dependency RFC 7748 **X25519** + RFC 8439 **ChaCha20-Poly1305** encrypted UDP mesh (\`UDP 47895\`), native DNS Ad/Tracker Blocker + query log (\`starnet adblock\`), Multi-WAN automatic failover, 1-click Windows network drive mounting (\`starnet mount\`), clipboard history (\`/__starnet/clipboard/history\`), and native Software KVM (\`TCP 47894\`).
-          - **Unbreakable Wi-Fi & Dedicated Taskbar Wi-Fi Signal Flyout**: Dedicated live Wi-Fi signal-arc taskbar icon (with Win11 fault badge), Win11-style inline expandable Wi-Fi connect flyout, Win11 24H2 Location Privacy bypass, SetupAPI/CfgMgr32 **Wi-Fi Rescue** & \`PnPCapabilities\` hardening, WinRT Mobile Hotspot, 64-bit counters, multi-GB streaming transfers, Pairing PIN, and Per-Monitor DPI v2 UI.
-          "@
+          ### Highlights (v1.6.0 — Bulletproof Zero-MS-Service Autonomous 802.11 Wi-Fi Stack & Flyout)
+          - **From-Scratch Direct 802.11 Wi-Fi Driver & IEEE 802.11i Supplicant (Zero `WlanSvc` / `Location` / `Quick Settings` / `Dhcp` Dependency)**:
+            - Drives Wi-Fi hardware directly via `\\.\Ndisuio` using Native 802.11 (`OID_DOT11_*`, WDI-translated on Wi-Fi 6/6E/7) + NDIS 5.1 (`OID_802_11_*` on WinXP SP3).
+            - Pure zero-dependency C++20 cryptography (**SHA-1, SHA-256, MD5, HMAC, PBKDF2-HMAC-SHA1, AES-128, RFC 4493 AES-CMAC, RFC 3394 AES Key Wrap/Unwrap, IEEE 802.11i PRF-384/512 & KDF-SHA256**), Beacon/Probe IE parser & RSN builder, full **EAPOL-Key (`0x888E`) 4-Way Handshake + background Group Key (GTK) Rekey Responder**, hardware PTK/GTK key installation, and **AES-128-CTR + HMAC-SHA256 encrypted local Profile Vault**.
+            - Built-in from-scratch **RFC 2131 DHCPv4 Client** over raw L2 Ethernet/IPv4/UDP frames—acquires IPv4, gateway, and DNS even when Microsoft's `Dhcp` Client service is stopped.
+            - Upgraded drop-in `wlanapi_proxy.c` transparently serves third-party apps from StarNet's Direct 802.11 engine even when `WlanSvc` is stopped or disabled.
+          - **Bulletproof Taskbar Wi-Fi Flyout (Zero Explorer Dependency)**:
+            - Self-healing taskbar tray icons (auto-recovers on `TaskbarCreated` or silent Explorer icon drops), global **`Ctrl+Alt+W`** hotkey to summon the Wi-Fi Connect Flyout from anywhere even if `explorer.exe` is crashed/frozen, and a draggable always-on-top **Floating Wi-Fi Pill** (`--pill`, auto-enabled if `Shell_TrayWnd` is absent).
+            - Interactive **`802.11 Direct` / `Auto 802.11` / `WlanAPI`** engine switcher right inside the Wi-Fi flyout header, 1-click **Take Over Wi-Fi (Stop MS WlanSvc)**, and `--direct` / elevated relaunch support.
+          - **Full StarNet Stack Included**: Windows Explorer Shell Namespace Extension (`starnet_shell_ext.dll`), `iphlpapi`/`ws2_32` per-app binding proxies & boot-safe rollback, X25519 + ChaCha20-Poly1305 encrypted UDP mesh, DNS Ad-Blocker, Multi-WAN failover, Software KVM, Win11 PnP Rescue, WinRT Mobile Hotspot, 64-bit counters, multi-GB streaming transfers, and native GDI Wi-Fi QR codes.
+          '@
+          $notes = $notesTemplate.Replace('__TAG__', $tag)
           $notes | Set-Content -Encoding UTF8 release-notes.md
           $files = @(Get-ChildItem release-out\* | ForEach-Object { $_.FullName })
           gh release view $tag *> $null

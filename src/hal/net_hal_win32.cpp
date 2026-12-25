@@ -1,5 +1,6 @@
 #include "starnet/net_hal.hpp"
 #include "starnet/log.hpp"
+#include "starnet/ndis_direct_wifi.hpp"
 #include "starnet/socket_util.hpp"
 
 #include <winsock2.h>
@@ -1617,12 +1618,55 @@ public:
     }
 
     // ========================================================================
-    // Unbreakable Wi-Fi Suite (Native wlanapi + SetupAPI/CfgMgr32 + SCM + Reg)
+    // Bulletproof Unbreakable Wi-Fi Suite:
+    //   1. StarNet Direct 802.11 (\\.\Ndisuio OID_DOT11_* + 802.11i 4-Way
+    //      Handshake + Built-in RFC 2131 DHCPv4 + Encrypted Profile Vault)
+    //      — ZERO Microsoft WlanSvc / Location / Quick Settings / Dhcp deps!
+    //   2. Native wlanapi.dll fallback/merge when WlanSvc is healthy.
+    //   3. SetupAPI / CfgMgr32 PnP Code 10/22/43/45 Rescue & Power Hardening.
     // ========================================================================
 
+    void set_wifi_engine_mode(WifiEngineMode mode) override {
+        wifi_mode_.store(static_cast<int>(mode));
+    }
+
+    WifiEngineMode wifi_engine_mode() const override {
+        return static_cast<WifiEngineMode>(wifi_mode_.load());
+    }
+
+    bool is_direct_wifi_available() override {
+        return direct_wifi_.is_available();
+    }
+
+    bool takeover_wifi_direct(bool stop_wlansvc) override {
+        wifi_mode_.store(static_cast<int>(WifiEngineMode::DirectOnly));
+        if (stop_wlansvc) {
+            SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+            if (scm) {
+                SC_HANDLE svc = OpenServiceW(scm, L"WlanSvc", SERVICE_STOP | SERVICE_QUERY_STATUS);
+                if (svc) {
+                    SERVICE_STATUS ss{};
+                    ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+                    for (int i = 0; i < 15; ++i) {
+                        Sleep(150);
+                        if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_STOPPED) break;
+                    }
+                    CloseServiceHandle(svc);
+                }
+                CloseServiceHandle(scm);
+            }
+        }
+        direct_wifi_.force_radio_on_all();
+        return direct_wifi_.is_available();
+    }
+
     bool trigger_wifi_scan() override {
+        WifiEngineMode mode = wifi_engine_mode();
+        bool ok = direct_wifi_.trigger_scan();
+        if (mode == WifiEngineMode::DirectOnly) return ok;
+
         HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
-        if (!wlan) return false;
+        if (!wlan) return ok;
 
         typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
         typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
@@ -1642,7 +1686,6 @@ public:
             return p != nullptr;
         };
 
-        bool ok = false;
         if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
             bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanScan", fn_scan) &&
             bind_fn("WlanFreeMemory", fn_free)) {
@@ -1667,131 +1710,148 @@ public:
     }
 
     std::vector<WifiNetwork> scan_wifi() override {
-        std::vector<WifiNetwork> out;
-        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
-        if (!wlan) return out;
+        WifiEngineMode mode = wifi_engine_mode();
+        std::unordered_map<std::string, WifiNetwork> dedup;
 
-        typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
-        typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
-        typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
-        typedef DWORD (WINAPI *WlanGetAvailFn)(HANDLE, const GUID*, DWORD, PVOID, StarWlanAvailableNetworkList**);
-        typedef DWORD (WINAPI *WlanGetBssFn)(HANDLE, const GUID*, const StarDot11Ssid*, DWORD, BOOL, PVOID, StarWlanBssList**);
-        typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+        // 1. Direct NDIS 802.11 hardware scan (Zero WlanSvc / Zero Win11 24H2 Location Privacy lockout!)
+        auto direct_nets = direct_wifi_.scan_networks(false);
+        for (auto& dn : direct_nets) {
+            dedup[dn.ssid] = std::move(dn);
+        }
 
-        WlanOpenHandleFn fn_open = nullptr;
-        WlanCloseHandleFn fn_close = nullptr;
-        WlanEnumInterfacesFn fn_enum = nullptr;
-        WlanGetAvailFn fn_avail = nullptr;
-        WlanGetBssFn fn_bss = nullptr;
-        WlanFreeMemoryFn fn_free = nullptr;
+        // 2. Merge with wlanapi.dll unless in strict DirectOnly (Zero MS Services) mode
+        if (mode != WifiEngineMode::DirectOnly) {
+            HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+            if (wlan) {
+                typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+                typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+                typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+                typedef DWORD (WINAPI *WlanGetAvailFn)(HANDLE, const GUID*, DWORD, PVOID, StarWlanAvailableNetworkList**);
+                typedef DWORD (WINAPI *WlanGetBssFn)(HANDLE, const GUID*, const StarDot11Ssid*, DWORD, BOOL, PVOID, StarWlanBssList**);
+                typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
 
-        auto bind_fn = [&](const char* name, auto& fn) {
-            FARPROC p = GetProcAddress(wlan, name);
-            if (p) std::memcpy(&fn, &p, sizeof(fn));
-            return p != nullptr;
-        };
+                WlanOpenHandleFn fn_open = nullptr;
+                WlanCloseHandleFn fn_close = nullptr;
+                WlanEnumInterfacesFn fn_enum = nullptr;
+                WlanGetAvailFn fn_avail = nullptr;
+                WlanGetBssFn fn_bss = nullptr;
+                WlanFreeMemoryFn fn_free = nullptr;
 
-        if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
-            bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanGetAvailableNetworkList", fn_avail) &&
-            bind_fn("WlanFreeMemory", fn_free)) {
-            bind_fn("WlanGetNetworkBssList", fn_bss);
-            DWORD neg_ver = 0;
-            HANDLE hclient = nullptr;
-            if (fn_open(2, nullptr, &neg_ver, &hclient) == ERROR_SUCCESS ||
-                fn_open(1, nullptr, &neg_ver, &hclient) == ERROR_SUCCESS) {
-                StarWlanInterfaceInfoList* if_list = nullptr;
-                if (fn_enum(hclient, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
-                    std::unordered_map<std::string, WifiNetwork> dedup;
-                    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
-                        const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
+                auto bind_fn = [&](const char* name, auto& fn) {
+                    FARPROC p = GetProcAddress(wlan, name);
+                    if (p) std::memcpy(&fn, &p, sizeof(fn));
+                    return p != nullptr;
+                };
 
-                        // Pull BSS list for band (2.4/5/6 GHz), channel, and BSSID
-                        struct BssExtra { std::string band; uint32_t channel = 0; std::string bssid; ULONG qual = 0; };
-                        std::unordered_map<std::string, BssExtra> bss_map;
-                        if (fn_bss) {
-                            StarWlanBssList* bss_list = nullptr;
-                            if (fn_bss(hclient, &guid, nullptr, 3 /*any*/, FALSE, nullptr, &bss_list) == ERROR_SUCCESS && bss_list) {
-                                for (DWORD b = 0; b < bss_list->dwNumberOfItems; ++b) {
-                                    const auto& e = bss_list->wlanBssEntries[b];
-                                    if (e.dot11Ssid.uSSIDLength == 0) continue;
-                                    std::string s(reinterpret_cast<const char*>(e.dot11Ssid.ucSSID),
-                                                  std::min<ULONG>(e.dot11Ssid.uSSIDLength, 32));
-                                    auto it = bss_map.find(s);
-                                    if (it == bss_map.end() || e.uLinkQuality > it->second.qual) {
-                                        BssExtra ex;
-                                        freq_khz_to_band_channel(e.ulChCenterFrequency, ex.band, ex.channel);
-                                        char mbuf[24];
-                                        std::snprintf(mbuf, sizeof(mbuf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                                                      e.dot11Bssid[0], e.dot11Bssid[1], e.dot11Bssid[2],
-                                                      e.dot11Bssid[3], e.dot11Bssid[4], e.dot11Bssid[5]);
-                                        ex.bssid = mbuf;
-                                        ex.qual = e.uLinkQuality;
-                                        bss_map[s] = std::move(ex);
+                if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+                    bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanGetAvailableNetworkList", fn_avail) &&
+                    bind_fn("WlanFreeMemory", fn_free)) {
+                    bind_fn("WlanGetNetworkBssList", fn_bss);
+                    DWORD neg_ver = 0;
+                    HANDLE hclient = nullptr;
+                    if (fn_open(2, nullptr, &neg_ver, &hclient) == ERROR_SUCCESS ||
+                        fn_open(1, nullptr, &neg_ver, &hclient) == ERROR_SUCCESS) {
+                        StarWlanInterfaceInfoList* if_list = nullptr;
+                        if (fn_enum(hclient, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                            for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                                const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
+
+                                struct BssExtra { std::string band; uint32_t channel = 0; std::string bssid; ULONG qual = 0; };
+                                std::unordered_map<std::string, BssExtra> bss_map;
+                                if (fn_bss) {
+                                    StarWlanBssList* bss_list = nullptr;
+                                    if (fn_bss(hclient, &guid, nullptr, 3 /*any*/, FALSE, nullptr, &bss_list) == ERROR_SUCCESS && bss_list) {
+                                        for (DWORD b = 0; b < bss_list->dwNumberOfItems; ++b) {
+                                            const auto& e = bss_list->wlanBssEntries[b];
+                                            if (e.dot11Ssid.uSSIDLength == 0) continue;
+                                            std::string s(reinterpret_cast<const char*>(e.dot11Ssid.ucSSID),
+                                                          std::min<ULONG>(e.dot11Ssid.uSSIDLength, 32));
+                                            auto it = bss_map.find(s);
+                                            if (it == bss_map.end() || e.uLinkQuality > it->second.qual) {
+                                                BssExtra ex;
+                                                freq_khz_to_band_channel(e.ulChCenterFrequency, ex.band, ex.channel);
+                                                char mbuf[24];
+                                                std::snprintf(mbuf, sizeof(mbuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                                                              e.dot11Bssid[0], e.dot11Bssid[1], e.dot11Bssid[2],
+                                                              e.dot11Bssid[3], e.dot11Bssid[4], e.dot11Bssid[5]);
+                                                ex.bssid = mbuf;
+                                                ex.qual = e.uLinkQuality;
+                                                bss_map[s] = std::move(ex);
+                                            }
+                                        }
+                                        fn_free(bss_list);
                                     }
                                 }
-                                fn_free(bss_list);
+
+                                StarWlanAvailableNetworkList* net_list = nullptr;
+                                if (fn_avail(hclient, &guid, 0x3u, nullptr, &net_list) == ERROR_SUCCESS && net_list) {
+                                    for (DWORD j = 0; j < net_list->dwNumberOfItems; ++j) {
+                                        const auto& n = net_list->Network[j];
+                                        if (n.dot11Ssid.uSSIDLength == 0) continue;
+                                        WifiNetwork w;
+                                        w.ssid.assign(reinterpret_cast<const char*>(n.dot11Ssid.ucSSID),
+                                                      std::min<ULONG>(n.dot11Ssid.uSSIDLength, 32));
+                                        w.signal_quality = n.wlanSignalQuality;
+                                        w.secured = (n.bSecurityEnabled != FALSE);
+                                        w.connected = (n.dwFlags & 0x1u) != 0;
+                                        w.has_profile = (n.dwFlags & 0x2u) != 0 || n.strProfileName[0] != L'\0';
+                                        w.profile_name = wide_to_utf8(n.strProfileName);
+                                        w.auth = dot11_auth_name(n.dot11DefaultAuthAlgorithm);
+                                        w.cipher = dot11_cipher_name(n.dot11DefaultCipherAlgorithm);
+                                        w.connectable = (n.bNetworkConnectable != FALSE);
+                                        auto bit = bss_map.find(w.ssid);
+                                        if (bit != bss_map.end()) {
+                                            w.band = bit->second.band;
+                                            w.channel = bit->second.channel;
+                                            w.bssid = bit->second.bssid;
+                                        }
+
+                                        auto dit = dedup.find(w.ssid);
+                                        if (dit == dedup.end()) {
+                                            dedup[w.ssid] = std::move(w);
+                                        } else {
+                                            if (w.connected) dit->second.connected = true;
+                                            if (w.has_profile) {
+                                                dit->second.has_profile = true;
+                                                if (!w.profile_name.empty()) dit->second.profile_name = w.profile_name;
+                                            }
+                                            if (w.signal_quality > dit->second.signal_quality) {
+                                                dit->second.signal_quality = w.signal_quality;
+                                                if (!w.band.empty()) dit->second.band = w.band;
+                                                if (w.channel) dit->second.channel = w.channel;
+                                                if (!w.bssid.empty()) dit->second.bssid = w.bssid;
+                                            }
+                                        }
+                                    }
+                                    fn_free(net_list);
+                                }
                             }
+                            fn_free(if_list);
                         }
-
-                        StarWlanAvailableNetworkList* net_list = nullptr;
-                        if (fn_avail(hclient, &guid, 0x3u /*include all adhoc + hidden profiles*/, nullptr, &net_list) == ERROR_SUCCESS &&
-                            net_list) {
-                            for (DWORD j = 0; j < net_list->dwNumberOfItems; ++j) {
-                                const auto& n = net_list->Network[j];
-                                if (n.dot11Ssid.uSSIDLength == 0) continue;
-                                WifiNetwork w;
-                                w.ssid.assign(reinterpret_cast<const char*>(n.dot11Ssid.ucSSID),
-                                              std::min<ULONG>(n.dot11Ssid.uSSIDLength, 32));
-                                w.signal_quality = n.wlanSignalQuality;
-                                w.secured = (n.bSecurityEnabled != FALSE);
-                                w.connected = (n.dwFlags & 0x1u) != 0;
-                                w.has_profile = (n.dwFlags & 0x2u) != 0 || n.strProfileName[0] != L'\0';
-                                w.profile_name = wide_to_utf8(n.strProfileName);
-                                w.auth = dot11_auth_name(n.dot11DefaultAuthAlgorithm);
-                                w.cipher = dot11_cipher_name(n.dot11DefaultCipherAlgorithm);
-                                w.connectable = (n.bNetworkConnectable != FALSE);
-                                auto bit = bss_map.find(w.ssid);
-                                if (bit != bss_map.end()) {
-                                    w.band = bit->second.band;
-                                    w.channel = bit->second.channel;
-                                    w.bssid = bit->second.bssid;
-                                }
-
-                                auto dit = dedup.find(w.ssid);
-                                if (dit == dedup.end()) {
-                                    dedup[w.ssid] = std::move(w);
-                                } else {
-                                    if (w.connected) dit->second.connected = true;
-                                    if (w.has_profile) {
-                                        dit->second.has_profile = true;
-                                        if (!w.profile_name.empty()) dit->second.profile_name = w.profile_name;
-                                    }
-                                    if (w.signal_quality > dit->second.signal_quality) {
-                                        dit->second.signal_quality = w.signal_quality;
-                                        if (!w.band.empty()) dit->second.band = w.band;
-                                        if (w.channel) dit->second.channel = w.channel;
-                                        if (!w.bssid.empty()) dit->second.bssid = w.bssid;
-                                    }
-                                }
-                            }
-                            fn_free(net_list);
-                        }
+                        fn_close(hclient, nullptr);
                     }
-                    fn_free(if_list);
-
-                    out.reserve(dedup.size());
-                    for (auto& [k, v] : dedup) out.push_back(std::move(v));
-                    std::sort(out.begin(), out.end(), [](const WifiNetwork& a, const WifiNetwork& b) {
-                        if (a.connected != b.connected) return a.connected > b.connected;
-                        if (a.signal_quality != b.signal_quality) return a.signal_quality > b.signal_quality;
-                        return a.ssid < b.ssid;
-                    });
                 }
-                fn_close(hclient, nullptr);
+                FreeLibrary(wlan);
             }
         }
 
-        FreeLibrary(wlan);
+        // Tag any networks saved in StarNet's own encrypted Profile Vault
+        for (const auto& vp : direct_wifi_.vault().list_profiles()) {
+            auto it = dedup.find(vp.ssid);
+            if (it != dedup.end()) {
+                it->second.has_profile = true;
+                if (it->second.profile_name.empty()) it->second.profile_name = vp.ssid;
+            }
+        }
+
+        std::vector<WifiNetwork> out;
+        out.reserve(dedup.size());
+        for (auto& [k, v] : dedup) out.push_back(std::move(v));
+        std::sort(out.begin(), out.end(), [](const WifiNetwork& a, const WifiNetwork& b) {
+            if (a.connected != b.connected) return a.connected > b.connected;
+            if (a.signal_quality != b.signal_quality) return a.signal_quality > b.signal_quality;
+            return a.ssid < b.ssid;
+        });
         return out;
     }
 
@@ -1805,10 +1865,23 @@ public:
             return res;
         }
 
+        WifiEngineMode mode = wifi_engine_mode();
+
+        // 1. DirectOnly mode (Zero Microsoft Services!) — pure NDIS 802.11 + 802.11i + StarNet DHCP
+        if (mode == WifiEngineMode::DirectOnly) {
+            return direct_wifi_.connect(ssid, passphrase, auth_hint, hidden, this);
+        }
+
+        // 2. Auto mode: if Microsoft WlanSvc is stopped/disabled/missing, immediately use Direct 802.11!
+        if (mode == WifiEngineMode::Auto && !is_windows_service_running(L"WlanSvc")) {
+            auto dres = direct_wifi_.connect(ssid, passphrase, auth_hint, hidden, this);
+            if (dres.ok) return dres;
+        }
+
+        // 3. Try native wlanapi.dll when WlanSvc is available, with automatic fallback to Direct 802.11 on ANY failure!
         HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
         if (!wlan) {
-            res.message = "wlanapi.dll is not available on this system";
-            return res;
+            return direct_wifi_.connect(ssid, passphrase, auth_hint, hidden, this);
         }
 
         typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
@@ -1833,12 +1906,21 @@ public:
             return p != nullptr;
         };
 
+        auto fallback_direct = [&](const std::string& wlan_err) -> WifiConnectResult {
+            auto dres = direct_wifi_.connect(ssid, passphrase, auth_hint, hidden, this);
+            if (dres.ok) return dres;
+            WifiConnectResult combined;
+            combined.ok = false;
+            combined.error_code = res.error_code ? res.error_code : dres.error_code;
+            combined.message = wlan_err + " | Direct 802.11 fallback: " + dres.message;
+            return combined;
+        };
+
         if (!bind_fn("WlanOpenHandle", fn_open) || !bind_fn("WlanCloseHandle", fn_close) ||
             !bind_fn("WlanEnumInterfaces", fn_enum) || !bind_fn("WlanSetProfile", fn_set_prof) ||
             !bind_fn("WlanConnect", fn_connect) || !bind_fn("WlanFreeMemory", fn_free)) {
             FreeLibrary(wlan);
-            res.message = "Native WLAN API exports unavailable";
-            return res;
+            return fallback_direct("Native WLAN API exports unavailable");
         }
         bind_fn("WlanGetProfileList", fn_prof_list);
 
@@ -1847,16 +1929,9 @@ public:
         DWORD rc = fn_open(2, nullptr, &neg, &hc);
         if (rc != ERROR_SUCCESS) rc = fn_open(1, nullptr, &neg, &hc);
         if (rc != ERROR_SUCCESS) {
-            // Auto-attempt starting WlanSvc if it died (Win11 disappearing Wi-Fi!)
-            if (rc == ERROR_SERVICE_NOT_ACTIVE && ensure_windows_service_running(L"WlanSvc", false, false)) {
-                rc = fn_open(2, nullptr, &neg, &hc);
-            }
-        }
-        if (rc != ERROR_SUCCESS) {
             FreeLibrary(wlan);
             res.error_code = rc;
-            res.message = "WlanOpenHandle failed (err=" + std::to_string(rc) + ") — run 'starnet wifi rescue'";
-            return res;
+            return fallback_direct("WlanOpenHandle failed (err=" + std::to_string(rc) + ")");
         }
 
         StarWlanInterfaceInfoList* if_list = nullptr;
@@ -1866,16 +1941,23 @@ public:
             fn_close(hc, nullptr);
             FreeLibrary(wlan);
             res.error_code = rc;
-            res.message = "No active Wi-Fi adapter found in WlanSvc — run 'starnet wifi rescue' to revive Win11 adapter";
-            return res;
+            return fallback_direct("No Wi-Fi adapter in WlanSvc");
         }
 
         const GUID& guid = if_list->InterfaceInfo[0].InterfaceGuid;
         std::wstring wprofile = utf8_to_wide(ssid);
 
-        // Check if saved profile already exists when caller omitted passphrase
+        std::string eff_pass = passphrase;
+        std::string eff_auth = auth_hint;
+        if (eff_pass.empty()) {
+            if (auto vp = direct_wifi_.vault().get_profile(ssid)) {
+                eff_pass = vp->passphrase;
+                if (eff_auth.empty()) eff_auth = vp->auth;
+            }
+        }
+
         bool has_saved = false;
-        if (passphrase.empty() && fn_prof_list) {
+        if (eff_pass.empty() && fn_prof_list) {
             StarWlanProfileInfoList* plist = nullptr;
             if (fn_prof_list(hc, &guid, nullptr, &plist) == ERROR_SUCCESS && plist) {
                 for (DWORD i = 0; i < plist->dwNumberOfItems; ++i) {
@@ -1889,10 +1971,8 @@ public:
             }
         }
 
-        // Write/overwrite profile XML if passphrase given, hidden, or no saved profile yet
-        if (!has_saved || !passphrase.empty() || hidden) {
-            std::string eff_auth = auth_hint;
-            if (eff_auth.empty() && !passphrase.empty()) {
+        if (!has_saved || !eff_pass.empty() || hidden) {
+            if (eff_auth.empty() && !eff_pass.empty()) {
                 for (const auto& wn : scan_wifi()) {
                     if (wn.ssid == ssid) {
                         eff_auth = wn.auth;
@@ -1900,13 +1980,12 @@ public:
                     }
                 }
             }
-            std::string xml = build_wlan_profile_xml(ssid, passphrase, eff_auth, hidden);
+            std::string xml = build_wlan_profile_xml(ssid, eff_pass, eff_auth, hidden);
             std::wstring wxml = utf8_to_wide(xml);
             DWORD reason = 0;
-            rc = fn_set_prof(hc, &guid, 0 /*all-user profile*/, wxml.c_str(), nullptr, TRUE, nullptr, &reason);
+            rc = fn_set_prof(hc, &guid, 0, wxml.c_str(), nullptr, TRUE, nullptr, &reason);
             if (rc != ERROR_SUCCESS && eff_auth.find("WPA3") != std::string::npos) {
-                // Retry with WPA2-PSK transition mode if adapter rejects WPA3-SAE XML
-                xml = build_wlan_profile_xml(ssid, passphrase, "WPA2-PSK", hidden);
+                xml = build_wlan_profile_xml(ssid, eff_pass, "WPA2-PSK", hidden);
                 wxml = utf8_to_wide(xml);
                 rc = fn_set_prof(hc, &guid, 0, wxml.c_str(), nullptr, TRUE, nullptr, &reason);
             }
@@ -1915,8 +1994,7 @@ public:
                 fn_close(hc, nullptr);
                 FreeLibrary(wlan);
                 res.error_code = rc;
-                res.message = "WlanSetProfile failed (err=" + std::to_string(rc) + ", reason=" + std::to_string(reason) + ")";
-                return res;
+                return fallback_direct("WlanSetProfile failed (err=" + std::to_string(rc) + ")");
             }
         }
 
@@ -1925,29 +2003,47 @@ public:
         std::memcpy(dssid.ucSSID, ssid.data(), dssid.uSSIDLength);
 
         StarWlanConnectionParams cp{};
-        cp.wlanConnectionMode = 0; // wlan_connection_mode_profile
+        cp.wlanConnectionMode = 0;
         cp.strProfile = wprofile.c_str();
         cp.pDot11Ssid = &dssid;
         cp.pDesiredBssidList = nullptr;
-        cp.dot11BssType = 1; // dot11_BSS_type_infrastructure
-        cp.dwFlags = hidden ? 0x1u /*WLAN_CONNECTION_HIDDEN_NETWORK*/ : 0u;
+        cp.dot11BssType = 1;
+        cp.dwFlags = hidden ? 0x1u : 0u;
 
         rc = fn_connect(hc, &guid, &cp, nullptr);
         fn_free(if_list);
         fn_close(hc, nullptr);
         FreeLibrary(wlan);
 
-        res.error_code = rc;
-        res.ok = (rc == ERROR_SUCCESS);
-        res.message = res.ok
-            ? ("Connecting to '" + ssid + "' via StarNet Native WLAN (bypassing Win11 Quick Settings)")
-            : ("WlanConnect failed for '" + ssid + "' (err=" + std::to_string(rc) + ")");
+        if (rc != ERROR_SUCCESS) {
+            res.error_code = rc;
+            return fallback_direct("WlanConnect failed (err=" + std::to_string(rc) + ")");
+        }
+
+        // Mirror credentials into StarNet's independent Profile Vault so Direct 802.11 works if WlanSvc dies later
+        if (!eff_pass.empty() || eff_auth == "OPEN") {
+            wifi::VaultWifiProfile vp;
+            vp.ssid = ssid;
+            vp.passphrase = eff_pass;
+            vp.auth = eff_auth.empty() ? (eff_pass.empty() ? "OPEN" : "WPA2-PSK") : eff_auth;
+            vp.cipher = eff_pass.empty() ? "NONE" : "AES";
+            vp.hidden = hidden;
+            vp.auto_connect = true;
+            direct_wifi_.vault().save_profile(vp);
+        }
+
+        res.error_code = ERROR_SUCCESS;
+        res.ok = true;
+        res.message = "Connecting to '" + ssid + "' via StarNet Native WLAN (bypassing Win11 Quick Settings)";
         return res;
     }
 
     bool disconnect_wifi(const std::string& iface_guid) override {
+        bool ok = direct_wifi_.disconnect(iface_guid);
+        if (wifi_engine_mode() == WifiEngineMode::DirectOnly) return ok;
+
         HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
-        if (!wlan) return false;
+        if (!wlan) return ok;
         typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
         typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
         typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
@@ -1965,7 +2061,6 @@ public:
             return p != nullptr;
         };
 
-        bool ok = false;
         if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
             bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanDisconnect", fn_disc) &&
             bind_fn("WlanFreeMemory", fn_free)) {
@@ -1992,78 +2087,101 @@ public:
     }
 
     std::vector<WifiProfileInfo> list_wifi_profiles(bool include_keys) override {
-        std::vector<WifiProfileInfo> out;
-        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
-        if (!wlan) return out;
-        typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
-        typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
-        typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
-        typedef DWORD (WINAPI *WlanGetProfileListFn)(HANDLE, const GUID*, PVOID, StarWlanProfileInfoList**);
-        typedef DWORD (WINAPI *WlanGetProfileFn)(HANDLE, const GUID*, LPCWSTR, PVOID, LPWSTR*, PDWORD, PDWORD);
-        typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+        std::unordered_map<std::string, WifiProfileInfo> dedup;
 
-        WlanOpenHandleFn fn_open = nullptr;
-        WlanCloseHandleFn fn_close = nullptr;
-        WlanEnumInterfacesFn fn_enum = nullptr;
-        WlanGetProfileListFn fn_plist = nullptr;
-        WlanGetProfileFn fn_getp = nullptr;
-        WlanFreeMemoryFn fn_free = nullptr;
-        auto bind_fn = [&](const char* name, auto& fn) {
-            FARPROC p = GetProcAddress(wlan, name);
-            if (p) std::memcpy(&fn, &p, sizeof(fn));
-            return p != nullptr;
-        };
+        // 1. Always load StarNet's own encrypted Profile Vault (works with zero WlanSvc!)
+        for (const auto& vp : direct_wifi_.vault().list_profiles()) {
+            WifiProfileInfo pi;
+            pi.name = vp.ssid;
+            pi.ssid = vp.ssid;
+            pi.auth = vp.auth;
+            pi.auto_connect = vp.auto_connect;
+            if (include_keys) pi.key = vp.passphrase;
+            dedup[pi.ssid] = std::move(pi);
+        }
 
-        if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
-            bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanGetProfileList", fn_plist) &&
-            bind_fn("WlanGetProfile", fn_getp) && bind_fn("WlanFreeMemory", fn_free)) {
-            DWORD neg = 0;
-            HANDLE hc = nullptr;
-            if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
-                fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
-                StarWlanInterfaceInfoList* if_list = nullptr;
-                if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
-                    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
-                        const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
-                        StarWlanProfileInfoList* plist = nullptr;
-                        if (fn_plist(hc, &guid, nullptr, &plist) == ERROR_SUCCESS && plist) {
-                            for (DWORD j = 0; j < plist->dwNumberOfItems; ++j) {
-                                WifiProfileInfo pi;
-                                pi.name = wide_to_utf8(plist->ProfileInfo[j].strProfileName);
-                                pi.ssid = pi.name;
-                                DWORD flags = include_keys ? 4u /*WLAN_PROFILE_GET_PLAINTEXT_KEY*/ : 0u;
-                                DWORD access = 0;
-                                LPWSTR xml_w = nullptr;
-                                if (fn_getp(hc, &guid, plist->ProfileInfo[j].strProfileName, nullptr,
-                                            &xml_w, &flags, &access) == ERROR_SUCCESS && xml_w) {
-                                    std::string xml = wide_to_utf8(xml_w);
-                                    fn_free(xml_w);
-                                    std::string auth = extract_xml_tag(xml, "authentication");
-                                    std::string mode = extract_xml_tag(xml, "connectionMode");
-                                    if (!auth.empty()) pi.auth = auth;
-                                    if (!mode.empty()) pi.auto_connect = (mode == "auto");
-                                    if (include_keys) {
-                                        pi.key = extract_xml_tag(xml, "keyMaterial");
+        // 2. Merge WlanSvc profiles unless strict DirectOnly
+        if (wifi_engine_mode() != WifiEngineMode::DirectOnly) {
+            HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+            if (wlan) {
+                typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+                typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+                typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+                typedef DWORD (WINAPI *WlanGetProfileListFn)(HANDLE, const GUID*, PVOID, StarWlanProfileInfoList**);
+                typedef DWORD (WINAPI *WlanGetProfileFn)(HANDLE, const GUID*, LPCWSTR, PVOID, LPWSTR*, PDWORD, PDWORD);
+                typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+                WlanOpenHandleFn fn_open = nullptr;
+                WlanCloseHandleFn fn_close = nullptr;
+                WlanEnumInterfacesFn fn_enum = nullptr;
+                WlanGetProfileListFn fn_plist = nullptr;
+                WlanGetProfileFn fn_getp = nullptr;
+                WlanFreeMemoryFn fn_free = nullptr;
+                auto bind_fn = [&](const char* name, auto& fn) {
+                    FARPROC p = GetProcAddress(wlan, name);
+                    if (p) std::memcpy(&fn, &p, sizeof(fn));
+                    return p != nullptr;
+                };
+
+                if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+                    bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanGetProfileList", fn_plist) &&
+                    bind_fn("WlanGetProfile", fn_getp) && bind_fn("WlanFreeMemory", fn_free)) {
+                    DWORD neg = 0;
+                    HANDLE hc = nullptr;
+                    if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
+                        fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
+                        StarWlanInterfaceInfoList* if_list = nullptr;
+                        if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                            for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                                const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
+                                StarWlanProfileInfoList* plist = nullptr;
+                                if (fn_plist(hc, &guid, nullptr, &plist) == ERROR_SUCCESS && plist) {
+                                    for (DWORD j = 0; j < plist->dwNumberOfItems; ++j) {
+                                        WifiProfileInfo pi;
+                                        pi.name = wide_to_utf8(plist->ProfileInfo[j].strProfileName);
+                                        pi.ssid = pi.name;
+                                        DWORD flags = include_keys ? 4u : 0u;
+                                        DWORD access = 0;
+                                        LPWSTR xml_w = nullptr;
+                                        if (fn_getp(hc, &guid, plist->ProfileInfo[j].strProfileName, nullptr,
+                                                    &xml_w, &flags, &access) == ERROR_SUCCESS && xml_w) {
+                                            std::string xml = wide_to_utf8(xml_w);
+                                            fn_free(xml_w);
+                                            std::string auth = extract_xml_tag(xml, "authentication");
+                                            std::string mode = extract_xml_tag(xml, "connectionMode");
+                                            if (!auth.empty()) pi.auth = auth;
+                                            if (!mode.empty()) pi.auto_connect = (mode == "auto");
+                                            if (include_keys) pi.key = extract_xml_tag(xml, "keyMaterial");
+                                        }
+                                        if (dedup.find(pi.ssid) == dedup.end() || (!pi.key.empty() && dedup[pi.ssid].key.empty())) {
+                                            dedup[pi.ssid] = std::move(pi);
+                                        }
                                     }
+                                    fn_free(plist);
                                 }
-                                out.push_back(std::move(pi));
                             }
-                            fn_free(plist);
+                            fn_free(if_list);
                         }
+                        fn_close(hc, nullptr);
                     }
-                    fn_free(if_list);
                 }
-                fn_close(hc, nullptr);
+                FreeLibrary(wlan);
             }
         }
-        FreeLibrary(wlan);
+
+        std::vector<WifiProfileInfo> out;
+        out.reserve(dedup.size());
+        for (auto& [k, v] : dedup) out.push_back(std::move(v));
         return out;
     }
 
     bool forget_wifi_profile(const std::string& profile_name) override {
         if (profile_name.empty()) return false;
+        bool ok = direct_wifi_.vault().delete_profile(profile_name);
+        if (wifi_engine_mode() == WifiEngineMode::DirectOnly) return ok;
+
         HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
-        if (!wlan) return false;
+        if (!wlan) return ok;
         typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
         typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
         typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
@@ -2081,7 +2199,6 @@ public:
             return p != nullptr;
         };
 
-        bool ok = false;
         if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
             bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanDeleteProfile", fn_del) &&
             bind_fn("WlanFreeMemory", fn_free)) {
@@ -2110,8 +2227,11 @@ public:
         std::vector<WifiAdapterDiag> out;
         bool svc_running = is_windows_service_running(L"WlanSvc");
         bool hardened = check_wifi_pnp_power_hardened();
+        auto ndis_adapters = direct_wifi_.list_wifi_adapters();
+        bool ndis_ready = !ndis_adapters.empty() || direct_wifi_.is_available();
+        WifiEngineMode mode = wifi_engine_mode();
 
-        // 1. Query wlanapi.dll for active interfaces, radio state, and 24H2 Access Denied status
+        // 1. Query wlanapi.dll unless strict DirectOnly
         struct WlanActiveInfo {
             std::string desc;
             std::string guid;
@@ -2122,71 +2242,73 @@ public:
         std::vector<WlanActiveInfo> active_wlans;
         bool global_loc_denied = false;
 
-        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
-        if (wlan) {
-            typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
-            typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
-            typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
-            typedef DWORD (WINAPI *WlanQueryIfFn)(HANDLE, const GUID*, DWORD, PVOID, PDWORD, PVOID*, PDWORD);
-            typedef DWORD (WINAPI *WlanGetAvailFn)(HANDLE, const GUID*, DWORD, PVOID, StarWlanAvailableNetworkList**);
-            typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+        if (mode != WifiEngineMode::DirectOnly) {
+            HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+            if (wlan) {
+                typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+                typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+                typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+                typedef DWORD (WINAPI *WlanQueryIfFn)(HANDLE, const GUID*, DWORD, PVOID, PDWORD, PVOID*, PDWORD);
+                typedef DWORD (WINAPI *WlanGetAvailFn)(HANDLE, const GUID*, DWORD, PVOID, StarWlanAvailableNetworkList**);
+                typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
 
-            WlanOpenHandleFn fn_open = nullptr;
-            WlanCloseHandleFn fn_close = nullptr;
-            WlanEnumInterfacesFn fn_enum = nullptr;
-            WlanQueryIfFn fn_qif = nullptr;
-            WlanGetAvailFn fn_avail = nullptr;
-            WlanFreeMemoryFn fn_free = nullptr;
-            auto bind_fn = [&](const char* name, auto& fn) {
-                FARPROC p = GetProcAddress(wlan, name);
-                if (p) std::memcpy(&fn, &p, sizeof(fn));
-                return p != nullptr;
-            };
-            if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
-                bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanFreeMemory", fn_free)) {
-                bind_fn("WlanQueryInterface", fn_qif);
-                bind_fn("WlanGetAvailableNetworkList", fn_avail);
-                DWORD neg = 0;
-                HANDLE hc = nullptr;
-                if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
-                    fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
-                    StarWlanInterfaceInfoList* if_list = nullptr;
-                    if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
-                        for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
-                            WlanActiveInfo ai;
-                            ai.desc = wide_to_utf8(if_list->InterfaceInfo[i].strInterfaceDescription);
-                            ai.guid = guid_to_string(if_list->InterfaceInfo[i].InterfaceGuid);
-                            if (fn_qif) {
-                                DWORD dsz = 0;
-                                PVOID rdata = nullptr;
-                                if (fn_qif(hc, &if_list->InterfaceInfo[i].InterfaceGuid,
-                                           7 /*wlan_intf_opcode_radio_state*/, nullptr, &dsz, &rdata, nullptr) == ERROR_SUCCESS &&
-                                    rdata) {
-                                    auto* rs = reinterpret_cast<StarWlanRadioState*>(rdata);
-                                    for (DWORD p = 0; p < rs->dwNumberOfPhys && p < 64; ++p) {
-                                        if (rs->PhyRadioState[p].dot11HardwareRadioState == 2) ai.hw_on = false;
-                                        if (rs->PhyRadioState[p].dot11SoftwareRadioState == 2) ai.sw_on = false;
+                WlanOpenHandleFn fn_open = nullptr;
+                WlanCloseHandleFn fn_close = nullptr;
+                WlanEnumInterfacesFn fn_enum = nullptr;
+                WlanQueryIfFn fn_qif = nullptr;
+                WlanGetAvailFn fn_avail = nullptr;
+                WlanFreeMemoryFn fn_free = nullptr;
+                auto bind_fn = [&](const char* name, auto& fn) {
+                    FARPROC p = GetProcAddress(wlan, name);
+                    if (p) std::memcpy(&fn, &p, sizeof(fn));
+                    return p != nullptr;
+                };
+                if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+                    bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanFreeMemory", fn_free)) {
+                    bind_fn("WlanQueryInterface", fn_qif);
+                    bind_fn("WlanGetAvailableNetworkList", fn_avail);
+                    DWORD neg = 0;
+                    HANDLE hc = nullptr;
+                    if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
+                        fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
+                        StarWlanInterfaceInfoList* if_list = nullptr;
+                        if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                            for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                                WlanActiveInfo ai;
+                                ai.desc = wide_to_utf8(if_list->InterfaceInfo[i].strInterfaceDescription);
+                                ai.guid = guid_to_string(if_list->InterfaceInfo[i].InterfaceGuid);
+                                if (fn_qif) {
+                                    DWORD dsz = 0;
+                                    PVOID rdata = nullptr;
+                                    if (fn_qif(hc, &if_list->InterfaceInfo[i].InterfaceGuid,
+                                               7 /*wlan_intf_opcode_radio_state*/, nullptr, &dsz, &rdata, nullptr) == ERROR_SUCCESS &&
+                                        rdata) {
+                                        auto* rs = reinterpret_cast<StarWlanRadioState*>(rdata);
+                                        for (DWORD p = 0; p < rs->dwNumberOfPhys && p < 64; ++p) {
+                                            if (rs->PhyRadioState[p].dot11HardwareRadioState == 2) ai.hw_on = false;
+                                            if (rs->PhyRadioState[p].dot11SoftwareRadioState == 2) ai.sw_on = false;
+                                        }
+                                        fn_free(rdata);
                                     }
-                                    fn_free(rdata);
                                 }
-                            }
-                            if (fn_avail) {
-                                StarWlanAvailableNetworkList* nl = nullptr;
-                                DWORD arc = fn_avail(hc, &if_list->InterfaceInfo[i].InterfaceGuid, 0, nullptr, &nl);
-                                if (arc == ERROR_ACCESS_DENIED) {
-                                    ai.loc_denied = true;
-                                    global_loc_denied = true;
+                                if (fn_avail) {
+                                    StarWlanAvailableNetworkList* nl = nullptr;
+                                    DWORD arc = fn_avail(hc, &if_list->InterfaceInfo[i].InterfaceGuid, 0, nullptr, &nl);
+                                    if (arc == ERROR_ACCESS_DENIED) {
+                                        ai.loc_denied = true;
+                                        global_loc_denied = true;
+                                    }
+                                    if (nl) fn_free(nl);
                                 }
-                                if (nl) fn_free(nl);
+                                active_wlans.push_back(std::move(ai));
                             }
-                            active_wlans.push_back(std::move(ai));
+                            fn_free(if_list);
                         }
-                        fn_free(if_list);
+                        fn_close(hc, nullptr);
                     }
-                    fn_close(hc, nullptr);
                 }
+                FreeLibrary(wlan);
             }
-            FreeLibrary(wlan);
         }
 
         // 2. Enumerate ALL Wi-Fi PnP devices (including Code 10 / 22 / 43 / 45 vanished adapters!)
@@ -2208,6 +2330,7 @@ public:
                 WifiAdapterDiag d;
                 d.description = desc;
                 d.wlansvc_running = svc_running;
+                d.ndis_direct_available = ndis_ready;
                 d.pnp_power_hardened = hardened;
                 d.location_access_denied = global_loc_denied;
 
@@ -2221,14 +2344,21 @@ public:
                     ULONG st = 0, prob = 0;
                     DWORD crc = cm.get_status(&st, &prob, did.DevInst, 0);
                     if (crc == 0) {
-                        if (st & 0x00000400u /*DN_HAS_PROBLEM*/) {
-                            d.pnp_problem_code = prob;
-                        }
+                        if (st & 0x00000400u) d.pnp_problem_code = prob;
                     } else {
-                        d.pnp_problem_code = 45; // Phantom / disconnected
+                        d.pnp_problem_code = 45;
                     }
                 }
 
+                for (const auto& na : ndis_adapters) {
+                    if (contains_ci(na.description, desc) || contains_ci(desc, na.description)) {
+                        d.if_guid = na.guid;
+                        d.radio_hw_on = na.hw_radio_on;
+                        d.radio_sw_on = na.sw_radio_on;
+                        d.ndis_direct_available = true;
+                        break;
+                    }
+                }
                 for (const auto& aw : active_wlans) {
                     if (contains_ci(aw.desc, desc) || contains_ci(desc, aw.desc)) {
                         d.present_in_wlanapi = true;
@@ -2240,9 +2370,7 @@ public:
                     }
                 }
 
-                if (!svc_running) {
-                    d.diagnosis = "WlanSvc (WLAN AutoConfig) is stopped — click Revive Wi-Fi";
-                } else if (d.pnp_problem_code == 10 || d.pnp_problem_code == 43) {
+                if (d.pnp_problem_code == 10 || d.pnp_problem_code == 43) {
                     d.diagnosis = "Win11 driver crash (Code " + std::to_string(d.pnp_problem_code) + ") — click Revive Wi-Fi";
                 } else if (d.pnp_problem_code == 22) {
                     d.diagnosis = "Wi-Fi adapter is disabled in Device Manager (Code 22) — click Revive Wi-Fi";
@@ -2250,14 +2378,18 @@ public:
                     d.diagnosis = "Wi-Fi adapter vanished from bus (Code 45 / S0ix bug) — click Revive Wi-Fi";
                 } else if (d.pnp_problem_code != 0) {
                     d.diagnosis = "PnP problem Code " + std::to_string(d.pnp_problem_code) + " — click Revive Wi-Fi";
-                } else if (!d.present_in_wlanapi) {
-                    d.diagnosis = "Adapter present in Device Manager but invisible to WlanSvc — click Revive Wi-Fi";
                 } else if (!d.radio_hw_on) {
                     d.diagnosis = "Hardware Wi-Fi kill switch / Airplane mode is OFF";
                 } else if (!d.radio_sw_on) {
                     d.diagnosis = "Software Wi-Fi radio is stuck OFF — click Revive Wi-Fi";
-                } else if (d.location_access_denied) {
-                    d.diagnosis = "Win11 24H2+ Location Privacy blocked unelevated scan (start StarNetService to bypass)";
+                } else if (d.ndis_direct_available && (mode == WifiEngineMode::DirectOnly || !svc_running || !d.present_in_wlanapi)) {
+                    d.diagnosis = "Healthy";
+                } else if (!svc_running) {
+                    d.diagnosis = "WlanSvc stopped — elevate or click Revive to engage Direct 802.11";
+                } else if (!d.present_in_wlanapi) {
+                    d.diagnosis = "Adapter invisible to WlanSvc — click Revive Wi-Fi";
+                } else if (d.location_access_denied && !d.ndis_direct_available) {
+                    d.diagnosis = "Win11 24H2+ Location Privacy blocked unelevated scan — run Elevated for Direct 802.11";
                 } else {
                     d.diagnosis = "Healthy";
                 }
@@ -2266,7 +2398,27 @@ public:
             SetupDiDestroyDeviceInfoList(hdev);
         }
 
-        // If wlanapi found an interface we didn't match by description heuristic, still report it
+        // Include Direct NDIS Wi-Fi adapters not matched by SetupAPI heuristic
+        for (const auto& na : ndis_adapters) {
+            bool matched = false;
+            for (const auto& d : out) {
+                if (!d.if_guid.empty() && d.if_guid == na.guid) { matched = true; break; }
+            }
+            if (!matched) {
+                WifiAdapterDiag d;
+                d.description = na.description.empty() ? ("NDIS 802.11 Adapter " + na.guid) : na.description;
+                d.if_guid = na.guid;
+                d.ndis_direct_available = true;
+                d.wlansvc_running = svc_running;
+                d.radio_hw_on = na.hw_radio_on;
+                d.radio_sw_on = na.sw_radio_on;
+                d.pnp_power_hardened = hardened;
+                d.diagnosis = (!na.hw_radio_on) ? "Hardware Wi-Fi kill switch is OFF"
+                            : (!na.sw_radio_on ? "Software Wi-Fi radio is OFF — click Revive Wi-Fi" : "Healthy");
+                out.push_back(std::move(d));
+            }
+        }
+
         for (const auto& aw : active_wlans) {
             bool matched = false;
             for (const auto& d : out) {
@@ -2277,13 +2429,14 @@ public:
                 d.description = aw.desc;
                 d.if_guid = aw.guid;
                 d.present_in_wlanapi = true;
+                d.ndis_direct_available = ndis_ready;
                 d.wlansvc_running = svc_running;
                 d.radio_hw_on = aw.hw_on;
                 d.radio_sw_on = aw.sw_on;
                 d.pnp_power_hardened = hardened;
                 d.location_access_denied = aw.loc_denied;
                 d.diagnosis = (!aw.sw_on) ? "Software Wi-Fi radio stuck OFF"
-                            : (aw.loc_denied ? "Win11 24H2+ Location Privacy lockout (bypass via StarNetService)" : "Healthy");
+                            : ((aw.loc_denied && !ndis_ready) ? "Win11 24H2+ Location Privacy lockout (run Elevated for Direct 802.11)" : "Healthy");
                 out.push_back(std::move(d));
             }
         }
@@ -2292,21 +2445,26 @@ public:
 
     WifiRescueReport rescue_wifi(bool deep_pnp_reset) override {
         WifiRescueReport rep;
-        log_info("WiFiRescue", "Starting Unbreakable Wi-Fi rescue sequence (deep=" +
-                 std::string(deep_pnp_reset ? "yes" : "no") + ")");
+        WifiEngineMode mode = wifi_engine_mode();
+        log_info("WiFiRescue", "Starting Bulletproof Wi-Fi rescue sequence (deep=" +
+                 std::string(deep_pnp_reset ? "yes" : "no") + ", mode=" + wifi_engine_mode_name(mode) + ")");
 
-        // Step 1: Ensure dependent & core WLAN services are running + auto-restart on failure
+        // Step 1: Ensure kernel Ndisuio bridge is up; only touch WlanSvc if not in strict DirectOnly mode
         ensure_windows_service_running(L"Ndisuio", false, false);
-        ensure_windows_service_running(L"NativeWifiP", false, false);
-        ensure_windows_service_running(L"Wcmsvc", false, false);
-        ensure_windows_service_running(L"netprofm", false, false);
-        bool was_running = is_windows_service_running(L"WlanSvc");
-        bool wlan_up = ensure_windows_service_running(L"WlanSvc", deep_pnp_reset || !was_running, true);
-        if (wlan_up) {
-            rep.wlansvc_restarted = true;
-            rep.steps.push_back("WlanSvc (WLAN AutoConfig) verified running with crash auto-restart");
+        if (mode != WifiEngineMode::DirectOnly) {
+            ensure_windows_service_running(L"NativeWifiP", false, false);
+            ensure_windows_service_running(L"Wcmsvc", false, false);
+            ensure_windows_service_running(L"netprofm", false, false);
+            bool was_running = is_windows_service_running(L"WlanSvc");
+            bool wlan_up = ensure_windows_service_running(L"WlanSvc", deep_pnp_reset || !was_running, true);
+            if (wlan_up) {
+                rep.wlansvc_restarted = true;
+                rep.steps.push_back("WlanSvc (WLAN AutoConfig) verified running with crash auto-restart");
+            } else {
+                rep.steps.push_back("WlanSvc unavailable — continuing with StarNet Direct 802.11 kernel driver engine");
+            }
         } else {
-            rep.steps.push_back("Could not restart WlanSvc (requires Administrator / LocalSystem)");
+            rep.steps.push_back("Direct 802.11 mode: bypassed Microsoft WlanSvc completely");
         }
 
         // Step 2: Check PnP Wi-Fi devices and revive disabled / Code 10 / Code 43 / vanished adapters
@@ -2359,83 +2517,90 @@ public:
         }
 
         if (rep.pnp_reset_performed || rep.reenumerated) {
-            Sleep(1200); // Allow NDIS + WlanSvc to bind the revived adapter
+            Sleep(1200);
         }
 
-        // Step 3: Force software radio ON for every PHY across every WLAN interface
-        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
-        if (wlan) {
-            typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
-            typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
-            typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
-            typedef DWORD (WINAPI *WlanQueryIfFn)(HANDLE, const GUID*, DWORD, PVOID, PDWORD, PVOID*, PDWORD);
-            typedef DWORD (WINAPI *WlanSetIfFn)(HANDLE, const GUID*, DWORD, DWORD, const void*, PVOID);
-            typedef DWORD (WINAPI *WlanScanFn)(HANDLE, const GUID*, const void*, const void*, PVOID);
-            typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+        // Step 3: Force software radio ON directly via kernel OID_DOT11_NIC_POWER_STATE (Zero WlanSvc!)
+        if (direct_wifi_.force_radio_on_all()) {
+            rep.radio_enabled = true;
+            rep.steps.push_back("Forced Wi-Fi radio ON directly via kernel OID_DOT11_NIC_POWER_STATE");
+        }
+        auto ndis_ads = direct_wifi_.list_wifi_adapters();
+        rep.adapters_found = static_cast<int>(ndis_ads.size());
+        direct_wifi_.trigger_scan();
 
-            WlanOpenHandleFn fn_open = nullptr;
-            WlanCloseHandleFn fn_close = nullptr;
-            WlanEnumInterfacesFn fn_enum = nullptr;
-            WlanQueryIfFn fn_qif = nullptr;
-            WlanSetIfFn fn_sif = nullptr;
-            WlanScanFn fn_scan = nullptr;
-            WlanFreeMemoryFn fn_free = nullptr;
-            auto bind_fn = [&](const char* name, auto& fn) {
-                FARPROC p = GetProcAddress(wlan, name);
-                if (p) std::memcpy(&fn, &p, sizeof(fn));
-                return p != nullptr;
-            };
-            if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
-                bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanFreeMemory", fn_free)) {
-                bind_fn("WlanQueryInterface", fn_qif);
-                bind_fn("WlanSetInterface", fn_sif);
-                bind_fn("WlanScan", fn_scan);
-                DWORD neg = 0;
-                HANDLE hc = nullptr;
-                if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
-                    fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
-                    StarWlanInterfaceInfoList* if_list = nullptr;
-                    if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
-                        rep.adapters_found = static_cast<int>(if_list->dwNumberOfItems);
-                        for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
-                            const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
-                            if (fn_qif && fn_sif) {
-                                DWORD dsz = 0;
-                                PVOID rdata = nullptr;
-                                if (fn_qif(hc, &guid, 7, nullptr, &dsz, &rdata, nullptr) == ERROR_SUCCESS && rdata) {
-                                    auto* rs = reinterpret_cast<StarWlanRadioState*>(rdata);
-                                    for (DWORD p = 0; p < rs->dwNumberOfPhys && p < 64; ++p) {
-                                        if (rs->PhyRadioState[p].dot11SoftwareRadioState != 1) {
-                                            StarWlanPhyRadioState on_st{};
-                                            on_st.dwPhyIndex = rs->PhyRadioState[p].dwPhyIndex;
-                                            on_st.dot11SoftwareRadioState = 1; // dot11_radio_state_on
-                                            on_st.dot11HardwareRadioState = rs->PhyRadioState[p].dot11HardwareRadioState;
-                                            if (fn_sif(hc, &guid, 7, sizeof(on_st), &on_st, nullptr) == ERROR_SUCCESS) {
-                                                rep.radio_enabled = true;
+        // Step 4: Also wake radio via wlanapi unless strict DirectOnly
+        if (mode != WifiEngineMode::DirectOnly) {
+            HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+            if (wlan) {
+                typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+                typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+                typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+                typedef DWORD (WINAPI *WlanQueryIfFn)(HANDLE, const GUID*, DWORD, PVOID, PDWORD, PVOID*, PDWORD);
+                typedef DWORD (WINAPI *WlanSetIfFn)(HANDLE, const GUID*, DWORD, DWORD, const void*, PVOID);
+                typedef DWORD (WINAPI *WlanScanFn)(HANDLE, const GUID*, const void*, const void*, PVOID);
+                typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+                WlanOpenHandleFn fn_open = nullptr;
+                WlanCloseHandleFn fn_close = nullptr;
+                WlanEnumInterfacesFn fn_enum = nullptr;
+                WlanQueryIfFn fn_qif = nullptr;
+                WlanSetIfFn fn_sif = nullptr;
+                WlanScanFn fn_scan = nullptr;
+                WlanFreeMemoryFn fn_free = nullptr;
+                auto bind_fn = [&](const char* name, auto& fn) {
+                    FARPROC p = GetProcAddress(wlan, name);
+                    if (p) std::memcpy(&fn, &p, sizeof(fn));
+                    return p != nullptr;
+                };
+                if (bind_fn("WlanOpenHandle", fn_open) && bind_fn("WlanCloseHandle", fn_close) &&
+                    bind_fn("WlanEnumInterfaces", fn_enum) && bind_fn("WlanFreeMemory", fn_free)) {
+                    bind_fn("WlanQueryInterface", fn_qif);
+                    bind_fn("WlanSetInterface", fn_sif);
+                    bind_fn("WlanScan", fn_scan);
+                    DWORD neg = 0;
+                    HANDLE hc = nullptr;
+                    if (fn_open(2, nullptr, &neg, &hc) == ERROR_SUCCESS ||
+                        fn_open(1, nullptr, &neg, &hc) == ERROR_SUCCESS) {
+                        StarWlanInterfaceInfoList* if_list = nullptr;
+                        if (fn_enum(hc, nullptr, &if_list) == ERROR_SUCCESS && if_list) {
+                            rep.adapters_found = std::max(rep.adapters_found, static_cast<int>(if_list->dwNumberOfItems));
+                            for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                                const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
+                                if (fn_qif && fn_sif) {
+                                    DWORD dsz = 0;
+                                    PVOID rdata = nullptr;
+                                    if (fn_qif(hc, &guid, 7, nullptr, &dsz, &rdata, nullptr) == ERROR_SUCCESS && rdata) {
+                                        auto* rs = reinterpret_cast<StarWlanRadioState*>(rdata);
+                                        for (DWORD p = 0; p < rs->dwNumberOfPhys && p < 64; ++p) {
+                                            if (rs->PhyRadioState[p].dot11SoftwareRadioState != 1) {
+                                                StarWlanPhyRadioState on_st{};
+                                                on_st.dwPhyIndex = rs->PhyRadioState[p].dwPhyIndex;
+                                                on_st.dot11SoftwareRadioState = 1;
+                                                on_st.dot11HardwareRadioState = rs->PhyRadioState[p].dot11HardwareRadioState;
+                                                if (fn_sif(hc, &guid, 7, sizeof(on_st), &on_st, nullptr) == ERROR_SUCCESS) {
+                                                    rep.radio_enabled = true;
+                                                }
                                             }
                                         }
+                                        fn_free(rdata);
                                     }
-                                    fn_free(rdata);
                                 }
+                                if (fn_scan) fn_scan(hc, &guid, nullptr, nullptr, nullptr);
                             }
-                            if (fn_scan) {
-                                fn_scan(hc, &guid, nullptr, nullptr, nullptr);
-                            }
+                            fn_free(if_list);
                         }
-                        fn_free(if_list);
+                        fn_close(hc, nullptr);
                     }
-                    fn_close(hc, nullptr);
                 }
+                FreeLibrary(wlan);
             }
-            FreeLibrary(wlan);
         }
 
-        if (rep.radio_enabled) {
-            rep.steps.push_back("Forced software Wi-Fi radio ON via WlanSetInterface");
-        }
         rep.ok = (rep.adapters_found > 0);
         if (rep.ok) {
-            rep.summary = "Wi-Fi revived (" + std::to_string(rep.adapters_found) + " active adapter(s) ready)";
+            rep.summary = "Wi-Fi revived (" + std::to_string(rep.adapters_found) + " active adapter(s) ready" +
+                          (!ndis_ads.empty() ? ", Direct 802.11 READY" : "") + ")";
         } else {
             rep.summary = "Rescue completed but 0 WLAN adapters reported (check hardware switch or run as Administrator)";
         }
@@ -2771,6 +2936,8 @@ public:
     }
 
 private:
+    wifi::NdisDirectWifiEngine direct_wifi_;
+    std::atomic<int> wifi_mode_{static_cast<int>(WifiEngineMode::Auto)};
     std::wstring last_wan_name_;
     std::wstring last_lan_name_;
 

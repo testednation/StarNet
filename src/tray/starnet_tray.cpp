@@ -65,11 +65,16 @@ constexpr UINT ID_TRAY_NET_RESET    = 1018;
 constexpr UINT ID_TRAY_RECONCILE    = 1019;
 constexpr UINT ID_TRAY_TOGGLE_PIN   = 1020;
 constexpr UINT ID_TRAY_EXIT         = 1021;
+constexpr UINT ID_TRAY_WIFI_DIRECT  = 1030;
+constexpr UINT ID_TRAY_WIFI_TAKEOVER= 1031;
+constexpr UINT ID_TRAY_TOGGLE_PILL  = 1032;
+constexpr UINT ID_TRAY_ELEVATE      = 1033;
 
 constexpr UINT IDC_INLINE_SSID      = 2001;
 constexpr UINT IDC_INLINE_PASS      = 2002;
 
 constexpr UINT_PTR TIMER_POLL_STATE = 1;
+constexpr int HOTKEY_WIFI_FLYOUT    = 0x5746; // Ctrl+Alt+W
 
 // Base 96-DPI design metrics (scaled dynamically via S(px) for Per-Monitor DPI!)
 constexpr int BASE_FLYOUT_W = 420;
@@ -135,6 +140,7 @@ struct WifiRowLayout {
 
 struct AppState {
     HWND hwnd = nullptr;
+    HWND pill_hwnd = nullptr; // Zero-Explorer always-reachable floating Wi-Fi pill
     HWND edit_ssid = nullptr;
     HWND edit_pass = nullptr;
     WNDPROC orig_edit_ssid_proc = nullptr;
@@ -144,6 +150,10 @@ struct AppState {
     UINT wm_taskbar_created = 0;
     UINT wm_open_wifi_flyout = 0;
     int dpi = 96;
+    bool pill_visible = false;
+    bool pill_dragging = false;
+    POINT pill_drag_offset{};
+    POINT pill_down_screen{};
 
     HICON icon_online = nullptr;
     HICON icon_standby = nullptr;
@@ -186,6 +196,8 @@ struct AppState {
     std::vector<starnet::NetworkInterface> interfaces;
     std::vector<starnet::WifiNetwork> wifi_networks;
     std::string wifi_diag_alert;
+    std::string wifi_engine_mode = "auto"; // "auto", "direct", "wlanapi"
+    bool ndis_direct_ready = false;
     bool wifi_hardened = false;
     bool wifi_scanning = false;
     int wifi_scroll = 0;
@@ -206,7 +218,7 @@ struct AppState {
     int selected_index = 0;
     int hover_index = -1;
     int hover_wifi_index = -1;
-    std::string status_text = "Click any Wi-Fi network above to connect";
+    std::string status_text = "Click any Wi-Fi network above (or Ctrl+Alt+W anytime)";
     int progress_pct = 0;
     bool transferring = false;
     std::atomic<bool> polling{false};
@@ -219,6 +231,7 @@ struct AppState {
     RECT tab_rects[5]{};
     RECT btn_clipboard{};
     RECT btn_auto_clip{};
+    RECT btn_wifi_mode{};
     RECT btn_wifi_scan{};
     RECT btn_wifi_hidden{};
     RECT btn_wifi_rescue{};
@@ -561,7 +574,7 @@ void add_or_update_tray_icons(DWORD action) {
         }
     }
 
-    // 1. Main StarNet Taskbar Icon (uID = 1)
+    // 1. Main StarNet Taskbar Icon (uID = 1) — self-healing if Explorer restarted or dropped it
     NOTIFYICONDATAW nid{};
     nid.cbSize = NOTIFYICONDATAW_V2_SIZE;
     nid.hWnd = g_app.hwnd;
@@ -570,7 +583,9 @@ void add_or_update_tray_icons(DWORD action) {
     nid.uCallbackMessage = WM_STARNET_TRAY;
     nid.hIcon = online ? g_app.icon_online : g_app.icon_standby;
     copy_wstr(nid.szTip, 128, main_tip);
-    Shell_NotifyIconW(action, &nid);
+    if (!Shell_NotifyIconW(action, &nid) && action == NIM_MODIFY) {
+        Shell_NotifyIconW(NIM_ADD, &nid);
+    }
 
     // 2. Dedicated Wi-Fi Signal Taskbar Icon (uID = 2) — always available even when Win11 hides Wi-Fi!
     int icon_key = (wifi_fault ? 100 : 0) + (wifi_conn ? (10 + wifi_arcs) : 0);
@@ -589,7 +604,13 @@ void add_or_update_tray_icons(DWORD action) {
     wid.uCallbackMessage = WM_STARNET_WIFI_TRAY;
     wid.hIcon = g_app.icon_wifi_current;
     copy_wstr(wid.szTip, 128, wifi_tip);
-    Shell_NotifyIconW(action, &wid);
+    if (!Shell_NotifyIconW(action, &wid) && action == NIM_MODIFY) {
+        Shell_NotifyIconW(NIM_ADD, &wid);
+    }
+
+    if (g_app.pill_hwnd && IsWindowVisible(g_app.pill_hwnd)) {
+        InvalidateRect(g_app.pill_hwnd, nullptr, FALSE);
+    }
 }
 
 void show_tray_balloon(const std::wstring& title, const std::wstring& text, UINT icon_id = 2) {
@@ -924,9 +945,11 @@ void poll_state_once(bool include_wifi) {
         }
     }
 
-    // 3. Always keep Wi-Fi list & Win11 diagnostics fresh (via LocalSystem IPC first!)
+    // 3. Always keep Wi-Fi list & Win11 diagnostics fresh (via LocalSystem IPC or local Direct 802.11!)
     std::vector<starnet::WifiNetwork> wifi;
     std::string diag_alert;
+    std::string engine_mode = g_app.hal ? starnet::wifi_engine_mode_name(g_app.hal->wifi_engine_mode()) : "auto";
+    bool direct_ready = false;
     bool hardened = false;
     bool got_via_ipc = false;
     if (connected) {
@@ -962,6 +985,8 @@ void poll_state_once(bool include_wifi) {
                 while (std::getline(ss, tok, '|')) p.push_back(tok);
                 if (p.size() >= 8) {
                     if (p[5] == "1") hardened = true;
+                    if (p.size() >= 9 && p[8] == "1") direct_ready = true;
+                    if (p.size() >= 10 && !p[9].empty()) engine_mode = p[9];
                     if (p[7] != "Healthy" && diag_alert.empty()) {
                         diag_alert = p[0] + ": " + p[7];
                     }
@@ -972,8 +997,11 @@ void poll_state_once(bool include_wifi) {
     if (!got_via_ipc && g_app.hal) {
         if (include_wifi) g_app.hal->trigger_wifi_scan();
         wifi = g_app.hal->scan_wifi();
+        direct_ready = g_app.hal->is_direct_wifi_available();
+        engine_mode = starnet::wifi_engine_mode_name(g_app.hal->wifi_engine_mode());
         for (const auto& d : g_app.hal->diagnose_wifi()) {
             if (d.pnp_power_hardened) hardened = true;
+            if (d.ndis_direct_available) direct_ready = true;
             if (d.diagnosis != "Healthy" && diag_alert.empty()) {
                 diag_alert = d.description + ": " + d.diagnosis;
             }
@@ -1024,6 +1052,8 @@ void poll_state_once(bool include_wifi) {
         g_app.interfaces = std::move(ifaces);
         g_app.wifi_networks = std::move(wifi);
         g_app.wifi_diag_alert = std::move(diag_alert);
+        g_app.wifi_engine_mode = std::move(engine_mode);
+        g_app.ndis_direct_ready = direct_ready;
         g_app.wifi_hardened = hardened;
         g_app.wifi_scanning = false;
         if (g_app.wifi_scroll >= static_cast<int>(g_app.wifi_networks.size())) g_app.wifi_scroll = 0;
@@ -1137,6 +1167,85 @@ void mount_peer_share_async(const TrayPeer& peer) {
     }).detach();
 }
 
+void cycle_wifi_engine_mode_async(const std::string& explicit_mode = "") {
+    std::string next_mode = explicit_mode;
+    if (next_mode.empty()) {
+        std::lock_guard<std::mutex> lk(g_app.mu);
+        if (g_app.wifi_engine_mode == "auto") next_mode = "direct";
+        else if (g_app.wifi_engine_mode == "direct") next_mode = "wlanapi";
+        else next_mode = "auto";
+    }
+    std::thread([next_mode]() {
+        if (g_app.hal) {
+            if (next_mode == "direct") g_app.hal->set_wifi_engine_mode(starnet::WifiEngineMode::DirectOnly);
+            else if (next_mode == "wlanapi") g_app.hal->set_wifi_engine_mode(starnet::WifiEngineMode::WlanApiFirst);
+            else g_app.hal->set_wifi_engine_mode(starnet::WifiEngineMode::Auto);
+        }
+        starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-mode " + next_mode);
+        {
+            std::lock_guard<std::mutex> lk(g_app.mu);
+            g_app.wifi_engine_mode = next_mode;
+            g_app.status_text = (next_mode == "direct")
+                ? "Wi-Fi Engine: DIRECT 802.11 (Zero Microsoft WlanSvc / Location / Dhcp)"
+                : ((next_mode == "auto") ? "Wi-Fi Engine: BULLETPROOF AUTO (Direct 802.11 + Auto-Fallback)"
+                                         : "Wi-Fi Engine: WlanAPI First (with Direct 802.11 Fallback)");
+        }
+        PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
+        poll_state_once(true);
+    }).detach();
+}
+
+void trigger_wifi_takeover_async() {
+    {
+        std::lock_guard<std::mutex> lk(g_app.mu);
+        g_app.status_text = "Taking over Wi-Fi directly (stopping MS WlanSvc -> Direct 802.11)...";
+    }
+    InvalidateRect(g_app.hwnd, nullptr, FALSE);
+    std::thread([]() {
+        std::string msg;
+        if (auto resp = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-takeover stop")) {
+            msg = *resp;
+            while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
+        } else if (g_app.hal) {
+            bool ok = g_app.hal->takeover_wifi_direct(true);
+            msg = ok ? "OK: Direct 802.11 takeover active (Zero MS WlanSvc!)"
+                     : "ERR: Direct 802.11 takeover needs Admin (use right-click -> Run Elevated)";
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_app.mu);
+            g_app.status_text = msg;
+            if (msg.rfind("OK", 0) == 0) g_app.wifi_engine_mode = "direct";
+        }
+        PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
+        show_tray_balloon(L"StarNet Direct 802.11", utf8_to_wide(msg), 2);
+        poll_state_once(true);
+    }).detach();
+}
+
+void relaunch_elevated_direct() {
+    wchar_t exe_path[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0) return;
+    HINSTANCE hi = ShellExecuteW(nullptr, L"runas", exe_path, L"--wifi --direct", nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<intptr_t>(hi) > 32) {
+        DestroyWindow(g_app.hwnd);
+    }
+}
+
+void toggle_floating_wifi_pill(bool force_show = false) {
+    if (!g_app.pill_hwnd) return;
+    bool next = force_show ? true : !g_app.pill_visible;
+    g_app.pill_visible = next;
+    if (next) {
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        int pw = S(132), ph = S(32);
+        SetWindowPos(g_app.pill_hwnd, HWND_TOPMOST, work.right - pw - S(16), work.bottom - ph - S(16),
+                     pw, ph, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        InvalidateRect(g_app.pill_hwnd, nullptr, FALSE);
+    } else {
+        ShowWindow(g_app.pill_hwnd, SW_HIDE);
+    }
+}
 void trigger_wifi_connect_async(const std::string& ssid, const std::string& pass,
                                 const std::string& auth, bool hidden) {
     collapse_inline_wifi_editor();
@@ -1573,9 +1682,9 @@ void paint_flyout(HWND hwnd) {
 
     FlyoutTab tab = FlyoutTab::Wifi;
     bool pinned = false, daemon_ok = false, hotspot_on = false, auto_clip = false, adblock_on = false;
-    bool hardened = false, scanning = false, join_hidden = false, show_pass = false, force_key = false;
+    bool hardened = false, scanning = false, join_hidden = false, show_pass = false, force_key = false, direct_ready = false;
     bool dll_swapped[4]{false, false, false, false};
-    std::string wan_name, wan_ip, wan_ipv6, status_copy, diag_alert, exp_ssid;
+    std::string wan_name, wan_ip, wan_ipv6, status_copy, diag_alert, exp_ssid, engine_mode;
     double rx_kbps = 0, tx_kbps = 0;
     std::deque<double> rx_hist, tx_hist;
     std::vector<TrayPeer> peers_copy;
@@ -1599,6 +1708,8 @@ void paint_flyout(HWND hwnd) {
         ifaces_copy = g_app.interfaces;
         wifi_copy = g_app.wifi_networks;
         diag_alert = g_app.wifi_diag_alert;
+        engine_mode = g_app.wifi_engine_mode;
+        direct_ready = g_app.ndis_direct_ready;
         hardened = g_app.wifi_hardened;
         scanning = g_app.wifi_scanning;
         wscroll = g_app.wifi_scroll;
@@ -1638,9 +1749,12 @@ void paint_flyout(HWND hwnd) {
     DrawTextW(mem, L"StarNet", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(mem, g_app.font_small);
-    SetTextColor(mem, daemon_ok ? RGB(74, 222, 128) : RGB(250, 204, 21));
-    RECT sub_rc{S(46), S(29), S(240), S(45)};
-    std::wstring sub = daemon_ok ? L"● Service Active • Win11 Wi-Fi Guard" : L"● Direct Mode (Start StarNetService)";
+    SetTextColor(mem, (daemon_ok || direct_ready) ? RGB(74, 222, 128) : RGB(250, 204, 21));
+    RECT sub_rc{S(46), S(29), S(244), S(45)};
+    std::wstring sub = (engine_mode == "direct")
+        ? L"● Direct 802.11 • Zero MS Services"
+        : (daemon_ok ? L"● Service Active • Direct 802.11 Ready"
+                     : (direct_ready ? L"● Standalone • Direct 802.11 Ready" : L"● Standalone • Ctrl+Alt+W"));
     DrawTextW(mem, sub.c_str(), -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SetTextColor(mem, RGB(154, 184, 222));
@@ -1710,6 +1824,7 @@ void paint_flyout(HWND hwnd) {
     g_app.wifi_rows.clear();
     g_app.btn_clipboard = {};
     g_app.btn_auto_clip = {};
+    g_app.btn_wifi_mode = {};
     g_app.btn_wifi_scan = {};
     g_app.btn_wifi_hidden = {};
     g_app.btn_wifi_rescue = {};
@@ -1740,25 +1855,33 @@ void paint_flyout(HWND hwnd) {
     if (tab == FlyoutTab::Wifi) {
         int y = content_top;
 
-        // Top Wi-Fi status & Scan / + Hidden controls
+        // Top Wi-Fi status & Direct 802.11 Engine Mode / Scan / + Hidden controls
         std::string conn_ssid;
         for (const auto& wn : wifi_copy) {
             if (wn.connected) { conn_ssid = wn.ssid; break; }
         }
         SelectObject(mem, g_app.font_bold);
         SetTextColor(mem, conn_ssid.empty() ? RGB(194, 214, 244) : RGB(104, 232, 160));
-        RECT hdr_lbl{S(14), y, w - S(156), y + S(22)};
-        std::wstring wtitle = scanning ? L"Scanning Wi-Fi networks..."
+        RECT hdr_lbl{S(14), y, w - S(226), y + S(22)};
+        std::wstring wtitle = scanning ? L"Scanning..."
                              : (!conn_ssid.empty() ? utf8_to_wide("● " + conn_ssid)
-                                                   : utf8_to_wide("Wi-Fi (" + std::to_string(wifi_copy.size()) + " available)"));
+                                                   : utf8_to_wide("Wi-Fi (" + std::to_string(wifi_copy.size()) + ")"));
         DrawTextW(mem, wtitle.c_str(), -1, &hdr_lbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        g_app.btn_wifi_scan   = {w - S(152), y, w - S(94), y + S(22)};
-        g_app.btn_wifi_hidden = {w - S(88),  y, w - S(14), y + S(22)};
+        g_app.btn_wifi_mode   = {w - S(222), y, w - S(142), y + S(22)};
+        g_app.btn_wifi_scan   = {w - S(136), y, w - S(86),  y + S(22)};
+        g_app.btn_wifi_hidden = {w - S(80),  y, w - S(14),  y + S(22)};
+        bool is_direct = (engine_mode == "direct");
+        draw_rounded_box(mem, g_app.btn_wifi_mode,
+                         is_direct ? RGB(18, 108, 92) : RGB(30, 44, 68),
+                         is_direct ? RGB(52, 211, 153) : RGB(68, 98, 144), 5);
         draw_rounded_box(mem, g_app.btn_wifi_scan, RGB(34, 48, 72), RGB(68, 98, 144), 5);
         draw_rounded_box(mem, g_app.btn_wifi_hidden, join_hidden ? RGB(22, 108, 200) : RGB(34, 48, 72),
                          join_hidden ? RGB(72, 168, 255) : RGB(68, 98, 144), 5);
         SelectObject(mem, g_app.font_small);
+        SetTextColor(mem, is_direct ? RGB(167, 243, 208) : RGB(224, 238, 255));
+        DrawTextW(mem, is_direct ? L"802.11 Direct" : (engine_mode == "wlanapi" ? L"WlanAPI" : L"Auto 802.11"),
+                  -1, &g_app.btn_wifi_mode, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SetTextColor(mem, RGB(224, 238, 255));
         DrawTextW(mem, scanning ? L"..." : L"Scan", -1, &g_app.btn_wifi_scan, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         DrawTextW(mem, L"+ Hidden", -1, &g_app.btn_wifi_hidden, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -2323,6 +2446,99 @@ void paint_flyout(HWND hwnd) {
     sync_inline_edit_position(g_app.edit_pass, desired_pass_rc, show_pass_edit);
 }
 
+LRESULT CALLBACK floating_pill_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left;
+            int h = rc.bottom - rc.top;
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+            HGDIOBJ old = SelectObject(mem, bmp);
+
+            HBRUSH bg = CreateSolidBrush(RGB(14, 22, 38));
+            FillRect(mem, &rc, bg);
+            DeleteObject(bg);
+            bool direct = false, conn = false;
+            std::string label = "Wi-Fi";
+            {
+                std::lock_guard<std::mutex> lk(g_app.mu);
+                direct = (g_app.wifi_engine_mode == "direct");
+                for (const auto& wn : g_app.wifi_networks) {
+                    if (wn.connected) { conn = true; label = wn.ssid; break; }
+                }
+            }
+            draw_rounded_box(mem, {0, 0, w, h}, RGB(18, 30, 50),
+                             direct ? RGB(52, 211, 153) : (conn ? RGB(72, 178, 255) : RGB(90, 118, 160)), 10);
+            if (g_app.icon_wifi_current) {
+                DrawIconEx(mem, S(7), (h - S(18)) / 2, g_app.icon_wifi_current, S(18), S(18), 0, nullptr, DI_NORMAL);
+            }
+            SetBkMode(mem, TRANSPARENT);
+            SelectObject(mem, g_app.font_small);
+            SetTextColor(mem, RGB(236, 246, 255));
+            RECT tr{S(30), 0, w - S(8), h};
+            DrawTextW(mem, utf8_to_wide(label).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            SetCapture(hwnd);
+            g_app.pill_dragging = true;
+            POINT cur{};
+            GetCursorPos(&cur);
+            g_app.pill_down_screen = cur;
+            RECT wr{};
+            GetWindowRect(hwnd, &wr);
+            g_app.pill_drag_offset = {cur.x - wr.left, cur.y - wr.top};
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (g_app.pill_dragging && (wp & MK_LBUTTON)) {
+                POINT cur{};
+                GetCursorPos(&cur);
+                SetWindowPos(hwnd, HWND_TOPMOST,
+                             cur.x - g_app.pill_drag_offset.x,
+                             cur.y - g_app.pill_drag_offset.y,
+                             0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (g_app.pill_dragging) {
+                g_app.pill_dragging = false;
+                ReleaseCapture();
+                POINT cur{};
+                GetCursorPos(&cur);
+                int dx = cur.x - g_app.pill_down_screen.x;
+                int dy = cur.y - g_app.pill_down_screen.y;
+                if (dx * dx + dy * dy <= 25 && g_app.hwnd) {
+                    FlyoutTab t = FlyoutTab::Wifi;
+                    open_or_toggle_flyout(g_app.hwnd, false, &t, true);
+                    if (IsWindowVisible(g_app.hwnd)) {
+                        std::thread([]() { poll_state_once(true); }).detach();
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            if (g_app.hwnd) PostMessageW(g_app.hwnd, WM_STARNET_WIFI_TRAY, 2, WM_RBUTTONUP);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_app.wm_taskbar_created != 0 && msg == g_app.wm_taskbar_created) {
         add_or_update_tray_icons(NIM_ADD);
@@ -2340,6 +2556,8 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DragAcceptFiles(hwnd, TRUE);
             register_clipboard_listener(hwnd);
             SetTimer(hwnd, TIMER_POLL_STATE, 3000, nullptr);
+            // Global hotkey Ctrl+Alt+W opens Wi-Fi Flyout even if explorer.exe is dead/frozen!
+            RegisterHotKey(hwnd, HOTKEY_WIFI_FLYOUT, MOD_CONTROL | MOD_ALT, 'W');
 
             g_app.edit_bg_brush = CreateSolidBrush(RGB(14, 20, 32));
             g_app.edit_ssid = CreateWindowExW(
@@ -2364,6 +2582,16 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+
+        case WM_HOTKEY:
+            if (static_cast<int>(wp) == HOTKEY_WIFI_FLYOUT) {
+                FlyoutTab t = FlyoutTab::Wifi;
+                open_or_toggle_flyout(hwnd, false, &t, false);
+                if (IsWindowVisible(hwnd)) {
+                    std::thread([]() { poll_state_once(true); }).detach();
+                }
+            }
+            return 0;
 
         case WM_CTLCOLOREDIT: {
             HDC ehdc = reinterpret_cast<HDC>(wp);
@@ -2438,9 +2666,10 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
-                // Keep flyout open if user clicked into our own inline EDIT controls or modal dialog
+                // Keep flyout open if user clicked into our own inline EDIT controls, floating pill, or modal dialog
                 HWND next_wnd = reinterpret_cast<HWND>(lp);
-                if (next_wnd && (next_wnd == g_app.edit_ssid || next_wnd == g_app.edit_pass || GetParent(next_wnd) == hwnd)) {
+                if (next_wnd && (next_wnd == g_app.edit_ssid || next_wnd == g_app.edit_pass ||
+                                 next_wnd == g_app.pill_hwnd || GetParent(next_wnd) == hwnd)) {
                     return 0;
                 }
                 bool should_hide = false;
@@ -2488,6 +2717,10 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (PtInRect(&g_app.btn_pin, pt)) {
                 { std::lock_guard<std::mutex> lk(g_app.mu); g_app.pinned = !g_app.pinned; }
                 InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (PtInRect(&g_app.btn_wifi_mode, pt)) {
+                cycle_wifi_engine_mode_async();
                 return 0;
             }
             if (PtInRect(&g_app.btn_refresh, pt) || PtInRect(&g_app.btn_wifi_scan, pt)) {
@@ -2819,11 +3052,13 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::thread([]() { poll_state_once(true); }).detach();
                 }
             } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
-                std::string conn_ssid, conn_auth;
-                bool hotspot_on = false;
+                std::string conn_ssid, conn_auth, emode;
+                bool hotspot_on = false, direct_ok = false;
                 {
                     std::lock_guard<std::mutex> lk(g_app.mu);
                     hotspot_on = g_app.hotspot_active;
+                    emode = g_app.wifi_engine_mode;
+                    direct_ok = g_app.ndis_direct_ready;
                     for (const auto& wn : g_app.wifi_networks) {
                         if (wn.connected) { conn_ssid = wn.ssid; conn_auth = wn.auth; break; }
                     }
@@ -2833,13 +3068,23 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                                        : utf8_to_wide("StarNet Wi-Fi: " + conn_ssid);
                 AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, hdr_s.c_str());
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_WIFI, L"Open Wi-Fi Connect Flyout");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_WIFI, L"Open Wi-Fi Connect Flyout (Ctrl+Alt+W)");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_SCAN, L"Scan for Wi-Fi Networks");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_HIDDEN, L"Join Hidden Wi-Fi Network...");
                 if (!conn_ssid.empty()) {
                     AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_QR, L"Show Connected Wi-Fi QR Code");
                     AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_DISCONN, L"Disconnect Wi-Fi");
                 }
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING | (emode == "direct" ? MF_CHECKED : 0), ID_TRAY_WIFI_DIRECT,
+                            L"Direct 802.11 Mode (Zero MS Services)");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_TAKEOVER,
+                            L"Take Over Wi-Fi (Stop MS WlanSvc -> Direct 802.11)");
+                if (!direct_ok && g_app.hal && !g_app.hal->is_elevated()) {
+                    AppendMenuW(menu, MF_STRING, ID_TRAY_ELEVATE, L"Restart Elevated (Unlock Direct 802.11)");
+                }
+                AppendMenuW(menu, MF_STRING | (g_app.pill_visible ? MF_CHECKED : 0), ID_TRAY_TOGGLE_PILL,
+                            L"Show Floating Wi-Fi Pill (No Explorer Needed)");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_RESCUE, L"Revive Disappeared Wi-Fi (Win11 Fix)");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_HARDEN, L"Harden Win11 Wi-Fi Power Management");
@@ -2873,6 +3118,14 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     trigger_wifi_qr_for_ssid(hwnd, conn_ssid, conn_auth);
                 } else if (cmd == ID_TRAY_WIFI_DISCONN) {
                     trigger_wifi_disconnect_async();
+                } else if (cmd == ID_TRAY_WIFI_DIRECT) {
+                    cycle_wifi_engine_mode_async(emode == "direct" ? "auto" : "direct");
+                } else if (cmd == ID_TRAY_WIFI_TAKEOVER) {
+                    trigger_wifi_takeover_async();
+                } else if (cmd == ID_TRAY_ELEVATE) {
+                    relaunch_elevated_direct();
+                } else if (cmd == ID_TRAY_TOGGLE_PILL) {
+                    toggle_floating_wifi_pill();
                 } else if (cmd == ID_TRAY_WIFI_RESCUE) {
                     trigger_wifi_rescue_async();
                 } else if (cmd == ID_TRAY_WIFI_HARDEN) {
@@ -2909,7 +3162,7 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HMENU menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, header_line.c_str());
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_WIFI, L"Wi-Fi Connect Flyout (Bypass Win11)");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_WIFI, L"Wi-Fi Connect Flyout (Ctrl+Alt+W)");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_DEVICES, L"Devices & Drag-Drop Flyout");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_ADAPTER, L"Adapters, DNS & ICS");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_STACK, L"Stack Info & DHCP Leases");
@@ -2917,6 +3170,8 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 AppendMenuW(menu, MF_STRING, ID_TRAY_EXPLORER_NET, L"Open StarNet Network in Explorer");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(menu, MF_STRING, ID_TRAY_ADBLOCK, L"Toggle DNS Ad/Tracker Blocker");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_TAKEOVER, L"Take Over Wi-Fi (Direct 802.11 / Zero MS Services)");
+                AppendMenuW(menu, MF_STRING | (g_app.pill_visible ? MF_CHECKED : 0), ID_TRAY_TOGGLE_PILL, L"Show Floating Wi-Fi Pill (No Explorer Needed)");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_RESCUE, L"Revive Disappeared Wi-Fi (Win11 Fix)");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_HARDEN, L"Harden Wi-Fi Against Win11 Dropouts");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_NET_RESET, L"Full Native Network Reset (DNS/ARP/DHCP)");
@@ -2951,6 +3206,8 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (cmd == ID_TRAY_OPEN_DLLS)      { FlyoutTab t = FlyoutTab::Dlls;     open_or_toggle_flyout(hwnd, true, &t, true); std::thread([]() { poll_state_once(false); }).detach(); }
                 else if (cmd == ID_TRAY_EXPLORER_NET)   { open_explorer_network(); }
                 else if (cmd == ID_TRAY_ADBLOCK)        { toggle_adblock_async(); }
+                else if (cmd == ID_TRAY_WIFI_TAKEOVER)  { trigger_wifi_takeover_async(); }
+                else if (cmd == ID_TRAY_TOGGLE_PILL)    { toggle_floating_wifi_pill(); }
                 else if (cmd == ID_TRAY_WIFI_RESCUE)    { trigger_wifi_rescue_async(); }
                 else if (cmd == ID_TRAY_WIFI_HARDEN) {
                     std::thread([]() {
@@ -3003,7 +3260,9 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DESTROY:
+            UnregisterHotKey(hwnd, HOTKEY_WIFI_FLYOUT);
             KillTimer(hwnd, TIMER_POLL_STATE);
+            if (g_app.pill_hwnd) { DestroyWindow(g_app.pill_hwnd); g_app.pill_hwnd = nullptr; }
             if (g_app.edit_bg_brush) { DeleteObject(g_app.edit_bg_brush); g_app.edit_bg_brush = nullptr; }
             PostQuitMessage(0);
             return 0;
@@ -3017,6 +3276,8 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR cmdline, int) {
     enable_dpi_awareness();
     UINT wm_open_wifi = RegisterWindowMessageW(L"StarNetOpenWifiFlyout");
     bool open_wifi_arg = (cmdline && std::strstr(cmdline, "--wifi") != nullptr);
+    bool direct_arg    = (cmdline && std::strstr(cmdline, "--direct") != nullptr);
+    bool pill_arg      = (cmdline && std::strstr(cmdline, "--pill") != nullptr);
 
     HANDLE single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\StarNetTraySingleInstance");
     if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -3036,6 +3297,10 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR cmdline, int) {
     starnet::SocketRuntime::init();
     g_app.cfg = starnet::Config::load_default();
     g_app.hal = starnet::create_platform_net_hal();
+    if (direct_arg && g_app.hal) {
+        g_app.hal->set_wifi_engine_mode(starnet::WifiEngineMode::DirectOnly);
+        g_app.wifi_engine_mode = "direct";
+    }
     g_app.wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     g_app.wm_open_wifi_flyout = wm_open_wifi;
     g_app.dpi = query_window_dpi(nullptr);
@@ -3082,6 +3347,15 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR cmdline, int) {
     wc.lpszClassName = L"StarNetFlyoutClass";
     RegisterClassExW(&wc);
 
+    WNDCLASSEXW pwc{};
+    pwc.cbSize = sizeof(pwc);
+    pwc.style = CS_HREDRAW | CS_VREDRAW;
+    pwc.lpfnWndProc = floating_pill_wnd_proc;
+    pwc.hInstance = hinst;
+    pwc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    pwc.lpszClassName = L"StarNetWifiPillClass";
+    RegisterClassExW(&pwc);
+
     bool show_taskbar_btn = (cmdline && std::strstr(cmdline, "--taskbar") != nullptr);
     DWORD ex_style = WS_EX_TOPMOST | WS_EX_ACCEPTFILES | (show_taskbar_btn ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW);
 
@@ -3090,11 +3364,24 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE, LPSTR cmdline, int) {
         WS_POPUP | WS_CLIPCHILDREN,
         0, 0, S(BASE_FLYOUT_W), S(BASE_FLYOUT_H), nullptr, nullptr, hinst, nullptr);
 
+    g_app.pill_hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"StarNetWifiPillClass", L"StarNet Wi-Fi",
+        WS_POPUP,
+        0, 0, S(132), S(32), nullptr, nullptr, hinst, nullptr);
+
     add_or_update_tray_icons(NIM_ADD);
+
+    // If Explorer taskbar is missing/dead (FindWindowW("Shell_TrayWnd") == NULL) OR --pill requested,
+    // automatically display the floating Wi-Fi pill so Wi-Fi is ALWAYS clickable!
+    if (pill_arg || FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr) {
+        toggle_floating_wifi_pill(true);
+    }
+
     std::thread([]() { poll_state_once(true); }).detach();
 
     bool start_minimized = (cmdline && std::strstr(cmdline, "--minimized") != nullptr);
-    if (!start_minimized || open_wifi_arg) {
+    if (!start_minimized || open_wifi_arg || direct_arg) {
         FlyoutTab t = FlyoutTab::Wifi;
         open_or_toggle_flyout(g_app.hwnd, true, &t, false);
     }

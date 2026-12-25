@@ -1,0 +1,199 @@
+#pragma once
+
+#include "starnet/wifi_crypto.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace starnet::wifi {
+
+// ============================================================================
+// IEEE 802.11 Cipher / AKM / IE Definitions (Zero OS Header Dependency)
+// ============================================================================
+
+enum class Dot11Cipher : uint8_t {
+    None = 0,
+    WEP40 = 1,
+    TKIP = 2,
+    CCMP128 = 4,
+    WEP104 = 5,
+    GCMP128 = 8,
+    GCMP256 = 9,
+    CCMP256 = 10
+};
+
+enum class Dot11Akm : uint8_t {
+    Open = 0,
+    WpaPsk = 1,         // WPA1-PSK (00-50-F2:2)
+    Wpa2Psk = 2,        // WPA2-PSK (00-0F-AC:2)
+    Wpa2PskSha256 = 3,  // WPA2-PSK-SHA256 (00-0F-AC:6)
+    Wpa3Sae = 4,        // WPA3-SAE (00-0F-AC:8)
+    Enterprise = 5      // 802.1X EAP (00-0F-AC:1 / 00-50-F2:1)
+};
+
+struct ParsedBeaconIes {
+    std::string ssid;
+    bool has_ssid = false;
+    uint32_t ds_channel = 0;
+
+    bool has_rsn = false;
+    bool has_wpa1 = false;
+    Dot11Cipher group_cipher = Dot11Cipher::None;
+    std::vector<Dot11Cipher> pairwise_ciphers;
+    std::vector<Dot11Akm> akms;
+    uint16_t rsn_capabilities = 0;
+    bool pmf_capable = false;
+    bool pmf_required = false;
+
+    std::vector<uint8_t> raw_rsn_ie;
+    std::vector<uint8_t> raw_wpa_ie;
+
+    std::string auth_string() const;
+    std::string cipher_string() const;
+    Dot11Cipher preferred_pairwise_cipher() const;
+    Dot11Akm preferred_akm() const;
+};
+
+// Parse variable-length 802.11 Information Elements from Beacon / Probe Response
+ParsedBeaconIes parse_beacon_ies(const uint8_t* ies, size_t len);
+
+// Build standard IEEE 802.11i RSN IE (ID 48) or WPA1 Vendor IE (ID 221)
+std::vector<uint8_t> build_rsn_ie(Dot11Cipher pairwise, Dot11Cipher group, Dot11Akm akm);
+std::vector<uint8_t> build_wpa1_ie(Dot11Cipher pairwise, Dot11Cipher group);
+
+// Signal / Frequency utilities
+uint32_t rssi_to_signal_quality(int32_t rssi_dbm);
+void freq_khz_to_band_channel(uint32_t freq_khz, std::string& band, uint32_t& channel);
+std::string format_mac_colon(const uint8_t mac[6]);
+bool parse_mac_colon(const std::string& s, uint8_t out[6]);
+
+// ============================================================================
+// IEEE 802.11i EAPOL-Key 4-Way Handshake & Group Key Supplicant State Machine
+// ============================================================================
+
+inline constexpr uint16_t kEtherTypeEapol = 0x888Eu;
+inline constexpr uint8_t  kEapolTypeKey   = 3u;
+
+enum class HandshakeState {
+    Idle,
+    SentMsg2,
+    Completed,
+    Failed
+};
+
+struct GtkMaterial {
+    uint8_t key_id = 1;
+    bool tx = false;
+    std::array<uint8_t, 32> key{};
+    size_t key_len = 0;
+};
+
+struct SupplicantStepResult {
+    bool consumed = false;            // Frame belonged to our handshake
+    bool send_frame = false;          // Caller must transmit tx_frame on L2
+    std::vector<uint8_t> tx_frame;    // Full 802.3 Ethernet frame (dst[6]+src[6]+0x888E+EAPOL)
+    bool ptk_installed = false;       // Install ptk.tk into NIC pairwise key slot
+    bool gtk_installed = false;       // Install gtk.key into NIC default/group key slot
+    bool handshake_complete = false;  // 4-Way Handshake finished
+    std::string status;
+};
+
+class WpaSupplicantStateMachine {
+public:
+    void init(const std::string& ssid,
+              const std::string& passphrase,
+              const uint8_t sta_mac[6],
+              const uint8_t ap_mac[6],
+              Dot11Akm akm = Dot11Akm::Wpa2Psk,
+              Dot11Cipher pairwise = Dot11Cipher::CCMP128,
+              Dot11Cipher group = Dot11Cipher::CCMP128);
+
+    // Optional deterministic SNonce injection for RFC/IEEE unit test vectors
+    void set_fixed_snonce_for_test(const uint8_t snonce[32]);
+
+    // Feed a received raw Ethernet frame (14-byte Ethernet header + EAPOL payload)
+    SupplicantStepResult process_rx_frame(const uint8_t* eth_frame, size_t len);
+
+    HandshakeState state() const { return state_; }
+    const WpaPtk& ptk() const { return ptk_; }
+    const GtkMaterial& gtk() const { return gtk_; }
+    const std::array<uint8_t, 32>& pmk() const { return pmk_; }
+    Dot11Cipher pairwise_cipher() const { return pairwise_; }
+    Dot11Cipher group_cipher() const { return group_; }
+
+    // Helper: compute EAPOL-Key MIC over EAPOL payload (with MIC field zeroed)
+    static std::array<uint8_t, 16> compute_eapol_mic(uint16_t key_desc_ver,
+                                                     const uint8_t kck[16],
+                                                     const uint8_t* eapol_pdu,
+                                                     size_t eapol_len);
+
+private:
+    bool extract_gtk_kde(const uint8_t* key_data, size_t key_data_len, GtkMaterial& out_gtk);
+    std::vector<uint8_t> build_eapol_key_eth_frame(uint8_t desc_type,
+                                                   uint16_t key_info,
+                                                   uint16_t key_len_field,
+                                                   uint64_t replay_counter,
+                                                   const uint8_t nonce[32],
+                                                   const std::vector<uint8_t>& key_data,
+                                                   bool compute_mic,
+                                                   uint16_t key_desc_ver);
+
+    std::string ssid_;
+    std::array<uint8_t, 32> pmk_{};
+    bool pmk_valid_ = false;
+    uint8_t sta_mac_[6]{};
+    uint8_t ap_mac_[6]{};
+    Dot11Akm akm_ = Dot11Akm::Wpa2Psk;
+    Dot11Cipher pairwise_ = Dot11Cipher::CCMP128;
+    Dot11Cipher group_ = Dot11Cipher::CCMP128;
+
+    std::array<uint8_t, 32> anonce_{};
+    std::array<uint8_t, 32> snonce_{};
+    bool has_fixed_snonce_ = false;
+    bool has_snonce_ = false;
+    uint64_t last_replay_counter_ = 0;
+    bool has_replay_counter_ = false;
+
+    WpaPtk ptk_{};
+    GtkMaterial gtk_{};
+    HandshakeState state_ = HandshakeState::Idle;
+};
+
+// ============================================================================
+// Standalone Encrypted Local Wi-Fi Profile Vault (Zero WlanSvc Dependency)
+// ============================================================================
+
+struct VaultWifiProfile {
+    std::string ssid;
+    std::string passphrase;
+    std::string auth;      // "OPEN", "WPA2-PSK", "WPA-PSK", "WPA3-SAE", ...
+    std::string cipher;    // "NONE", "AES", "TKIP"
+    bool hidden = false;
+    bool auto_connect = true;
+    uint64_t last_used_epoch = 0;
+};
+
+class WifiProfileVault {
+public:
+    explicit WifiProfileVault(std::string vault_path = "");
+
+    static std::string default_vault_path();
+
+    bool save_profile(const VaultWifiProfile& profile);
+    std::optional<VaultWifiProfile> get_profile(const std::string& ssid) const;
+    std::vector<VaultWifiProfile> list_profiles() const;
+    bool delete_profile(const std::string& ssid);
+
+private:
+    bool load_all(std::vector<VaultWifiProfile>& out) const;
+    bool store_all(const std::vector<VaultWifiProfile>& profiles) const;
+    static std::array<uint8_t, 32> derive_vault_key();
+
+    std::string path_;
+};
+
+} // namespace starnet::wifi

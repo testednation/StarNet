@@ -370,19 +370,21 @@ static FARPROC resolve_orig(const char* proc_name) {
     }
 
 SN_EXPORT DWORD WINAPI StarNetWlanProxyVersion(void) {
-    return 0x00010401u; /* 1.4.1 */
+    return 0x00010600u; /* 1.6.0 */
 }
 
 SN_EXPORT DWORD WINAPI WlanOpenHandle(DWORD dwClientVersion, PVOID pReserved,
                                       PDWORD pdwNegotiatedVersion, PHANDLE phClientHandle) {
+    if (!pdwNegotiatedVersion || !phClientHandle) return ERROR_INVALID_PARAMETER;
     typedef DWORD (WINAPI *FnType)(DWORD, PVOID, PDWORD, PHANDLE);
     FARPROC fp = resolve_orig("WlanOpenHandle");
     if (fp) {
         FnType fn = NULL;
         memcpy(&fn, &fp, sizeof(fn));
-        return fn(dwClientVersion, pReserved, pdwNegotiatedVersion, phClientHandle);
+        DWORD rc = fn(dwClientVersion, pReserved, pdwNegotiatedVersion, phClientHandle);
+        if (rc == ERROR_SUCCESS) return rc;
+        /* If Microsoft WlanSvc is stopped/disabled/broken, transparently hand out StarNet synthetic handle */
     }
-    if (!pdwNegotiatedVersion || !phClientHandle) return ERROR_INVALID_PARAMETER;
     *pdwNegotiatedVersion = (dwClientVersion >= 2) ? 2u : 1u;
     *phClientHandle = STARNET_SYNTHETIC_WLAN_HANDLE;
     return ERROR_SUCCESS;
@@ -427,37 +429,68 @@ SN_EXPORT VOID WINAPI WlanFreeMemory(PVOID pMemory) {
     HeapFree(GetProcessHeap(), 0, pMemory);
 }
 
+typedef struct _SN_WLAN_INTERFACE_INFO {
+    GUID InterfaceGuid;
+    WCHAR strInterfaceDescription[256];
+    DWORD isState;
+} SN_WLAN_INTERFACE_INFO;
+
+typedef struct _SN_WLAN_INTERFACE_INFO_LIST_ONE {
+    DWORD dwNumberOfItems;
+    DWORD dwIndex;
+    SN_WLAN_INTERFACE_INFO InterfaceInfo[1];
+} SN_WLAN_INTERFACE_INFO_LIST_ONE;
+
+static DWORD query_starnet_synthetic_interface_list(PVOID* ppInterfaceList) {
+    if (!ppInterfaceList) return ERROR_INVALID_PARAMETER;
+    SN_WLAN_INTERFACE_INFO_LIST_ONE* list =
+        (SN_WLAN_INTERFACE_INFO_LIST_ONE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                                    sizeof(SN_WLAN_INTERFACE_INFO_LIST_ONE));
+    if (!list) return ERROR_NOT_ENOUGH_MEMORY;
+    track_owned_mem(list);
+    list->dwNumberOfItems = 1;
+    list->dwIndex = 0;
+    /* Deterministic StarNet Direct 802.11 interface GUID */
+    list->InterfaceInfo[0].InterfaceGuid.Data1 = 0x53544152u;
+    list->InterfaceInfo[0].InterfaceGuid.Data2 = 0x4E45u;
+    list->InterfaceInfo[0].InterfaceGuid.Data3 = 0x8011u;
+    list->InterfaceInfo[0].InterfaceGuid.Data4[0] = 0x01;
+    list->InterfaceInfo[0].InterfaceGuid.Data4[7] = 0x01;
+    lstrcpynW(list->InterfaceInfo[0].strInterfaceDescription,
+              L"StarNet Direct 802.11 Wireless Adapter (Zero WlanSvc)", 256);
+    list->InterfaceInfo[0].isState = 1; /* wlan_interface_state_connected / ready */
+    *ppInterfaceList = list;
+    return ERROR_SUCCESS;
+}
+
 SN_EXPORT DWORD WINAPI WlanEnumInterfaces(HANDLE hClientHandle, PVOID pReserved, PVOID* ppInterfaceList) {
     if (hClientHandle == STARNET_SYNTHETIC_WLAN_HANDLE) {
-        if (!ppInterfaceList) return ERROR_INVALID_PARAMETER;
-        SN_WLAN_INTERFACE_INFO_LIST_EMPTY* list =
-            (SN_WLAN_INTERFACE_INFO_LIST_EMPTY*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                                                          sizeof(SN_WLAN_INTERFACE_INFO_LIST_EMPTY));
-        if (!list) return ERROR_NOT_ENOUGH_MEMORY;
-        track_owned_mem(list);
-        *ppInterfaceList = list;
-        return ERROR_SUCCESS;
+        return query_starnet_synthetic_interface_list(ppInterfaceList);
     }
     typedef DWORD (WINAPI *FnType)(HANDLE, PVOID, PVOID*);
     FARPROC fp = resolve_orig("WlanEnumInterfaces");
     if (fp) {
         FnType fn = NULL;
         memcpy(&fn, &fp, sizeof(fn));
-        return fn(hClientHandle, pReserved, ppInterfaceList);
+        DWORD rc = fn(hClientHandle, pReserved, ppInterfaceList);
+        if (rc == ERROR_SUCCESS) return rc;
     }
-    return ERROR_SERVICE_NOT_ACTIVE;
+    return query_starnet_synthetic_interface_list(ppInterfaceList);
 }
 
-/* Win11 24H2/25H2 resilient WlanGetAvailableNetworkList: falls back to StarNetService on ERROR_ACCESS_DENIED */
+/* Win11 24H2/25H2 & Zero-WlanSvc resilient WlanGetAvailableNetworkList */
 SN_EXPORT DWORD WINAPI WlanGetAvailableNetworkList(HANDLE hClientHandle, const GUID* pInterfaceGuid,
                                                    DWORD dwFlags, PVOID pReserved, PVOID* ppAvailableNetworkList) {
+    if (hClientHandle == STARNET_SYNTHETIC_WLAN_HANDLE) {
+        return query_starnet_service_wifi_list(ppAvailableNetworkList);
+    }
     typedef DWORD (WINAPI *FnType)(HANDLE, const GUID*, DWORD, PVOID, PVOID*);
     FARPROC fp = resolve_orig("WlanGetAvailableNetworkList");
     if (fp) {
         FnType fn = NULL;
         memcpy(&fn, &fp, sizeof(fn));
         DWORD rc = fn(hClientHandle, pInterfaceGuid, dwFlags, pReserved, ppAvailableNetworkList);
-        if (rc == ERROR_ACCESS_DENIED) {
+        if (rc == ERROR_ACCESS_DENIED || rc == ERROR_SERVICE_NOT_ACTIVE || rc == ERROR_INVALID_HANDLE) {
             DWORD fallback = query_starnet_service_wifi_list(ppAvailableNetworkList);
             if (fallback == ERROR_SUCCESS) return ERROR_SUCCESS;
         }
@@ -466,13 +499,33 @@ SN_EXPORT DWORD WINAPI WlanGetAvailableNetworkList(HANDLE hClientHandle, const G
     return query_starnet_service_wifi_list(ppAvailableNetworkList);
 }
 
+SN_EXPORT DWORD WINAPI WlanScan(HANDLE hClientHandle, const GUID* pInterfaceGuid,
+                                const void* pDot11Ssid, const void* pIeData, PVOID pReserved) {
+    if (hClientHandle != STARNET_SYNTHETIC_WLAN_HANDLE) {
+        typedef DWORD (WINAPI *FnType)(HANDLE, const GUID*, const void*, const void*, PVOID);
+        FARPROC fp = resolve_orig("WlanScan");
+        if (fp) {
+            FnType fn = NULL;
+            memcpy(&fn, &fp, sizeof(fn));
+            DWORD rc = fn(hClientHandle, pInterfaceGuid, pDot11Ssid, pIeData, pReserved);
+            if (rc == ERROR_SUCCESS) return rc;
+        }
+    }
+    {
+        PVOID tmp = NULL;
+        if (query_starnet_service_wifi_list(&tmp) == ERROR_SUCCESS && tmp) {
+            WlanFreeMemory(tmp);
+            return ERROR_SUCCESS;
+        }
+    }
+    return ERROR_SERVICE_NOT_ACTIVE;
+}
+
 /* Standard Native Wi-Fi API transparent forwarders */
 FORWARD_RET(DWORD, ERROR_SERVICE_NOT_ACTIVE, WlanGetAvailableNetworkList2,
             (HANDLE a, const GUID* b, DWORD c, PVOID d, PVOID* e), (a, b, c, d, e))
 FORWARD_RET(DWORD, ERROR_SERVICE_NOT_ACTIVE, WlanGetNetworkBssList,
             (HANDLE a, const GUID* b, const void* c, DWORD d, BOOL e, PVOID f, PVOID* g), (a, b, c, d, e, f, g))
-FORWARD_RET(DWORD, ERROR_SERVICE_NOT_ACTIVE, WlanScan,
-            (HANDLE a, const GUID* b, const void* c, const void* d, PVOID e), (a, b, c, d, e))
 FORWARD_RET(DWORD, ERROR_SERVICE_NOT_ACTIVE, WlanConnect,
             (HANDLE a, const GUID* b, const void* c, PVOID d), (a, b, c, d))
 FORWARD_RET(DWORD, ERROR_SERVICE_NOT_ACTIVE, WlanDisconnect,

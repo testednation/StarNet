@@ -352,11 +352,17 @@ int run_wifi(int argc, char* argv[], int arg_idx, const std::string& endpoint) {
         std::string pass;
         std::string auth;
         bool hidden = false;
+        bool direct_only = false;
         for (int i = arg_idx + 3; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--hidden") hidden = true;
+            else if (a == "--direct") direct_only = true;
             else if (a == "--auth" && i + 1 < argc) auth = argv[++i];
             else if (pass.empty()) pass = a;
+        }
+        if (direct_only) {
+            starnet::IpcClient::send_command(endpoint, "wifi-mode direct");
+            hal->set_wifi_engine_mode(starnet::WifiEngineMode::DirectOnly);
         }
         std::ostringstream ipc_cmd;
         ipc_cmd << "wifi-connect-hex " << starnet::ipc_hex_encode(ssid) << " "
@@ -369,6 +375,32 @@ int run_wifi(int argc, char* argv[], int arg_idx, const std::string& endpoint) {
         auto r = hal->connect_wifi(ssid, pass, auth, hidden);
         std::cout << (r.ok ? "OK: " : "ERR: ") << r.message << "\n";
         return r.ok ? 0 : 1;
+    }
+
+    if (sub == "mode") {
+        std::string m = (arg_idx + 2 < argc) ? argv[arg_idx + 2] : "";
+        if (auto resp = starnet::IpcClient::send_command(endpoint, m.empty() ? "wifi-mode" : ("wifi-mode " + m))) {
+            std::cout << *resp;
+            return 0;
+        }
+        if (m == "direct") hal->set_wifi_engine_mode(starnet::WifiEngineMode::DirectOnly);
+        else if (m == "wlanapi") hal->set_wifi_engine_mode(starnet::WifiEngineMode::WlanApiFirst);
+        else if (m == "auto") hal->set_wifi_engine_mode(starnet::WifiEngineMode::Auto);
+        std::cout << "Wi-Fi Engine Mode: " << starnet::wifi_engine_mode_name(hal->wifi_engine_mode())
+                  << " (Direct 802.11 NDISUIO: " << (hal->is_direct_wifi_available() ? "READY" : "UNAVAILABLE") << ")\n";
+        return 0;
+    }
+
+    if (sub == "takeover") {
+        bool keep_ms = (arg_idx + 2 < argc && std::string(argv[arg_idx + 2]) == "--keep-wlansvc");
+        if (auto resp = starnet::IpcClient::send_command(endpoint, keep_ms ? "wifi-takeover keep" : "wifi-takeover stop")) {
+            std::cout << *resp;
+            return resp->rfind("OK", 0) == 0 ? 0 : 1;
+        }
+        bool ok = hal->takeover_wifi_direct(!keep_ms);
+        std::cout << (ok ? "OK: StarNet Direct 802.11 takeover active (Zero MS WlanSvc dependency)\n"
+                         : "ERR: Direct 802.11 takeover failed (run as Administrator)\n");
+        return ok ? 0 : 1;
     }
 
     if (sub == "disconnect") {
@@ -426,8 +458,11 @@ int run_wifi(int argc, char* argv[], int arg_idx, const std::string& endpoint) {
             std::cout << "No Wi-Fi hardware detected.\n";
             return 0;
         }
+        std::cout << "Wi-Fi Engine Mode : " << starnet::wifi_engine_mode_name(hal->wifi_engine_mode())
+                  << " (Direct 802.11 NDISUIO: " << (hal->is_direct_wifi_available() ? "READY" : "UNAVAILABLE") << ")\n";
         for (const auto& d : diags) {
             std::cout << "Adapter: " << d.description << "\n"
+                      << "  Direct 802.11   : " << (d.ndis_direct_available ? "READY (Zero MS Services)" : "NO (need Admin)") << "\n"
                       << "  WlanSvc Running : " << (d.wlansvc_running ? "YES" : "NO") << "\n"
                       << "  In WlanApi      : " << (d.present_in_wlanapi ? "YES" : "NO") << "\n"
                       << "  PnP Problem Code: " << d.pnp_problem_code << "\n"

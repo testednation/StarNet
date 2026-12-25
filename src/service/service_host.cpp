@@ -537,8 +537,31 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
         }
         return "OK " + QrCode::format_wifi_payload(target_ssid, "", "OPEN", false) + "\n";
     }
+    if (verb == "wifi-mode") {
+        std::string m;
+        iss >> m;
+        if (m == "direct" || m == "ndis" || m == "1") {
+            hal_->set_wifi_engine_mode(WifiEngineMode::DirectOnly);
+        } else if (m == "wlanapi" || m == "2") {
+            hal_->set_wifi_engine_mode(WifiEngineMode::WlanApiFirst);
+        } else if (m == "auto" || m == "0") {
+            hal_->set_wifi_engine_mode(WifiEngineMode::Auto);
+        }
+        return "OK mode=" + wifi_engine_mode_name(hal_->wifi_engine_mode()) +
+               " direct_ready=" + (hal_->is_direct_wifi_available() ? "1" : "0") + "\n";
+    }
+    if (verb == "wifi-takeover") {
+        std::string opt;
+        iss >> opt;
+        bool stop_ms = (opt != "keep");
+        bool ok = hal_->takeover_wifi_direct(stop_ms);
+        return ok
+            ? "OK StarNet Direct 802.11 takeover active (Zero MS WlanSvc dependency)\n"
+            : "ERR Direct 802.11 takeover failed (requires Administrator / LocalSystem & Ndisuio)\n";
+    }
     if (verb == "wifi-diag" || verb == "wifi-diag-raw") {
         auto diags = hal_->diagnose_wifi();
+        std::string mode_str = wifi_engine_mode_name(hal_->wifi_engine_mode());
         if (verb == "wifi-diag-raw") {
             std::ostringstream oss;
             for (const auto& d : diags) {
@@ -549,14 +572,19 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
                     << (d.radio_sw_on ? 1 : 0) << "|"
                     << (d.pnp_power_hardened ? 1 : 0) << "|"
                     << (d.location_access_denied ? 1 : 0) << "|"
-                    << d.diagnosis << "\n";
+                    << d.diagnosis << "|"
+                    << (d.ndis_direct_available ? 1 : 0) << "|"
+                    << mode_str << "\n";
             }
             return oss.str();
         }
         if (diags.empty()) return "No Wi-Fi hardware detected in Device Manager.\n";
         std::ostringstream oss;
+        oss << "Wi-Fi Engine Mode : " << mode_str
+            << " (Direct 802.11 NDISUIO: " << (hal_->is_direct_wifi_available() ? "READY" : "UNAVAILABLE") << ")\n";
         for (const auto& d : diags) {
             oss << "Adapter: " << d.description << "\n"
+                << "  Direct 802.11   : " << (d.ndis_direct_available ? "READY (Zero MS Services)" : "NO (need Admin)") << "\n"
                 << "  WlanSvc Running : " << (d.wlansvc_running ? "YES" : "NO") << "\n"
                 << "  In WlanApi      : " << (d.present_in_wlanapi ? "YES" : "NO") << "\n"
                 << "  PnP Problem Code: " << d.pnp_problem_code << "\n"
