@@ -60,6 +60,10 @@ public:
     std::string build_upnp_device_xml(const std::string& host_hdr) const;
     std::string build_wsd_metadata_xml() const;
 
+    // Zero-config LAN Web Control Panel (/_starnet/ & /_starnet/api/cmd)
+    using ControlHandler = std::function<std::string(const std::string& cmd)>;
+    void set_control_handler(ControlHandler handler);
+
 private:
     void accept_loop();
     void handle_client(UniqueSocket client);
@@ -76,6 +80,7 @@ private:
     std::string clipboard_image_;
     std::string device_hostname_ = "StarNet-Host";
     std::string device_uuid_ = "8d4f6a2e-7a9b-4e15-9c61-5e2b7f9a4c10";
+    ControlHandler control_handler_;
 
     UniqueSocket listener_;
     std::atomic<bool> running_{false};

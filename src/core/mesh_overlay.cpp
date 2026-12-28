@@ -437,6 +437,271 @@ std::optional<std::vector<uint8_t>> MeshOverlay::chacha20_poly1305_decrypt(
     return pt;
 }
 
+Key32 MeshOverlay::hchacha20(const Key32& key, const uint8_t nonce16[16]) {
+    uint32_t w[16] = {
+        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+        load_le32(&key[0]),  load_le32(&key[4]),  load_le32(&key[8]),  load_le32(&key[12]),
+        load_le32(&key[16]), load_le32(&key[20]), load_le32(&key[24]), load_le32(&key[28]),
+        load_le32(&nonce16[0]), load_le32(&nonce16[4]), load_le32(&nonce16[8]), load_le32(&nonce16[12])
+    };
+    for (int i = 0; i < 10; ++i) {
+        qr(w[0], w[4], w[8],  w[12]);
+        qr(w[1], w[5], w[9],  w[13]);
+        qr(w[2], w[6], w[10], w[14]);
+        qr(w[3], w[7], w[11], w[15]);
+        qr(w[0], w[5], w[10], w[15]);
+        qr(w[1], w[6], w[11], w[12]);
+        qr(w[2], w[7], w[8],  w[13]);
+        qr(w[3], w[4], w[9],  w[14]);
+    }
+    Key32 out{};
+    store_le32(&out[0],  w[0]);  store_le32(&out[4],  w[1]);
+    store_le32(&out[8],  w[2]);  store_le32(&out[12], w[3]);
+    store_le32(&out[16], w[12]); store_le32(&out[20], w[13]);
+    store_le32(&out[24], w[14]); store_le32(&out[28], w[15]);
+    return out;
+}
+
+std::vector<uint8_t> MeshOverlay::xchacha20_poly1305_encrypt(
+    const Key32& key, const Nonce24& nonce,
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* plaintext, size_t pt_len,
+    Tag16& out_tag) {
+    Key32 subkey = hchacha20(key, nonce.data());
+    Nonce12 n12{};
+    std::memcpy(n12.data() + 4, nonce.data() + 16, 8);
+    return chacha20_poly1305_encrypt(subkey, n12, aad, aad_len, plaintext, pt_len, out_tag);
+}
+
+std::optional<std::vector<uint8_t>> MeshOverlay::xchacha20_poly1305_decrypt(
+    const Key32& key, const Nonce24& nonce,
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* ciphertext, size_t ct_len,
+    const Tag16& tag) {
+    Key32 subkey = hchacha20(key, nonce.data());
+    Nonce12 n12{};
+    std::memcpy(n12.data() + 4, nonce.data() + 16, 8);
+    return chacha20_poly1305_decrypt(subkey, n12, aad, aad_len, ciphertext, ct_len, tag);
+}
+
+std::vector<uint8_t> MeshOverlay::stun_build_binding_request(const uint8_t txid[12]) {
+    // RFC 5389 20-byte Binding Request: Type=0x0001, Len=0x0000, Magic=0x2112A442, TxID[12]
+    std::vector<uint8_t> pkt(20, 0);
+    pkt[0] = 0x00; pkt[1] = 0x01;
+    pkt[2] = 0x00; pkt[3] = 0x00;
+    pkt[4] = 0x21; pkt[5] = 0x12; pkt[6] = 0xA4; pkt[7] = 0x42;
+    if (txid) std::memcpy(pkt.data() + 8, txid, 12);
+    return pkt;
+}
+
+StunResult MeshOverlay::stun_parse_binding_response(const uint8_t* data, size_t len, const uint8_t expected_txid[12]) {
+    StunResult r;
+    if (!data || len < 20) { r.error = "STUN response too short"; return r; }
+    uint16_t mtype = static_cast<uint16_t>((data[0] << 8) | data[1]);
+    uint16_t mlen  = static_cast<uint16_t>((data[2] << 8) | data[3]);
+    if (mtype != 0x0101u) { r.error = "Not a STUN Binding Success Response"; return r; }
+    if (data[4] != 0x21 || data[5] != 0x12 || data[6] != 0xA4 || data[7] != 0x42) {
+        r.error = "Invalid STUN magic cookie";
+        return r;
+    }
+    if (expected_txid && std::memcmp(data + 8, expected_txid, 12) != 0) {
+        r.error = "STUN transaction ID mismatch";
+        return r;
+    }
+    size_t end = std::min<size_t>(len, static_cast<size_t>(20) + mlen);
+    size_t off = 20;
+    while (off + 4 <= end) {
+        uint16_t atype = static_cast<uint16_t>((data[off] << 8) | data[off + 1]);
+        uint16_t alen  = static_cast<uint16_t>((data[off + 2] << 8) | data[off + 3]);
+        off += 4;
+        if (off + alen > end) break;
+        if ((atype == 0x0020u /*XOR-MAPPED-ADDRESS*/ || atype == 0x0001u /*MAPPED-ADDRESS*/) &&
+            alen >= 8 && data[off + 1] == 0x01u /*IPv4*/) {
+            uint16_t port = static_cast<uint16_t>((data[off + 2] << 8) | data[off + 3]);
+            uint32_t ip   = (static_cast<uint32_t>(data[off + 4]) << 24) |
+                            (static_cast<uint32_t>(data[off + 5]) << 16) |
+                            (static_cast<uint32_t>(data[off + 6]) << 8) |
+                            static_cast<uint32_t>(data[off + 7]);
+            if (atype == 0x0020u) {
+                port ^= 0x2112u;
+                ip   ^= 0x2112A442u;
+            }
+            r.ok = true;
+            r.public_ip = ip;
+            r.public_port = port;
+            return r;
+        }
+        off += (static_cast<size_t>(alen) + 3u) & ~static_cast<size_t>(3u);
+    }
+    r.error = "No XOR-MAPPED-ADDRESS found in STUN response";
+    return r;
+}
+
+StunResult MeshOverlay::discover_public_endpoint(const std::string& stun_ip, uint16_t stun_port,
+                                                 uint16_t local_port, uint32_t timeout_ms) {
+    StunResult r;
+    r.server = stun_ip + ":" + std::to_string(stun_port);
+    uint32_t dst_ip = 0;
+    if (!parse_ipv4(stun_ip, dst_ip)) {
+        r.error = "Invalid STUN server IPv4: " + stun_ip;
+        return r;
+    }
+    UniqueSocket s = create_udp_socket(local_port, 0, false, true);
+    if (!s.valid()) {
+        r.error = "Unable to create UDP socket for STUN";
+        return r;
+    }
+    set_socket_recv_timeout(s.get(), timeout_ms);
+
+    uint8_t txid[12]{};
+    auto rk = generate_private_key();
+    std::memcpy(txid, rk.data(), 12);
+    auto req = stun_build_binding_request(txid);
+
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(stun_port);
+    dst.sin_addr.s_addr = htonl(dst_ip);
+    if (sendto(s.get(), reinterpret_cast<const char*>(req.data()), static_cast<int>(req.size()), 0,
+               reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) <= 0) {
+        r.error = "STUN sendto failed";
+        return r;
+    }
+
+    uint8_t buf[512]{};
+    sockaddr_in from{};
+    socklen_t flen = sizeof(from);
+    auto n = recvfrom(s.get(), reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                      reinterpret_cast<sockaddr*>(&from), &flen);
+    if (n <= 0) {
+        r.error = "STUN request timed out";
+        return r;
+    }
+    r = stun_parse_binding_response(buf, static_cast<size_t>(n), txid);
+    r.server = stun_ip + ":" + std::to_string(stun_port);
+    return r;
+}
+
+std::string MeshOverlay::build_upnp_add_port_mapping_soap(uint16_t ext_port, uint16_t int_port,
+                                                          const std::string& local_ip,
+                                                          const std::string& proto,
+                                                          const std::string& desc) {
+    return "<?xml version=\"1.0\"?>\r\n"
+           "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+           "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+           "<s:Body>"
+           "<u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">"
+           "<NewRemoteHost></NewRemoteHost>"
+           "<NewExternalPort>" + std::to_string(ext_port) + "</NewExternalPort>"
+           "<NewProtocol>" + proto + "</NewProtocol>"
+           "<NewInternalPort>" + std::to_string(int_port) + "</NewInternalPort>"
+           "<NewInternalClient>" + local_ip + "</NewInternalClient>"
+           "<NewEnabled>1</NewEnabled>"
+           "<NewPortMappingDescription>" + desc + "</NewPortMappingDescription>"
+           "<NewLeaseDuration>3600</NewLeaseDuration>"
+           "</u:AddPortMapping>"
+           "</s:Body></s:Envelope>";
+}
+
+bool MeshOverlay::upnp_request_port_mapping(uint16_t ext_port, uint16_t int_port,
+                                            const std::string& local_ip,
+                                            const std::string& proto,
+                                            uint32_t timeout_ms) {
+    // 1. SSDP M-SEARCH for InternetGatewayDevice / WANIPConnection
+    UniqueSocket s = create_udp_socket(0, 0, false, true);
+    if (!s.valid()) return false;
+    set_socket_recv_timeout(s.get(), timeout_ms);
+    const std::string msearch =
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        "MAN: \"ssdp:discover\"\r\n"
+        "MX: 1\r\n"
+        "ST: urn:schemas-upnp-org:service:WANIPConnection:1\r\n\r\n";
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(1900);
+    uint32_t mcast = 0;
+    parse_ipv4("239.255.255.250", mcast);
+    dst.sin_addr.s_addr = htonl(mcast);
+    if (sendto(s.get(), msearch.data(), static_cast<int>(msearch.size()), 0,
+               reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) <= 0) {
+        return false;
+    }
+
+    char buf[2048]{};
+    sockaddr_in from{};
+    socklen_t flen = sizeof(from);
+    auto n = recvfrom(s.get(), buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &flen);
+    if (n <= 0) return false;
+    std::string resp(buf, static_cast<size_t>(n));
+    // Extract LOCATION: http://host:port/path
+    auto loc_pos = resp.find("LOCATION:");
+    if (loc_pos == std::string::npos) loc_pos = resp.find("Location:");
+    if (loc_pos == std::string::npos) return false;
+    auto url_start = resp.find("http://", loc_pos);
+    if (url_start == std::string::npos) return false;
+    auto url_end = resp.find_first_of("\r\n", url_start);
+    std::string loc = resp.substr(url_start + 7, url_end == std::string::npos ? std::string::npos : (url_end - url_start - 7));
+    auto slash = loc.find('/');
+    std::string hostport = (slash == std::string::npos) ? loc : loc.substr(0, slash);
+    std::string host = hostport;
+    uint16_t port = 80;
+    auto colon = hostport.find(':');
+    if (colon != std::string::npos) {
+        host = hostport.substr(0, colon);
+        try { port = static_cast<uint16_t>(std::stoi(hostport.substr(colon + 1))); } catch (...) {}
+    }
+    uint32_t igd_ip = 0;
+    if (!parse_ipv4(host, igd_ip)) return false;
+
+    // 2. Fetch device XML to locate controlURL for WANIPConnection
+    auto http_exchange = [&](const std::string& req_str, std::string& out_reply) -> bool {
+        UniqueSocket tc(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        if (!tc.valid()) return false;
+        set_socket_recv_timeout(tc.get(), timeout_ms);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        a.sin_addr.s_addr = htonl(igd_ip);
+        if (connect(tc.get(), reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) return false;
+        if (send(tc.get(), req_str.data(), static_cast<int>(req_str.size()), 0) <= 0) return false;
+        char rb[4096];
+        for (;;) {
+            auto rn = recv(tc.get(), rb, sizeof(rb), 0);
+            if (rn <= 0) break;
+            out_reply.append(rb, static_cast<size_t>(rn));
+            if (out_reply.size() > 65536) break;
+        }
+        return !out_reply.empty();
+    };
+
+    std::string xml_path = (slash == std::string::npos) ? "/" : loc.substr(slash);
+    std::string xml_resp;
+    if (!http_exchange("GET " + xml_path + " HTTP/1.1\r\nHost: " + hostport + "\r\nConnection: close\r\n\r\n", xml_resp)) {
+        return false;
+    }
+    auto svc_pos = xml_resp.find("WANIPConnection");
+    if (svc_pos == std::string::npos) return false;
+    auto cu1 = xml_resp.find("<controlURL>", svc_pos);
+    auto cu2 = (cu1 != std::string::npos) ? xml_resp.find("</controlURL>", cu1) : std::string::npos;
+    if (cu1 == std::string::npos || cu2 == std::string::npos) return false;
+    std::string ctrl_url = xml_resp.substr(cu1 + 12, cu2 - (cu1 + 12));
+    if (ctrl_url.empty() || ctrl_url[0] != '/') ctrl_url = "/" + ctrl_url;
+
+    // 3. Send SOAP AddPortMapping request
+    std::string soap = build_upnp_add_port_mapping_soap(ext_port, int_port, local_ip, proto);
+    std::string post =
+        "POST " + ctrl_url + " HTTP/1.1\r\n"
+        "Host: " + hostport + "\r\n"
+        "Content-Type: text/xml; charset=\"utf-8\"\r\n"
+        "SOAPAction: \"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"\r\n"
+        "Content-Length: " + std::to_string(soap.size()) + "\r\n"
+        "Connection: close\r\n\r\n" + soap;
+    std::string soap_resp;
+    if (!http_exchange(post, soap_resp)) return false;
+    return soap_resp.find("200 OK") != std::string::npos;
+}
+
 std::string MeshOverlay::key_to_hex(const Key32& k) {
     static const char* hex = "0123456789abcdef";
     std::string out;

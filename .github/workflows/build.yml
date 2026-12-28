@@ -71,7 +71,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.6.0" }
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.7.0" }
 
           Copy-Item -Force "Output\StarNet-Setup-*.exe" "release-out\StarNet-Setup-$ver-Unified.exe"
           Copy-Item -Force "dist\linux\StarNet-linux-x86_64.tar.gz" "release-out\StarNet-$ver-linux-x86_64.tar.gz"
@@ -120,16 +120,24 @@ jobs:
           - **`StarNet-*-linux-x86_64.tar.gz`** — Native Linux x86_64 binaries.
           - **`SHA256SUMS.txt`** — SHA-256 verification checksums.
 
-          ### Highlights (v1.6.0 — Bulletproof Zero-MS-Service Autonomous 802.11 Wi-Fi Stack & Flyout)
-          - **From-Scratch Direct 802.11 Wi-Fi Driver & IEEE 802.11i Supplicant (Zero `WlanSvc` / `Location` / `Quick Settings` / `Dhcp` Dependency)**:
-            - Drives Wi-Fi hardware directly via `\\.\Ndisuio` using Native 802.11 (`OID_DOT11_*`, WDI-translated on Wi-Fi 6/6E/7) + NDIS 5.1 (`OID_802_11_*` on WinXP SP3).
-            - Pure zero-dependency C++20 cryptography (**SHA-1, SHA-256, MD5, HMAC, PBKDF2-HMAC-SHA1, AES-128, RFC 4493 AES-CMAC, RFC 3394 AES Key Wrap/Unwrap, IEEE 802.11i PRF-384/512 & KDF-SHA256**), Beacon/Probe IE parser & RSN builder, full **EAPOL-Key (`0x888E`) 4-Way Handshake + background Group Key (GTK) Rekey Responder**, hardware PTK/GTK key installation, and **AES-128-CTR + HMAC-SHA256 encrypted local Profile Vault**.
-            - Built-in from-scratch **RFC 2131 DHCPv4 Client** over raw L2 Ethernet/IPv4/UDP frames—acquires IPv4, gateway, and DNS even when Microsoft's `Dhcp` Client service is stopped.
-            - Upgraded drop-in `wlanapi_proxy.c` transparently serves third-party apps from StarNet's Direct 802.11 engine even when `WlanSvc` is stopped or disabled.
-          - **Bulletproof Taskbar Wi-Fi Flyout (Zero Explorer Dependency)**:
-            - Self-healing taskbar tray icons (auto-recovers on `TaskbarCreated` or silent Explorer icon drops), global **`Ctrl+Alt+W`** hotkey to summon the Wi-Fi Connect Flyout from anywhere even if `explorer.exe` is crashed/frozen, and a draggable always-on-top **Floating Wi-Fi Pill** (`--pill`, auto-enabled if `Shell_TrayWnd` is absent).
-            - Interactive **`802.11 Direct` / `Auto 802.11` / `WlanAPI`** engine switcher right inside the Wi-Fi flyout header, 1-click **Take Over Wi-Fi (Stop MS WlanSvc)**, and `--direct` / elevated relaunch support.
-          - **Full StarNet Stack Included**: Windows Explorer Shell Namespace Extension (`starnet_shell_ext.dll`), `iphlpapi`/`ws2_32` per-app binding proxies & boot-safe rollback, X25519 + ChaCha20-Poly1305 encrypted UDP mesh, DNS Ad-Blocker, Multi-WAN failover, Software KVM, Win11 PnP Rescue, WinRT Mobile Hotspot, 64-bit counters, multi-GB streaming transfers, and native GDI Wi-Fi QR codes.
+          ### Highlights (v1.7.0 — Hardened Adapter/Wi-Fi Detection, WPA3-SAE P-256, Wi-Fi 6E/7, DNSCrypt v2, STUN/UPnP Mesh, Per-App QoS & LAN Web UI)
+          - **Hardened Real-World Adapter & Wi-Fi Network Detection (Win11 24H2 / Modern WDI / WinXP SP3 / Linux)**:
+            - Fixed `OID_DOT11_ENUM_BSS_LIST`, `OID_DOT11_ENUM_ASSOCIATION_INFO`, and `OID_DOT11_DESIRED_SSID_LIST` queries to pre-populate `NDIS_OBJECT_HEADER { 0x80, 1, sizeof(...) }` required by modern Windows 10/11 WDI (`wdiwifi.sys`) miniports.
+            - Cross-referenced `GetAdaptersAddresses` (`IF_TYPE_IEEE80211`) GUIDs + Intel AX/BE/Killer, MediaTek MT79*, Realtek RTL88*/8852, and Qualcomm FastConnect descriptions so no Wi-Fi NIC is ever missed.
+            - Always surfaces `WlanGetNetworkBssList` beacons (with raw IE parsing) even when Win11 24H2 blocks `WlanGetAvailableNetworkList`, retries with `dwFlags=0` for WinXP SP3 `wlanapi.dll` v1, handles both MHz & kHz center frequencies (including 6 GHz ch 2), and automatically triggers Direct NDIS scan fallback.
+            - Unified `INetHal` `wifi-mode` persistence and added Linux sysfs wireless/MTU/speed detection + `/proc/net/wireless` scanning.
+          - **WPA3-SAE Dragonfly (NIST P-256 ECC) & Wi-Fi 4/5/6/6E/7 Spectrum Intelligence**:
+            - Pure zero-dependency portable 32-bit-limb NIST P-256 (`secp256r1`) Solinas ECC + IEEE 802.11-2020 WPA3-SAE Dragonfly (Hunt-and-Peck + H2E PWE, Commit/Confirm, KCK/PMK/PMKID).
+            - Full HT/VHT/HE/EHT beacon IE parsing (`Wi-Fi 4/5/6/6E/7` generation, 20/40/80/160/320 MHz channel width, 6 GHz channel mapping) + 2.4 / 5 / 6 GHz **Channel Congestion Analyzer** (`starnet wifi channels` & Flyout `Ch` graph).
+            - Autonomous **Auto-Connect & Priority Roaming Watchdog** (`starnet wifi autoroam`), live Wireshark-compatible **`.pcap` Capture** (`starnet wifi pcap`), and per-adapter **MAC Override / Randomization** (`starnet wifi mac`).
+          - **Encrypted DNS, NAT-Traversing Mesh, Per-App QoS/Kill-Switch, Encrypted Backups & LAN Web Control Panel**:
+            - Native **DNSCrypt v2** (`X25519` + `XChaCha20-Poly1305` over UDP, works even on Windows XP SP3!) + **DNS-over-HTTPS (DoH)** (`starnet dnscrypt`).
+            - Zero-dependency **RFC 5389 STUN** public endpoint discovery + **UPnP-IGD** SOAP `AddPortMapping` (`starnet mesh nat`).
+            - Per-app token-bucket **QoS Bandwidth Limiter (`--max-kbps`)**, **`--block-all` Firewall Kill-Switch**, and live RX/TX stats in `starnet_ws2_32_proxy.dll`.
+            - Mobile-friendly dark-mode **LAN Web Control Panel** (`http://<node>:47891/_starnet/`) with optional Pairing PIN protection and command allowlist, plus PBKDF2 + AES-128-CTR + HMAC-SHA256 **`.snbak` Encrypted Config/Vault Backup & Restore** (`starnet backup` / `restore`).
+          - **Taskbar Wi-Fi Flyout UX Upgrades & 400-Iteration Fuzz Hardening**:
+            - Live Channel Congestion graph view, Captive Portal auto-detector banner (`Sign In`), Wi-Fi 4/5/6/6E/7 + MHz width badges, Per-Network Quick Settings (`Auto`, `RandMAC`, `Metered`), Floating Pill live signal bar + screen-edge snapping, and full keyboard navigation (`Up`/`Down`/`Enter`/`Esc`/`F5`/`Tab`).
+            - Verified with 22 automated suites (including 400-iteration malformed-packet fuzzing), ASan/LSan/UBSan zero-leak checks, and zero-Vista+-imports PE audit across all 9 Windows XP SP3 binaries.
           '@
           $notes = $notesTemplate.Replace('__TAG__', $tag)
           $notes | Set-Content -Encoding UTF8 release-notes.md

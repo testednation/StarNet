@@ -7,11 +7,15 @@
 #include <cstddef>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <windows.h>
 #include <winioctl.h>
 #endif
@@ -37,6 +41,9 @@ bool NdisDirectWifiEngine::disconnect(const std::string&) { return false; }
 std::optional<DhcpClientLease> NdisDirectWifiEngine::acquire_dhcp_lease_l2(const std::string&, const uint8_t[6], uint32_t) {
     return std::nullopt;
 }
+void NdisDirectWifiEngine::set_auto_roam(bool enable, INetHal*) { auto_roam_running_.store(enable); }
+bool NdisDirectWifiEngine::start_pcap_capture(const std::string& path) { return pcap_.open(path); }
+void NdisDirectWifiEngine::stop_pcap_capture() { pcap_.close(); }
 void NdisDirectWifiEngine::stop_rekey_thread() {}
 
 #else
@@ -356,12 +363,26 @@ bool ensure_ndisuio_kernel_driver_loaded() {
     // Start ONLY the lightweight stateless kernel Ndisuio I/O bridge (NOT WlanSvc!)
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, L"Ndisuio", SERVICE_START | SERVICE_QUERY_STATUS);
+    SC_HANDLE svc = OpenServiceW(scm, L"Ndisuio", SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG);
+    if (!svc) svc = OpenServiceW(scm, L"Ndisuio", SERVICE_START | SERVICE_QUERY_STATUS);
     bool started = false;
     if (svc) {
-        if (StartServiceW(svc, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+        if (!StartServiceW(svc, 0, nullptr)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_SERVICE_ALREADY_RUNNING) {
+                started = true;
+            } else if (err == ERROR_SERVICE_DISABLED) {
+                if (ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
+                                         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+                    if (StartServiceW(svc, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+                        started = true;
+                        Sleep(150);
+                    }
+                }
+            }
+        } else {
             started = true;
-            Sleep(120);
+            Sleep(150);
         }
         CloseServiceHandle(svc);
     }
@@ -386,18 +407,29 @@ bool bind_ndisuio_device(HANDLE h, const std::string& device_name_utf8) {
     if (h == INVALID_HANDLE_VALUE || device_name_utf8.empty()) return false;
     std::wstring wdev = utf8_to_wide_local(device_name_utf8);
     DWORD bytes = 0;
+    if (DeviceIoControl(h, kIoctlNdisuioOpenDevice,
+                        const_cast<wchar_t*>(wdev.c_str()),
+                        static_cast<DWORD>(wdev.size() * sizeof(wchar_t)),
+                        nullptr, 0, &bytes, nullptr) != FALSE) {
+        return true;
+    }
+    // Retry with null terminator included for NDISUIO variants that expect NUL-terminated length
     return DeviceIoControl(h, kIoctlNdisuioOpenDevice,
                            const_cast<wchar_t*>(wdev.c_str()),
-                           static_cast<DWORD>(wdev.size() * sizeof(wchar_t)),
+                           static_cast<DWORD>((wdev.size() + 1) * sizeof(wchar_t)),
                            nullptr, 0, &bytes, nullptr) != FALSE;
 }
 
-bool ndisuio_query_oid(HANDLE h, ULONG oid, std::vector<uint8_t>& out_data, size_t initial_cap = 4096) {
+bool ndisuio_query_oid_with_init(HANDLE h, ULONG oid, const void* init_data, size_t init_len,
+                                 std::vector<uint8_t>& out_data, size_t initial_cap = 4096) {
     if (h == INVALID_HANDLE_VALUE) return false;
-    size_t cap = std::max<size_t>(initial_cap, 16);
+    size_t cap = std::max<size_t>(std::max<size_t>(initial_cap, init_len), 16);
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::vector<uint8_t> buf(4 + cap, 0);
         std::memcpy(buf.data(), &oid, 4);
+        if (init_data && init_len > 0) {
+            std::memcpy(buf.data() + 4, init_data, init_len);
+        }
         DWORD returned = 0;
         if (DeviceIoControl(h, kIoctlNdisuioQueryOidValue,
                             buf.data(), static_cast<DWORD>(buf.size()),
@@ -419,6 +451,25 @@ bool ndisuio_query_oid(HANDLE h, ULONG oid, std::vector<uint8_t>& out_data, size
         return false;
     }
     return false;
+}
+
+bool ndisuio_query_oid(HANDLE h, ULONG oid, std::vector<uint8_t>& out_data, size_t initial_cap = 4096) {
+    return ndisuio_query_oid_with_init(h, oid, nullptr, 0, out_data, initial_cap);
+}
+
+// Required by NDIS 6 / WDI miniports (wdiwifi.sys) for OID_DOT11_ENUM_BSS_LIST,
+// OID_DOT11_ENUM_ASSOCIATION_INFO, and OID_DOT11_DESIRED_SSID_LIST!
+bool ndisuio_query_oid_header(HANDLE h, ULONG oid, UCHAR revision, USHORT hdr_size,
+                              std::vector<uint8_t>& out_data, size_t initial_cap = 4096) {
+    NdisObjHeader hdr{};
+    hdr.Type = kNdisObjectTypeDefault;
+    hdr.Revision = revision;
+    hdr.Size = hdr_size;
+    if (ndisuio_query_oid_with_init(h, oid, &hdr, sizeof(hdr), out_data, initial_cap)) {
+        return true;
+    }
+    // Fallback for legacy/custom miniports that don't validate input header
+    return ndisuio_query_oid(h, oid, out_data, initial_cap);
 }
 
 bool ndisuio_set_oid(HANDLE h, ULONG oid, const void* data, size_t len) {
@@ -593,14 +644,44 @@ bool install_ndis5_key(HANDLE h, const uint8_t bssid[6], uint32_t key_idx, const
 bool looks_like_wifi_descr(const std::string& desc) {
     std::string lo = desc;
     std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (lo.find("virtual") != std::string::npos || lo.find("direct") != std::string::npos ||
+    if (lo.find("virtual") != std::string::npos || lo.find("wi-fi direct") != std::string::npos ||
         lo.find("bluetooth") != std::string::npos || lo.find("wan miniport") != std::string::npos) {
         return false;
     }
     return lo.find("wi-fi") != std::string::npos || lo.find("wifi") != std::string::npos ||
            lo.find("wireless") != std::string::npos || lo.find("802.11") != std::string::npos ||
            lo.find("wlan") != std::string::npos || lo.find("ax20") != std::string::npos ||
-           lo.find("ax21") != std::string::npos || lo.find("be20") != std::string::npos;
+           lo.find("ax21") != std::string::npos || lo.find("be20") != std::string::npos ||
+           lo.find("mt79") != std::string::npos || lo.find("rtl88") != std::string::npos ||
+           lo.find("8852") != std::string::npos || lo.find("fastconnect") != std::string::npos ||
+           lo.find("killer") != std::string::npos || lo.find("atheros") != std::string::npos ||
+           lo.find("centrino") != std::string::npos || lo.find("ac-9") != std::string::npos ||
+           lo.find("ac-8") != std::string::npos || lo.find("ac-7") != std::string::npos;
+}
+
+std::string to_upper_ascii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::unordered_set<std::string> collect_iphlp_wifi_guids() {
+    std::unordered_set<std::string> guids;
+    ULONG sz = 65536;
+    std::vector<uint8_t> buf(sz);
+    ULONG rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr,
+                                    reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &sz);
+    if (rc == ERROR_BUFFER_OVERFLOW && sz > 0) {
+        buf.resize(sz);
+        rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr,
+                                  reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &sz);
+    }
+    if (rc != NO_ERROR) return guids;
+    for (auto* aa = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()); aa != nullptr; aa = aa->Next) {
+        if (aa->IfType == IF_TYPE_IEEE80211 && aa->AdapterName) {
+            guids.insert(to_upper_ascii(extract_guid_from_device_name(aa->AdapterName)));
+        }
+    }
+    return guids;
 }
 
 } // namespace
@@ -608,7 +689,60 @@ bool looks_like_wifi_descr(const std::string& desc) {
 NdisDirectWifiEngine::NdisDirectWifiEngine() = default;
 
 NdisDirectWifiEngine::~NdisDirectWifiEngine() {
+    set_auto_roam(false, nullptr);
     stop_rekey_thread();
+    stop_pcap_capture();
+}
+
+bool NdisDirectWifiEngine::start_pcap_capture(const std::string& path) {
+    return pcap_.open(path);
+}
+
+void NdisDirectWifiEngine::stop_pcap_capture() {
+    pcap_.close();
+}
+
+void NdisDirectWifiEngine::set_auto_roam(bool enable, INetHal* hal_for_ip_config) {
+    if (!enable) {
+        auto_roam_running_.store(false);
+        if (auto_roam_thread_.joinable()) auto_roam_thread_.join();
+        return;
+    }
+    if (auto_roam_running_.exchange(true)) return;
+    auto_roam_hal_ = hal_for_ip_config;
+    auto_roam_thread_ = std::thread([this]() {
+        while (auto_roam_running_.load()) {
+            for (int i = 0; i < 60 && auto_roam_running_.load(); ++i) Sleep(250);
+            if (!auto_roam_running_.load()) break;
+            auto adapters = list_wifi_adapters();
+            bool any_connected = false;
+            for (const auto& ad : adapters) {
+                if (ad.media_connected) any_connected = true;
+            }
+            if (any_connected || adapters.empty()) continue;
+            auto profiles = vault_.list_profiles();
+            if (profiles.empty()) continue;
+            auto nets = scan_networks(true);
+            // Pick highest-priority (then strongest-signal) visible auto-connect profile
+            const VaultWifiProfile* best_prof = nullptr;
+            uint32_t best_sig = 0;
+            for (const auto& n : nets) {
+                for (const auto& p : profiles) {
+                    if (!p.auto_connect || p.ssid != n.ssid) continue;
+                    if (!best_prof || p.priority > best_prof->priority ||
+                        (p.priority == best_prof->priority && n.signal_quality > best_sig)) {
+                        best_prof = &p;
+                        best_sig = n.signal_quality;
+                    }
+                }
+            }
+            if (best_prof) {
+                log_info("Direct80211", "Auto-Roam connecting to saved profile '" + best_prof->ssid + "'");
+                connect(best_prof->ssid, best_prof->passphrase, best_prof->auth,
+                        best_prof->hidden, auto_roam_hal_, nullptr);
+            }
+        }
+    });
 }
 
 void NdisDirectWifiEngine::stop_rekey_thread() {
@@ -640,6 +774,8 @@ std::vector<NdisWifiAdapter> NdisDirectWifiEngine::list_wifi_adapters() {
     std::vector<NdisWifiAdapter> out;
     HANDLE h_enum = open_ndisuio_handle(false);
     if (h_enum == INVALID_HANDLE_VALUE) return out;
+
+    auto iphlp_wifi_guids = collect_iphlp_wifi_guids();
 
     DWORD unused = 0;
     DeviceIoControl(h_enum, kIoctlNdisuioBindWait, nullptr, 0, nullptr, 0, &unused, nullptr);
@@ -678,10 +814,12 @@ std::vector<NdisWifiAdapter> NdisDirectWifiEngine::list_wifi_adapters() {
             continue;
         }
 
+        std::string dev_guid = extract_guid_from_device_name(dev_name);
+        bool is_wifi = (iphlp_wifi_guids.count(to_upper_ascii(dev_guid)) > 0);
+
         // Check physical medium for Wireless LAN / Native 802.11
-        bool is_wifi = false;
         std::vector<uint8_t> oid_out;
-        if (ndisuio_query_oid(h_nic, kOidGenPhysicalMediumEx, oid_out, 16) && oid_out.size() >= 4) {
+        if (!is_wifi && ndisuio_query_oid(h_nic, kOidGenPhysicalMediumEx, oid_out, 16) && oid_out.size() >= 4) {
             ULONG pm = 0;
             std::memcpy(&pm, oid_out.data(), 4);
             if (pm == kNdisPhysMediumWirelessLan || pm == kNdisPhysMediumNative80211) is_wifi = true;
@@ -695,14 +833,18 @@ std::vector<NdisWifiAdapter> NdisDirectWifiEngine::list_wifi_adapters() {
         // Probe Native 802.11 (OID_DOT11_CURRENT_OPERATION_MODE) and NDIS 5.1 (OID_802_11_SSID)
         bool has_dot11 = ndisuio_query_oid(h_nic, kOidDot11CurrentOpMode, oid_out, 32);
         bool has_ndis5 = ndisuio_query_oid(h_nic, kOid80211Ssid, oid_out, 64);
-        if (has_dot11 || (has_ndis5 && looks_like_wifi_descr(descr))) {
+        if (has_dot11 || (has_ndis5 && looks_like_wifi_descr(descr)) || looks_like_wifi_descr(descr)) {
             is_wifi = true;
+        }
+        // If confirmed Wi-Fi via IF_TYPE_IEEE80211 but opmode probe failed, still allow dot11 BSS query
+        if (is_wifi && !has_dot11 && !has_ndis5) {
+            has_dot11 = true;
         }
 
         if (is_wifi) {
             NdisWifiAdapter ad;
             ad.device_name = dev_name;
-            ad.guid = extract_guid_from_device_name(dev_name);
+            ad.guid = dev_guid;
             ad.description = descr;
             ad.supports_dot11 = has_dot11;
             ad.supports_ndis5 = has_ndis5;
@@ -722,7 +864,9 @@ std::vector<NdisWifiAdapter> NdisDirectWifiEngine::list_wifi_adapters() {
                 if (ndisuio_query_oid(h_nic, kOidDot11NicPowerState, oid_out, 16) && !oid_out.empty()) {
                     ad.sw_radio_on = (oid_out[0] != 0);
                 }
-                if (ndisuio_query_oid(h_nic, kOidDot11EnumAssocInfo, oid_out, 1024) &&
+                if (ndisuio_query_oid_header(h_nic, kOidDot11EnumAssocInfo, 1,
+                                             static_cast<USHORT>(sizeof(StarDot11AssocInfoList)),
+                                             oid_out, 1024) &&
                     oid_out.size() >= sizeof(StarDot11AssocInfoList)) {
                     const auto* al = reinterpret_cast<const StarDot11AssocInfoList*>(oid_out.data());
                     if (al->uNumOfEntries > 0 && al->dot11AssocInfo[0].dot11AssociationState == 3) {
@@ -730,7 +874,9 @@ std::vector<NdisWifiAdapter> NdisDirectWifiEngine::list_wifi_adapters() {
                         ad.media_connected = true;
                     }
                 }
-                if (ndisuio_query_oid(h_nic, kOidDot11DesiredSsidList, oid_out, 256) &&
+                if (ndisuio_query_oid_header(h_nic, kOidDot11DesiredSsidList, 1,
+                                             static_cast<USHORT>(sizeof(StarDot11SsidList)),
+                                             oid_out, 256) &&
                     oid_out.size() >= sizeof(StarDot11SsidList)) {
                     const auto* sl = reinterpret_cast<const StarDot11SsidList*>(oid_out.data());
                     if (sl->uNumOfEntries > 0 && sl->SSIDs[0].uSSIDLength > 0 && sl->SSIDs[0].uSSIDLength <= 32) {
@@ -846,10 +992,13 @@ std::vector<WifiNetwork> NdisDirectWifiEngine::scan_networks(bool active_trigger
             continue;
         }
 
-        // 1. NDIS 6 Native 802.11 BSS enumeration (OID_DOT11_ENUM_BSS_LIST)
+        // 1. NDIS 6 Native 802.11 BSS enumeration (OID_DOT11_ENUM_BSS_LIST) with required NDIS_OBJECT_HEADER!
         bool parsed_any = false;
         std::vector<uint8_t> raw;
-        if (ad.supports_dot11 && ndisuio_query_oid(h, kOidDot11EnumBssList, raw, 65536) &&
+        if (ad.supports_dot11 &&
+            ndisuio_query_oid_header(h, kOidDot11EnumBssList, 1,
+                                     static_cast<USHORT>(sizeof(StarDot11ByteArray)),
+                                     raw, 65536) &&
             raw.size() >= offsetof(StarDot11ByteArray, ucBuffer)) {
             const auto* arr = reinterpret_cast<const StarDot11ByteArray*>(raw.data());
             const size_t data_len = std::min<size_t>(
@@ -859,43 +1008,53 @@ std::vector<WifiNetwork> NdisDirectWifiEngine::scan_networks(bool active_trigger
             size_t off = 0;
 
             while (off + offsetof(StarDot11BssEntry, ucBuffer) <= data_len) {
-                const auto* e = reinterpret_cast<const StarDot11BssEntry*>(base + off);
+                StarDot11BssEntry e{};
                 const size_t entry_hdr = offsetof(StarDot11BssEntry, ucBuffer);
-                if (e->uBufferLength > data_len - off - entry_hdr) break;
+                std::memcpy(&e, base + off, entry_hdr);
+                if (e.uBufferLength > data_len - off - entry_hdr) break;
 
-                auto parsed = parse_beacon_ies(e->ucBuffer, e->uBufferLength);
+                const uint8_t* ie_ptr = base + off + entry_hdr;
+                auto parsed = parse_beacon_ies(ie_ptr, e.uBufferLength);
                 if (!parsed.ssid.empty()) {
                     parsed_any = true;
                     WifiNetwork w;
                     w.ssid = parsed.ssid;
-                    w.signal_quality = (e->uLinkQuality > 0 && e->uLinkQuality <= 100)
-                        ? e->uLinkQuality
-                        : rssi_to_signal_quality(e->lRSSI);
+                    w.rssi_dbm = e.lRSSI;
+                    w.signal_quality = (e.uLinkQuality > 0 && e.uLinkQuality <= 100)
+                        ? e.uLinkQuality
+                        : rssi_to_signal_quality(e.lRSSI);
                     w.auth = parsed.auth_string();
                     w.cipher = parsed.cipher_string();
-                    w.secured = (w.auth != "OPEN") || ((e->usCapabilityInformation & 0x0010u) != 0);
+                    w.secured = (w.auth != "OPEN") || ((e.usCapabilityInformation & 0x0010u) != 0);
                     if (w.secured && w.auth == "OPEN") {
                         w.auth = "WEP";
                         w.cipher = "WEP";
                     }
-                    freq_khz_to_band_channel(e->PhySpecificInfo.uChCenterFrequency, w.band, w.channel);
+                    freq_khz_to_band_channel(e.PhySpecificInfo.uChCenterFrequency, w.band, w.channel);
                     if (w.channel == 0 && parsed.ds_channel > 0) {
                         w.channel = parsed.ds_channel;
                         if (w.band.empty()) w.band = (w.channel <= 14) ? "2.4GHz" : "5GHz";
                     }
-                    w.bssid = format_mac_colon(e->dot11BSSID);
+                    if (parsed.has_6ghz_op && w.band.empty()) w.band = "6GHz";
+                    w.wifi_gen = parsed.wifi_generation(w.band);
+                    w.channel_width_mhz = parsed.channel_width_mhz;
+                    w.bssid = format_mac_colon(e.dot11BSSID);
                     w.connectable = true;
 
                     bool bssid_match = (ad.media_connected &&
                                         std::memcmp(ad.associated_bssid, kZeroMac, 6) != 0 &&
-                                        std::memcmp(ad.associated_bssid, e->dot11BSSID, 6) == 0);
+                                        std::memcmp(ad.associated_bssid, e.dot11BSSID, 6) == 0);
                     bool ssid_match = (ad.media_connected && !ad.associated_ssid.empty() && ad.associated_ssid == w.ssid);
                     bool local_match = (ad.media_connected && !known_active_ssid.empty() && known_active_ssid == w.ssid);
                     w.connected = bssid_match || ssid_match || local_match;
 
-                    if (saved_map.count(w.ssid) > 0) {
+                    auto sm = saved_map.find(w.ssid);
+                    if (sm != saved_map.end()) {
                         w.has_profile = true;
                         w.profile_name = w.ssid;
+                        w.auto_connect = sm->second.auto_connect;
+                        w.metered = sm->second.metered;
+                        w.randomize_mac = sm->second.randomize_mac;
                     }
 
                     auto dit = dedup.find(w.ssid);
@@ -903,21 +1062,43 @@ std::vector<WifiNetwork> NdisDirectWifiEngine::scan_networks(bool active_trigger
                         dedup[w.ssid] = std::move(w);
                     } else {
                         if (w.connected) dit->second.connected = true;
-                        if (w.has_profile) { dit->second.has_profile = true; dit->second.profile_name = w.ssid; }
+                        if (w.has_profile) {
+                            dit->second.has_profile = true;
+                            dit->second.profile_name = w.ssid;
+                            dit->second.auto_connect = w.auto_connect;
+                            dit->second.metered = w.metered;
+                            dit->second.randomize_mac = w.randomize_mac;
+                        }
                         if (w.signal_quality > dit->second.signal_quality) {
                             dit->second.signal_quality = w.signal_quality;
+                            dit->second.rssi_dbm = w.rssi_dbm;
                             if (!w.band.empty()) dit->second.band = w.band;
                             if (w.channel) dit->second.channel = w.channel;
                             if (!w.bssid.empty()) dit->second.bssid = w.bssid;
+                            if (!w.wifi_gen.empty()) dit->second.wifi_gen = w.wifi_gen;
+                            if (w.channel_width_mhz > dit->second.channel_width_mhz) {
+                                dit->second.channel_width_mhz = w.channel_width_mhz;
+                            }
                         }
                     }
                 }
 
-                // Entries are aligned to 4-byte boundary in DOT11_BYTE_ARRAY
-                size_t step = entry_hdr + e->uBufferLength;
-                step = (step + 3u) & ~static_cast<size_t>(3u);
-                if (step == 0) break;
-                off += step;
+                // Entries in DOT11_BYTE_ARRAY are contiguous or 4-byte padded depending on miniport
+                size_t raw_step = entry_hdr + e.uBufferLength;
+                size_t aligned_step = (raw_step + 3u) & ~static_cast<size_t>(3u);
+                if (raw_step == 0) break;
+                if (aligned_step != raw_step && off + aligned_step + entry_hdr <= data_len) {
+                    // Check if aligned entry looks valid (reasonable RSSI or uBufferLength), else use raw_step
+                    StarDot11BssEntry peek{};
+                    std::memcpy(&peek, base + off + aligned_step, entry_hdr);
+                    if (peek.uBufferLength > 0 && peek.uBufferLength <= data_len - off - aligned_step - entry_hdr) {
+                        off += aligned_step;
+                    } else {
+                        off += raw_step;
+                    }
+                } else {
+                    off += raw_step;
+                }
             }
         }
 
@@ -1005,11 +1186,13 @@ std::optional<DhcpClientLease> NdisDirectWifiEngine::acquire_dhcp_lease_l2(const
 
     // Phase 1: DISCOVER -> OFFER
     for (int retry = 0; retry < 3 && !offer.has_value(); ++retry) {
+        if (pcap_.is_open()) pcap_.write_packet(disc_frame.data(), disc_frame.size());
         ndisuio_write_frame(h, disc_frame.data(), disc_frame.size());
         auto step_end = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(1400));
         while (std::chrono::steady_clock::now() < step_end) {
             std::vector<uint8_t> rx;
             if (!ndisuio_read_frame_timeout(h, rx, 350)) continue;
+            if (pcap_.is_open()) pcap_.write_packet(rx.data(), rx.size());
             std::vector<uint8_t> dhcp_rx;
             if (!DhcpClientProtocol::unwrap_l2_dhcp_reply(rx.data(), rx.size(), mac, dhcp_rx)) continue;
             auto parsed = DhcpClientProtocol::parse_reply(dhcp_rx.data(), dhcp_rx.size(), xid);
@@ -1031,11 +1214,13 @@ std::optional<DhcpClientLease> NdisDirectWifiEngine::acquire_dhcp_lease_l2(const
 
     std::optional<DhcpClientLease> ack;
     for (int retry = 0; retry < 3 && !ack.has_value(); ++retry) {
+        if (pcap_.is_open()) pcap_.write_packet(req_frame.data(), req_frame.size());
         ndisuio_write_frame(h, req_frame.data(), req_frame.size());
         auto step_end = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(1400));
         while (std::chrono::steady_clock::now() < step_end) {
             std::vector<uint8_t> rx;
             if (!ndisuio_read_frame_timeout(h, rx, 350)) continue;
+            if (pcap_.is_open()) pcap_.write_packet(rx.data(), rx.size());
             std::vector<uint8_t> dhcp_rx;
             if (!DhcpClientProtocol::unwrap_l2_dhcp_reply(rx.data(), rx.size(), mac, dhcp_rx)) continue;
             auto parsed = DhcpClientProtocol::parse_reply(dhcp_rx.data(), dhcp_rx.size(), xid);
@@ -1251,6 +1436,7 @@ WifiConnectResult NdisDirectWifiEngine::connect(const std::string& ssid,
         while (std::chrono::steady_clock::now() < hs_deadline) {
             std::vector<uint8_t> rx;
             if (!ndisuio_read_frame_timeout(h_eapol, rx, 500)) continue;
+            if (pcap_.is_open()) pcap_.write_packet(rx.data(), rx.size());
 
             auto step = sup->process_rx_frame(rx.data(), rx.size());
             if (!step.consumed) continue;
@@ -1259,6 +1445,7 @@ WifiConnectResult NdisDirectWifiEngine::connect(const std::string& ssid,
                 report(step.status);
             }
             if (step.send_frame && !step.tx_frame.empty()) {
+                if (pcap_.is_open()) pcap_.write_packet(step.tx_frame.data(), step.tx_frame.size());
                 ndisuio_write_frame(h_eapol, step.tx_frame.data(), step.tx_frame.size());
             }
             if (step.ptk_installed) {
@@ -1310,9 +1497,11 @@ WifiConnectResult NdisDirectWifiEngine::connect(const std::string& ssid,
             while (rekey_running_.load()) {
                 std::vector<uint8_t> rx;
                 if (!ndisuio_read_frame_timeout(h_eapol, rx, 250)) continue;
+                if (pcap_.is_open()) pcap_.write_packet(rx.data(), rx.size());
                 auto step = sup->process_rx_frame(rx.data(), rx.size());
                 if (!step.consumed) continue;
                 if (step.send_frame && !step.tx_frame.empty()) {
+                    if (pcap_.is_open()) pcap_.write_packet(step.tx_frame.data(), step.tx_frame.size());
                     ndisuio_write_frame(h_eapol, step.tx_frame.data(), step.tx_frame.size());
                 }
                 if (step.gtk_installed) {

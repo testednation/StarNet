@@ -78,15 +78,29 @@ public:
     WifiProfileVault& vault() { return vault_; }
     const WifiProfileVault& vault() const { return vault_; }
 
-    // Stop any background GTK rekey responder thread
+    // Autonomous Auto-Connect & Multi-AP Roaming Watchdog (Zero WlanSvc!)
+    void set_auto_roam(bool enable, INetHal* hal_for_ip_config = nullptr);
+    bool is_auto_roam_enabled() const { return auto_roam_running_.load(); }
+
+    // Live .pcap packet capture of L2 EAPOL & DHCP frames from \\.\Ndisuio (Zero Npcap!)
+    bool start_pcap_capture(const std::string& path);
+    void stop_pcap_capture();
+    bool is_pcap_active() const { return pcap_.is_open(); }
+    uint64_t pcap_packet_count() const { return pcap_.packet_count(); }
+
+    // Stop any background GTK rekey / auto-roam threads
     void stop_rekey_thread();
 
 private:
     WifiProfileVault vault_;
+    PcapWriter pcap_;
     std::mutex mu_;
     std::atomic<bool> rekey_running_{false};
     std::thread rekey_thread_;
     void* rekey_handle_ = nullptr; // HANDLE on Win32
+    std::atomic<bool> auto_roam_running_{false};
+    std::thread auto_roam_thread_;
+    INetHal* auto_roam_hal_ = nullptr;
     std::string active_ssid_;
     uint8_t active_bssid_[6]{};
 };

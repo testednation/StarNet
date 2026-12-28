@@ -3,6 +3,7 @@
 #include "starnet/socket_util.hpp"
 #include "starnet/types.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -16,6 +17,18 @@
 
 namespace starnet {
 
+struct DnsCryptStamp {
+    bool valid = false;
+    uint8_t proto = 0; // 0x01 = DNSCrypt, 0x02 = DoH
+    std::string addr;  // IP:port
+    uint16_t port = 443;
+    std::array<uint8_t, 32> resolver_pk{};
+    std::array<uint8_t, 8> client_magic{};
+    std::string provider_name;
+    std::string doh_host;
+    std::string doh_path;
+};
+
 struct DnsConfig {
     uint16_t listen_port = STARNET_DNS_PORT;
     uint32_t bind_ip = 0; // 0 = INADDR_ANY
@@ -23,6 +36,9 @@ struct DnsConfig {
     std::vector<std::string> upstreams = {"1.1.1.1", "8.8.8.8"};
     uint32_t upstream_timeout_ms = 1500;
     bool enable_adblock = false;
+    bool enable_encrypted_dns = false;
+    std::string doh_url; // e.g. "https://1.1.1.1/dns-query"
+    DnsCryptStamp dnscrypt{};
 };
 
 struct DnsQueryLogEntry {
@@ -63,6 +79,21 @@ public:
     uint64_t total_queries_count() const { return total_queries_.load(); }
     std::vector<DnsQueryLogEntry> recent_queries() const;
 
+    // Zero-dependency Encrypted DNS: DNSCrypt v2 (X25519 + XChaCha20-Poly1305) & DoH
+    void set_encrypted_dns(bool enabled, const std::string& stamp_or_doh_url = "");
+    bool encrypted_dns_enabled() const { return encrypted_dns_enabled_.load(); }
+    std::string encrypted_dns_status() const;
+    static DnsCryptStamp parse_sdns_stamp(const std::string& stamp);
+    static std::vector<uint8_t> dnscrypt_seal_query(const std::array<uint8_t, 8>& client_magic,
+                                                    const std::array<uint8_t, 32>& client_sk,
+                                                    const std::array<uint8_t, 32>& resolver_pk,
+                                                    const uint8_t client_nonce[12],
+                                                    const uint8_t* dns_query, size_t query_len);
+    static std::optional<std::vector<uint8_t>> dnscrypt_unseal_response(const std::array<uint8_t, 32>& client_sk,
+                                                                        const std::array<uint8_t, 32>& resolver_pk,
+                                                                        const uint8_t expected_client_nonce[12],
+                                                                        const uint8_t* resp, size_t resp_len);
+
     // Pure wire-format query handler (usable directly in unit tests)
     std::optional<std::vector<uint8_t>> handle_query(const uint8_t* query, size_t len, bool allow_upstream = true);
 
@@ -79,6 +110,8 @@ private:
     void serve_loop();
     void record_query_log(const std::string& domain, uint16_t qtype, bool blocked);
     std::optional<std::vector<uint8_t>> forward_to_upstream(const uint8_t* query, size_t len) const;
+    std::optional<std::vector<uint8_t>> forward_dnscrypt(const uint8_t* query, size_t len) const;
+    std::optional<std::vector<uint8_t>> forward_doh(const uint8_t* query, size_t len) const;
     static std::string normalize_name(std::string name);
 
     DnsConfig cfg_{};
@@ -91,8 +124,10 @@ private:
     std::vector<DnsQueryLogEntry> query_log_;
 
     std::atomic<bool> adblock_enabled_{false};
+    std::atomic<bool> encrypted_dns_enabled_{false};
     std::atomic<uint64_t> blocked_queries_{0};
     std::atomic<uint64_t> total_queries_{0};
+    std::atomic<uint64_t> encrypted_queries_{0};
 
     UniqueSocket sock_;
     std::atomic<bool> running_{false};

@@ -54,12 +54,15 @@ public:
     // Verify all active swaps (detect Windows Update / SFC overwrites) and optionally re-apply
     std::vector<SwapResult> verify_and_repair(bool repair = false);
 
-    // Per-app split-tunnel / NIC binding (app-local ws2_32.dll proxy + starnet_app_policy.ini, no System32 edits)
+    // Per-app split-tunnel / NIC binding / QoS bandwidth limit / firewall block
+    // (app-local ws2_32.dll proxy + starnet_app_policy.ini, no System32 edits)
     SwapResult apply_app_bind(const std::string& app_dir_or_exe,
                               const std::string& ws2_proxy_dll_path,
                               const std::string& bind_ip,
                               bool lan_only,
-                              const std::string& socks5_proxy = "");
+                              const std::string& socks5_proxy = "",
+                              uint32_t max_kbps = 0,
+                              bool block_all = false);
     SwapResult remove_app_bind(const std::string& app_dir_or_exe);
 
     // Boot-safe auto-rollback watchdog (auto-reverses all swaps if network boot fails consecutively)

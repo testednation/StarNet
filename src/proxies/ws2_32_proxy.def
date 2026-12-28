@@ -1,6 +1,7 @@
 LIBRARY starnet_ws2_32_proxy
 EXPORTS
     StarNetWs2ProxyVersion
+    StarNetWs2GetStats
     WSAStartup
     WSACleanup
     WSAGetLastError

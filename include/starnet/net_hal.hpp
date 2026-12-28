@@ -2,6 +2,7 @@
 
 #include "starnet/types.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -90,6 +91,12 @@ struct WifiNetwork {
     uint32_t channel = 0;
     std::string bssid;
     bool connectable = true;
+    std::string wifi_gen;        // "Wi-Fi 4", "Wi-Fi 5", "Wi-Fi 6", "Wi-Fi 6E", "Wi-Fi 7"
+    uint16_t channel_width_mhz = 20;
+    int32_t rssi_dbm = 0;        // Raw dBm if known (e.g. -55), 0 if unavailable
+    bool auto_connect = true;
+    bool metered = false;
+    bool randomize_mac = false;
 };
 
 struct WifiProfileInfo {
@@ -98,6 +105,9 @@ struct WifiProfileInfo {
     std::string auth;
     std::string key; // Only populated when include_keys=true & privileged
     bool auto_connect = true;
+    bool randomize_mac = false;
+    bool metered = false;
+    std::string custom_dns;
 };
 
 struct WifiConnectResult {
@@ -244,11 +254,26 @@ public:
         (void)enable;
         return false;
     }
-    virtual void set_wifi_engine_mode(WifiEngineMode mode) { (void)mode; }
-    virtual WifiEngineMode wifi_engine_mode() const { return WifiEngineMode::Auto; }
+    virtual void set_wifi_engine_mode(WifiEngineMode mode) { wifi_mode_.store(static_cast<int>(mode)); }
+    virtual WifiEngineMode wifi_engine_mode() const { return static_cast<WifiEngineMode>(wifi_mode_.load()); }
     virtual bool is_direct_wifi_available() { return false; }
     virtual bool takeover_wifi_direct(bool stop_wlansvc) {
         (void)stop_wlansvc;
+        return false;
+    }
+    virtual void set_wifi_auto_roam(bool enable) { auto_roam_.store(enable); }
+    virtual bool is_wifi_auto_roam() const { return auto_roam_.load(); }
+    virtual bool start_wifi_pcap(const std::string& path) { (void)path; return false; }
+    virtual void stop_wifi_pcap() {}
+    virtual bool is_wifi_pcap_active() const { return false; }
+    virtual uint64_t wifi_pcap_packet_count() const { return 0; }
+    virtual bool set_adapter_mac_override(const std::string& adapter_name, const std::string& mac_hex_or_empty) {
+        (void)adapter_name; (void)mac_hex_or_empty; return false;
+    }
+    virtual bool update_wifi_profile_prefs(const std::string& ssid, bool auto_connect,
+                                           bool randomize_mac, bool metered,
+                                           const std::string& custom_dns) {
+        (void)ssid; (void)auto_connect; (void)randomize_mac; (void)metered; (void)custom_dns;
         return false;
     }
 
@@ -279,6 +304,10 @@ public:
 
     // Check if running with elevated (Administrator / root) privileges
     virtual bool is_elevated() const = 0;
+
+protected:
+    std::atomic<int> wifi_mode_{0};
+    std::atomic<bool> auto_roam_{false};
 };
 
 // Pure-C++ WLAN XML profile builder (exposed for unit testing & Win32 HAL)

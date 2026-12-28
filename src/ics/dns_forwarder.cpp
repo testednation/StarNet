@@ -1,5 +1,6 @@
 #include "starnet/dns_forwarder.hpp"
 #include "starnet/log.hpp"
+#include "starnet/mesh_overlay.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -535,7 +536,7 @@ std::optional<std::vector<uint8_t>> DnsForwarder::handle_query(const uint8_t* qu
 
     if (!allow_upstream) return std::nullopt;
 
-    // 3. Forward to upstream DNS
+    // 3. Forward to upstream DNS (Encrypted DNSCrypt v2 / DoH first if enabled, fallback to UDP:53)
     auto upstream_resp = forward_to_upstream(query, len);
     if (upstream_resp.has_value() && upstream_resp->size() >= 12) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -547,7 +548,337 @@ std::optional<std::vector<uint8_t>> DnsForwarder::handle_query(const uint8_t* qu
     return upstream_resp;
 }
 
+namespace {
+
+bool base64url_decode(const std::string& in, std::vector<uint8_t>& out) {
+    out.clear();
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '-' || c == '+') return 62;
+        if (c == '_' || c == '/') return 63;
+        return -1;
+    };
+    uint32_t acc = 0;
+    int bits = 0;
+    for (char c : in) {
+        if (c == '=' || c == ' ' || c == '\r' || c == '\n') continue;
+        int v = val(c);
+        if (v < 0) return false;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    }
+    return !out.empty();
+}
+
+} // namespace
+
+DnsCryptStamp DnsForwarder::parse_sdns_stamp(const std::string& stamp) {
+    DnsCryptStamp s;
+    if (stamp.rfind("sdns://", 0) != 0) return s;
+    std::vector<uint8_t> bin;
+    if (!base64url_decode(stamp.substr(7), bin) || bin.size() < 10) return s;
+
+    s.proto = bin[0];
+    size_t pos = 9; // proto(1) + props(8)
+    auto read_lp = [&](std::string& out_str) -> bool {
+        if (pos >= bin.size()) return false;
+        uint8_t l = bin[pos++];
+        if (pos + l > bin.size()) return false;
+        out_str.assign(reinterpret_cast<const char*>(bin.data() + pos), l);
+        pos += l;
+        return true;
+    };
+    auto read_lp_bytes = [&](std::vector<uint8_t>& out_b) -> bool {
+        if (pos >= bin.size()) return false;
+        uint8_t l = bin[pos++];
+        if (pos + l > bin.size()) return false;
+        out_b.assign(bin.begin() + static_cast<std::ptrdiff_t>(pos),
+                     bin.begin() + static_cast<std::ptrdiff_t>(pos + l));
+        pos += l;
+        return true;
+    };
+
+    std::string addr_raw;
+    if (!read_lp(addr_raw)) return s;
+    s.addr = addr_raw;
+    auto colon = addr_raw.rfind(':');
+    if (colon != std::string::npos) {
+        try { s.port = static_cast<uint16_t>(std::stoi(addr_raw.substr(colon + 1))); } catch (...) {}
+        s.addr = addr_raw.substr(0, colon);
+    }
+
+    if (s.proto == 0x01u) {
+        // DNSCrypt v2 stamp: addr, pk(32), provider_name
+        std::vector<uint8_t> pk;
+        if (!read_lp_bytes(pk) || pk.size() != 32) return s;
+        std::memcpy(s.resolver_pk.data(), pk.data(), 32);
+        if (!read_lp(s.provider_name)) return s;
+        // Default client_magic = first 8 bytes of resolver_pk if cert not fetched yet
+        std::memcpy(s.client_magic.data(), pk.data(), 8);
+        s.valid = true;
+    } else if (s.proto == 0x02u) {
+        // DoH stamp: addr, vlp(hashes), hostname, path
+        while (pos < bin.size()) {
+            uint8_t b = bin[pos++];
+            uint8_t len = b & 0x7Fu;
+            if (pos + len > bin.size()) return s;
+            pos += len;
+            if ((b & 0x80u) == 0) break;
+        }
+        if (!read_lp(s.doh_host)) return s;
+        if (!read_lp(s.doh_path)) return s;
+        if (s.doh_path.empty()) s.doh_path = "/dns-query";
+        s.valid = true;
+    }
+    return s;
+}
+
+std::vector<uint8_t> DnsForwarder::dnscrypt_seal_query(const std::array<uint8_t, 8>& client_magic,
+                                                       const std::array<uint8_t, 32>& client_sk,
+                                                       const std::array<uint8_t, 32>& resolver_pk,
+                                                       const uint8_t client_nonce[12],
+                                                       const uint8_t* dns_query, size_t query_len) {
+    // DNSCrypt v2 (X25519-XChaCha20Poly1305):
+    // shared = HChaCha20(X25519(client_sk, resolver_pk), 0^16)
+    // padded = dns_query || 0x80 || 0x00... (padded to multiple of 64, min 256 bytes)
+    // wire = client_magic[8] || client_pk[32] || client_nonce[12] || tag[16] || ciphertext
+    auto client_pk = MeshOverlay::x25519_public_from_private(client_sk);
+    auto raw_shared = MeshOverlay::x25519_scalarmult(client_sk, resolver_pk);
+    uint8_t zero16[16]{};
+    auto shared_key = MeshOverlay::hchacha20(raw_shared, zero16);
+
+    std::vector<uint8_t> padded(dns_query, dns_query + query_len);
+    padded.push_back(0x80u);
+    size_t target = std::max<size_t>(256, ((padded.size() + 63u) / 64u) * 64u);
+    padded.resize(target, 0x00u);
+
+    Nonce24 nonce24{};
+    std::memcpy(nonce24.data(), client_nonce, 12); // server half is 12 zero bytes in query
+    Tag16 tag{};
+    auto ct = MeshOverlay::xchacha20_poly1305_encrypt(shared_key, nonce24, nullptr, 0,
+                                                      padded.data(), padded.size(), tag);
+
+    std::vector<uint8_t> wire;
+    wire.reserve(8 + 32 + 12 + 16 + ct.size());
+    wire.insert(wire.end(), client_magic.begin(), client_magic.end());
+    wire.insert(wire.end(), client_pk.begin(), client_pk.end());
+    wire.insert(wire.end(), client_nonce, client_nonce + 12);
+    wire.insert(wire.end(), tag.begin(), tag.end());
+    wire.insert(wire.end(), ct.begin(), ct.end());
+    return wire;
+}
+
+std::optional<std::vector<uint8_t>> DnsForwarder::dnscrypt_unseal_response(const std::array<uint8_t, 32>& client_sk,
+                                                                           const std::array<uint8_t, 32>& resolver_pk,
+                                                                           const uint8_t expected_client_nonce[12],
+                                                                           const uint8_t* resp, size_t resp_len) {
+    // Response wire: "r6fnvWJ8"[8] || client_nonce[12] || server_nonce[12] || tag[16] || ciphertext
+    static constexpr uint8_t kServerMagic[8] = {'r', '6', 'f', 'n', 'v', 'W', 'J', '8'};
+    if (!resp || resp_len < 8 + 24 + 16 + 1) return std::nullopt;
+    if (std::memcmp(resp, kServerMagic, 8) != 0) return std::nullopt;
+    if (std::memcmp(resp + 8, expected_client_nonce, 12) != 0) return std::nullopt;
+
+    auto raw_shared = MeshOverlay::x25519_scalarmult(client_sk, resolver_pk);
+    uint8_t zero16[16]{};
+    auto shared_key = MeshOverlay::hchacha20(raw_shared, zero16);
+
+    Nonce24 nonce24{};
+    std::memcpy(nonce24.data(), resp + 8, 24);
+    Tag16 tag{};
+    std::memcpy(tag.data(), resp + 32, 16);
+    auto pt = MeshOverlay::xchacha20_poly1305_decrypt(shared_key, nonce24, nullptr, 0,
+                                                      resp + 48, resp_len - 48, tag);
+    if (!pt.has_value() || pt->empty()) return std::nullopt;
+
+    // Strip ISO/IEC 7816-4 padding (trailing 0x00 bytes + final 0x80 marker)
+    size_t end = pt->size();
+    while (end > 0 && (*pt)[end - 1] == 0x00u) --end;
+    if (end == 0 || (*pt)[end - 1] != 0x80u) return std::nullopt;
+    pt->resize(end - 1);
+    return pt;
+}
+
+void DnsForwarder::set_encrypted_dns(bool enabled, const std::string& stamp_or_doh_url) {
+    std::lock_guard<std::mutex> lk(mu_);
+    cfg_.enable_encrypted_dns = enabled;
+    encrypted_dns_enabled_.store(enabled);
+    if (!stamp_or_doh_url.empty()) {
+        if (stamp_or_doh_url.rfind("sdns://", 0) == 0) {
+            auto st = parse_sdns_stamp(stamp_or_doh_url);
+            if (st.valid) {
+                cfg_.dnscrypt = st;
+                if (st.proto == 0x02u && !st.doh_host.empty()) {
+                    cfg_.doh_url = "https://" + st.doh_host + st.doh_path;
+                }
+            }
+        } else if (stamp_or_doh_url.rfind("https://", 0) == 0) {
+            cfg_.doh_url = stamp_or_doh_url;
+        }
+    }
+    if (enabled && cfg_.doh_url.empty() && !cfg_.dnscrypt.valid) {
+        cfg_.doh_url = "https://1.1.1.1/dns-query";
+    }
+}
+
+std::string DnsForwarder::encrypted_dns_status() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string mode = "OFF";
+    if (cfg_.enable_encrypted_dns) {
+        if (cfg_.dnscrypt.valid && cfg_.dnscrypt.proto == 0x01u) {
+            mode = "DNSCrypt-v2 (" + cfg_.dnscrypt.addr + ":" + std::to_string(cfg_.dnscrypt.port) + ")";
+        } else if (!cfg_.doh_url.empty()) {
+            mode = "DoH (" + cfg_.doh_url + ")";
+        } else {
+            mode = "ON";
+        }
+    }
+    return "EncryptedDNS: " + mode + "  encrypted_queries=" + std::to_string(encrypted_queries_.load());
+}
+
+std::optional<std::vector<uint8_t>> DnsForwarder::forward_dnscrypt(const uint8_t* query, size_t len) const {
+    DnsCryptStamp st;
+    uint32_t timeout_ms = 1500;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        st = cfg_.dnscrypt;
+        timeout_ms = cfg_.upstream_timeout_ms;
+    }
+    if (!st.valid || st.proto != 0x01u || st.addr.empty()) return std::nullopt;
+    uint32_t ip_host = 0;
+    if (!parse_ipv4(st.addr, ip_host)) return std::nullopt;
+
+    auto client_sk = MeshOverlay::generate_private_key();
+    auto nonce_seed = MeshOverlay::generate_private_key();
+    uint8_t cnonce[12]{};
+    std::memcpy(cnonce, nonce_seed.data(), 12);
+
+    auto wire = dnscrypt_seal_query(st.client_magic, client_sk, st.resolver_pk, cnonce, query, len);
+    UniqueSocket s(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    if (!s.valid()) return std::nullopt;
+    set_socket_recv_timeout(s.get(), timeout_ms);
+
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(st.port ? st.port : 443);
+    dst.sin_addr.s_addr = htonl(ip_host);
+    if (sendto(s.get(), reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+               reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) <= 0) {
+        return std::nullopt;
+    }
+    uint8_t rbuf[2048]{};
+    sockaddr_in from{};
+    socklen_t flen = sizeof(from);
+    auto n = recvfrom(s.get(), reinterpret_cast<char*>(rbuf), sizeof(rbuf), 0,
+                      reinterpret_cast<sockaddr*>(&from), &flen);
+    if (n <= 48) return std::nullopt;
+    auto plain = dnscrypt_unseal_response(client_sk, st.resolver_pk, cnonce, rbuf, static_cast<size_t>(n));
+    if (plain.has_value() && plain->size() >= 12) {
+        const_cast<std::atomic<uint64_t>&>(encrypted_queries_).fetch_add(1);
+        return plain;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<uint8_t>> DnsForwarder::forward_doh(const uint8_t* query, size_t len) const {
+#ifdef _WIN32
+    std::string url;
+    uint32_t timeout_ms = 2000;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        url = cfg_.doh_url;
+        timeout_ms = cfg_.upstream_timeout_ms;
+    }
+    if (url.rfind("https://", 0) != 0) return std::nullopt;
+    std::string rest = url.substr(8);
+    auto slash = rest.find('/');
+    std::string host = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+    std::string path = (slash == std::string::npos) ? "/dns-query" : rest.substr(slash);
+
+    // Dynamically load winhttp.dll (zero XP static imports; gracefully skipped if unavailable)
+    HMODULE wh = LoadLibraryW(L"winhttp.dll");
+    if (!wh) return std::nullopt;
+
+    typedef PVOID (WINAPI *WinHttpOpenFn)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+    typedef PVOID (WINAPI *WinHttpConnectFn)(PVOID, LPCWSTR, WORD, DWORD);
+    typedef PVOID (WINAPI *WinHttpOpenReqFn)(PVOID, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD);
+    typedef BOOL  (WINAPI *WinHttpSendReqFn)(PVOID, LPCWSTR, DWORD, PVOID, DWORD, DWORD, DWORD_PTR);
+    typedef BOOL  (WINAPI *WinHttpRecvRespFn)(PVOID, PVOID);
+    typedef BOOL  (WINAPI *WinHttpReadDataFn)(PVOID, PVOID, DWORD, LPDWORD);
+    typedef BOOL  (WINAPI *WinHttpCloseFn)(PVOID);
+    typedef BOOL  (WINAPI *WinHttpSetTimeoutsFn)(PVOID, int, int, int, int);
+
+    WinHttpOpenFn fn_open = nullptr;
+    WinHttpConnectFn fn_conn = nullptr;
+    WinHttpOpenReqFn fn_req = nullptr;
+    WinHttpSendReqFn fn_send = nullptr;
+    WinHttpRecvRespFn fn_recv = nullptr;
+    WinHttpReadDataFn fn_read = nullptr;
+    WinHttpCloseFn fn_close = nullptr;
+    WinHttpSetTimeoutsFn fn_to = nullptr;
+
+    auto bind = [&](const char* name, auto& fn) {
+        FARPROC p = GetProcAddress(wh, name);
+        if (p) std::memcpy(&fn, &p, sizeof(fn));
+        return p != nullptr;
+    };
+
+    std::optional<std::vector<uint8_t>> result;
+    if (bind("WinHttpOpen", fn_open) && bind("WinHttpConnect", fn_conn) &&
+        bind("WinHttpOpenRequest", fn_req) && bind("WinHttpSendRequest", fn_send) &&
+        bind("WinHttpReceiveResponse", fn_recv) && bind("WinHttpReadData", fn_read) &&
+        bind("WinHttpCloseHandle", fn_close)) {
+        bind("WinHttpSetTimeouts", fn_to);
+        std::wstring whost(host.begin(), host.end());
+        std::wstring wpath(path.begin(), path.end());
+        if (PVOID h_sess = fn_open(L"StarNet-DoH/1.7", 0, nullptr, nullptr, 0)) {
+            if (fn_to) fn_to(h_sess, static_cast<int>(timeout_ms), static_cast<int>(timeout_ms),
+                             static_cast<int>(timeout_ms), static_cast<int>(timeout_ms));
+            if (PVOID h_conn = fn_conn(h_sess, whost.c_str(), 443, 0)) {
+                if (PVOID h_req = fn_req(h_conn, L"POST", wpath.c_str(), nullptr, nullptr, nullptr, 0x00800000u /*WINHTTP_FLAG_SECURE*/)) {
+                    const wchar_t* hdrs = L"Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n";
+                    if (fn_send(h_req, hdrs, static_cast<DWORD>(-1),
+                                const_cast<uint8_t*>(query), static_cast<DWORD>(len),
+                                static_cast<DWORD>(len), 0) &&
+                        fn_recv(h_req, nullptr)) {
+                        std::vector<uint8_t> body;
+                        uint8_t chunk[1024];
+                        DWORD got = 0;
+                        while (fn_read(h_req, chunk, sizeof(chunk), &got) && got > 0) {
+                            body.insert(body.end(), chunk, chunk + got);
+                            if (body.size() > 4096) break;
+                        }
+                        if (body.size() >= 12) {
+                            const_cast<std::atomic<uint64_t>&>(encrypted_queries_).fetch_add(1);
+                            result = std::move(body);
+                        }
+                    }
+                    fn_close(h_req);
+                }
+                fn_close(h_conn);
+            }
+            fn_close(h_sess);
+        }
+    }
+    FreeLibrary(wh);
+    return result;
+#else
+    (void)query; (void)len;
+    return std::nullopt;
+#endif
+}
+
 std::optional<std::vector<uint8_t>> DnsForwarder::forward_to_upstream(const uint8_t* query, size_t len) const {
+    if (encrypted_dns_enabled_.load()) {
+        if (auto dc = forward_dnscrypt(query, len)) return dc;
+        if (auto dh = forward_doh(query, len)) return dh;
+    }
+
     std::vector<std::string> upstreams;
     uint32_t timeout_ms = 1500;
     {

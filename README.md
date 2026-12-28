@@ -57,22 +57,27 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 ## Installation
 
 ### Unified Windows Installer (Recommended)
-Download **`StarNet-Setup-1.6.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
+Download **`StarNet-Setup-1.7.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
 - Registers the **Windows Explorer Shell Namespace Extension (`starnet_shell_ext.dll`)** by default so **StarNet Network** appears directly in Explorer's Navigation Pane and Network Neighborhood.
 - Optionally enable **Rename & replace Windows `wlanapi.dll` / `dnsapi.dll` / `iphlpapi.dll` / `ws2_32.dll`** during setup (unchecked by default).
 - Uninstalling StarNet **always** unregisters `starnet_shell_ext.dll` and runs `starnet.exe swap restore --all` first to restore every replaced DLL back to its exact SHA-256-verified original.
 
-On Windows XP SP3, extract **`StarNet-1.6.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly unregister the Shell Extension, reverse all DLL replacements, and uninstall, zero PowerShell required).
+On Windows XP SP3, extract **`StarNet-1.7.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly unregister the Shell Extension, reverse all DLL replacements, and uninstall, zero PowerShell required).
 
 ---
 
 ## CLI Quick Reference (1:1 Windows Networking Parity)
 
 ```text
-starnet wifi [scan]                               # Scan Wi-Fi (Direct NDIS 802.11 — zero WlanSvc/Location block)
-starnet wifi connect "MyWiFi" "Pass123" [--direct]# Connect (pure Direct 802.11 + 802.11i 4-Way Handshake + DHCP)
+starnet adapters                                  # Live OS adapter inventory (Ethernet, Wi-Fi, IPv4/MAC/MTU)
+starnet wifi [scan]                               # Scan Wi-Fi (WPA3-SAE / Wi-Fi 4/5/6/6E/7, Direct 802.11 + BSS fallback)
+starnet wifi connect "MyWiFi" "Pass123" [--direct]# Connect (pure Direct 802.11 + WPA2/WPA3-SAE + 4-Way + DHCP)
 starnet wifi mode [auto|direct|wlanapi]           # Switch Wi-Fi engine (direct = ZERO Microsoft WlanSvc/Dhcp!)
 starnet wifi takeover                             # Stop MS WlanSvc and take full Direct 802.11 hardware control
+starnet wifi channels                             # 2.4 / 5 / 6 GHz Channel Congestion Analyzer & cleanest channel
+starnet wifi autoroam on | off                    # Autonomous priority roaming & auto-connect watchdog
+starnet wifi pcap start <file.pcap> | stop        # Live Wireshark-compatible .pcap L2 frame capture
+starnet wifi mac <adapter> <XX:XX:XX:XX:XX:XX|auto> # Set or randomize adapter MAC address override
 starnet wifi disconnect                           # Disconnect active Wi-Fi
 starnet wifi profiles --keys                      # List saved Wi-Fi profiles (StarNet encrypted vault + WlanSvc)
 starnet wifi qr                                   # Print scannable Wi-Fi QR code in terminal
@@ -89,19 +94,22 @@ starnet traceroute 1.1.1.1 20                     # Native ICMP TTL traceroute
 starnet netstat -p                                # Active TCP/UDP sockets with PID & Process name
 starnet arp | route | nslookup desktop.starnet    # Native ARP, routing & DNS resolution
 starnet flushdns | captive | net-reset            # Flush DNS, check captive portal, full native reset
+starnet dnscrypt status | on [stamp|doh] | off    # Native DNSCrypt v2 (X25519+XChaCha20-Poly1305) & DoH
 starnet adapter dns "Wi-Fi" 1.1.1.1,1.0.0.1       # Quick DNS switch (or 'auto' for DHCP)
 starnet wol MediaPC                               # Send Wake-on-LAN magic packet by peer name or MAC
 starnet speedtest 192.168.137.50 16               # Direct LAN download/upload throughput benchmark
-starnet pin set 482910                            # Enable LAN Pairing PIN protection
+starnet pin set 482910                            # Enable LAN Pairing PIN protection (shares + /_starnet/ Web UI)
 starnet adblock status | on | off | log           # Native DNS Ad/Tracker Blocker & live query log
-starnet mesh keygen | status | start              # X25519 + ChaCha20-Poly1305 encrypted UDP mesh
+starnet mesh keygen | status | start | nat        # X25519+ChaCha20-Poly1305 UDP mesh + RFC 5389 STUN & UPnP-IGD
 starnet kvm status | start | move <ip> <dx> <dy>  # Zero-dependency LAN Software KVM
 starnet clipboard get | set <text> | history      # Shared LAN clipboard & rolling history
+starnet backup <file.snbak> <pass>                # Encrypted PBKDF2+AES-128-CTR+HMAC-SHA256 config/vault backup
+starnet restore <file.snbak> <pass>               # Authenticated encrypted backup restore
 starnet swap apply wlanapi.dll --both             # Swap System32 + SysWOW64 with verified backups
-starnet swap app-bind C:\MyApp --bind-ip 10.0.0.2 # Per-app NIC binding / --lan-only / --proxy
+starnet swap app-bind C:\MyApp --max-kbps 512     # Per-app NIC bind, QoS rate cap, --block-all kill-switch, --proxy
 starnet swap verify --repair                      # Detect & repair Windows Update DLL overwrites
 starnet swap restore --all                        # Reverse every replacement back to exact original
-starnet status | peers | leases | shares | doctor # Live stack diagnostics & automatic topology
+starnet status | peers | leases | shares | doctor # Live stack diagnostics & mobile LAN Web Control Panel (/_starnet/)
 ```
 
 ---

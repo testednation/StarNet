@@ -770,13 +770,16 @@ const char* dot11_cipher_name(DWORD c) {
 }
 
 void freq_khz_to_band_channel(ULONG freq_khz, std::string& band, uint32_t& channel) {
-    uint32_t mhz = freq_khz / 1000u;
+    uint32_t mhz = (freq_khz > 100000u) ? (freq_khz / 1000u) : freq_khz;
     if (mhz >= 2412 && mhz <= 2484) {
         band = "2.4GHz";
         channel = (mhz == 2484) ? 14 : ((mhz - 2407) / 5);
     } else if (mhz >= 5160 && mhz <= 5885) {
         band = "5GHz";
         channel = (mhz - 5000) / 5;
+    } else if (mhz == 5935) {
+        band = "6GHz";
+        channel = 2;
     } else if (mhz >= 5955 && mhz <= 7115) {
         band = "6GHz";
         channel = (mhz - 5950) / 5;
@@ -1626,12 +1629,93 @@ public:
     //   3. SetupAPI / CfgMgr32 PnP Code 10/22/43/45 Rescue & Power Hardening.
     // ========================================================================
 
-    void set_wifi_engine_mode(WifiEngineMode mode) override {
-        wifi_mode_.store(static_cast<int>(mode));
+    void set_wifi_auto_roam(bool enable) override {
+        auto_roam_.store(enable);
+        direct_wifi_.set_auto_roam(enable, this);
+    }
+    bool start_wifi_pcap(const std::string& path) override {
+        return direct_wifi_.start_pcap_capture(path);
+    }
+    void stop_wifi_pcap() override {
+        direct_wifi_.stop_pcap_capture();
+    }
+    bool is_wifi_pcap_active() const override {
+        return direct_wifi_.is_pcap_active();
+    }
+    uint64_t wifi_pcap_packet_count() const override {
+        return direct_wifi_.pcap_packet_count();
+    }
+    bool set_adapter_mac_override(const std::string& adapter_name, const std::string& mac_hex_or_empty) override {
+        // Set or clear NetworkAddress registry value under Class\{4d36e972...} for matching adapter
+        std::string target_guid = adapter_name;
+        if (target_guid.empty() || target_guid.front() != '{') {
+            for (const auto& iface : list_interfaces()) {
+                if (adapter_name.empty() ? (iface.kind == STARNET_ADAPTER_WIFI)
+                                         : (contains_ci(iface.friendly_name, adapter_name) || contains_ci(iface.name, adapter_name))) {
+                    target_guid = iface.name;
+                    break;
+                }
+            }
+        }
+        if (target_guid.empty()) return false;
+        std::string clean_mac;
+        for (char c : mac_hex_or_empty) {
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                clean_mac.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+            }
+        }
+        if (!mac_hex_or_empty.empty() && clean_mac.size() != 12) return false;
+
+        HKEY cls = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                          L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}",
+                          0, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, &cls) != ERROR_SUCCESS) {
+            return false;
+        }
+        bool updated = false;
+        for (DWORD idx = 0; ; ++idx) {
+            wchar_t subname[64]{};
+            DWORD sublen = 64;
+            if (RegEnumKeyExW(cls, idx, subname, &sublen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            HKEY sub = nullptr;
+            if (RegOpenKeyExW(cls, subname, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &sub) != ERROR_SUCCESS) continue;
+            wchar_t cfg_id[128]{};
+            DWORD csz = sizeof(cfg_id), ctype = 0;
+            if (RegQueryValueExW(sub, L"NetCfgInstanceId", nullptr, &ctype,
+                                 reinterpret_cast<BYTE*>(cfg_id), &csz) == ERROR_SUCCESS &&
+                ctype == REG_SZ && contains_ci(wide_to_utf8(cfg_id), target_guid)) {
+                if (clean_mac.empty()) {
+                    RegDeleteValueW(sub, L"NetworkAddress");
+                    updated = true;
+                } else {
+                    std::wstring wmac = utf8_to_wide(clean_mac);
+                    updated = (RegSetValueExW(sub, L"NetworkAddress", 0, REG_SZ,
+                                              reinterpret_cast<const BYTE*>(wmac.c_str()),
+                                              static_cast<DWORD>((wmac.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+                }
+                RegCloseKey(sub);
+                break;
+            }
+            RegCloseKey(sub);
+        }
+        RegCloseKey(cls);
+        return updated;
     }
 
-    WifiEngineMode wifi_engine_mode() const override {
-        return static_cast<WifiEngineMode>(wifi_mode_.load());
+    bool update_wifi_profile_prefs(const std::string& ssid, bool auto_connect,
+                                   bool randomize_mac, bool metered,
+                                   const std::string& custom_dns) override {
+        if (ssid.empty()) return false;
+        auto existing = direct_wifi_.vault().get_profile(ssid);
+        wifi::VaultWifiProfile vp = existing.value_or(wifi::VaultWifiProfile{});
+        vp.ssid = ssid;
+        if (vp.auth.empty()) vp.auth = "WPA2-PSK";
+        if (vp.cipher.empty()) vp.cipher = "AES";
+        vp.auto_connect = auto_connect;
+        vp.randomize_mac = randomize_mac;
+        vp.metered = metered;
+        vp.custom_dns = custom_dns;
+        return direct_wifi_.vault().save_profile(vp);
     }
 
     bool is_direct_wifi_available() override {
@@ -1720,6 +1804,7 @@ public:
         }
 
         // 2. Merge with wlanapi.dll unless in strict DirectOnly (Zero MS Services) mode
+        bool wlan_access_denied = false;
         if (mode != WifiEngineMode::DirectOnly) {
             HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
             if (wlan) {
@@ -1756,7 +1841,18 @@ public:
                             for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
                                 const GUID& guid = if_list->InterfaceInfo[i].InterfaceGuid;
 
-                                struct BssExtra { std::string band; uint32_t channel = 0; std::string bssid; ULONG qual = 0; };
+                                struct BssExtra {
+                                    std::string band;
+                                    uint32_t channel = 0;
+                                    std::string bssid;
+                                    ULONG qual = 0;
+                                    int32_t rssi = 0;
+                                    std::string auth;
+                                    std::string cipher;
+                                    std::string wifi_gen;
+                                    uint16_t width_mhz = 20;
+                                    bool secured = false;
+                                };
                                 std::unordered_map<std::string, BssExtra> bss_map;
                                 if (fn_bss) {
                                     StarWlanBssList* bss_list = nullptr;
@@ -1766,8 +1862,11 @@ public:
                                             if (e.dot11Ssid.uSSIDLength == 0) continue;
                                             std::string s(reinterpret_cast<const char*>(e.dot11Ssid.ucSSID),
                                                           std::min<ULONG>(e.dot11Ssid.uSSIDLength, 32));
+                                            ULONG q = (e.uLinkQuality > 0 && e.uLinkQuality <= 100)
+                                                          ? e.uLinkQuality
+                                                          : wifi::rssi_to_signal_quality(e.lRssi);
                                             auto it = bss_map.find(s);
-                                            if (it == bss_map.end() || e.uLinkQuality > it->second.qual) {
+                                            if (it == bss_map.end() || q > it->second.qual) {
                                                 BssExtra ex;
                                                 freq_khz_to_band_channel(e.ulChCenterFrequency, ex.band, ex.channel);
                                                 char mbuf[24];
@@ -1775,7 +1874,20 @@ public:
                                                               e.dot11Bssid[0], e.dot11Bssid[1], e.dot11Bssid[2],
                                                               e.dot11Bssid[3], e.dot11Bssid[4], e.dot11Bssid[5]);
                                                 ex.bssid = mbuf;
-                                                ex.qual = e.uLinkQuality;
+                                                ex.qual = q;
+                                                ex.rssi = e.lRssi;
+                                                ex.secured = ((e.usCapabilityInformation & 0x0010u) != 0);
+                                                if (e.ulIeSize > 0 && e.ulIeOffset >= sizeof(StarWlanBssEntry)) {
+                                                    const uint8_t* ie_ptr = reinterpret_cast<const uint8_t*>(&e) + e.ulIeOffset;
+                                                    auto parsed = wifi::parse_beacon_ies(ie_ptr, e.ulIeSize);
+                                                    ex.auth = parsed.auth_string();
+                                                    ex.cipher = parsed.cipher_string();
+                                                    ex.wifi_gen = parsed.wifi_generation(ex.band);
+                                                    ex.width_mhz = parsed.channel_width_mhz;
+                                                    if (ex.auth != "OPEN") ex.secured = true;
+                                                }
+                                                if (ex.auth.empty()) ex.auth = ex.secured ? "WPA2-PSK" : "OPEN";
+                                                if (ex.cipher.empty()) ex.cipher = ex.secured ? "AES" : "NONE";
                                                 bss_map[s] = std::move(ex);
                                             }
                                         }
@@ -1784,7 +1896,15 @@ public:
                                 }
 
                                 StarWlanAvailableNetworkList* net_list = nullptr;
-                                if (fn_avail(hclient, &guid, 0x3u, nullptr, &net_list) == ERROR_SUCCESS && net_list) {
+                                DWORD arc = fn_avail(hclient, &guid, 0x3u, nullptr, &net_list);
+                                // Retry with dwFlags = 0 for Windows XP SP3 wlanapi v1 compatibility!
+                                if (arc != ERROR_SUCCESS) {
+                                    arc = fn_avail(hclient, &guid, 0u, nullptr, &net_list);
+                                }
+                                if (arc == ERROR_ACCESS_DENIED) {
+                                    wlan_access_denied = true;
+                                }
+                                if (arc == ERROR_SUCCESS && net_list) {
                                     for (DWORD j = 0; j < net_list->dwNumberOfItems; ++j) {
                                         const auto& n = net_list->Network[j];
                                         if (n.dot11Ssid.uSSIDLength == 0) continue;
@@ -1804,6 +1924,9 @@ public:
                                             w.band = bit->second.band;
                                             w.channel = bit->second.channel;
                                             w.bssid = bit->second.bssid;
+                                            w.rssi_dbm = bit->second.rssi;
+                                            w.wifi_gen = bit->second.wifi_gen;
+                                            w.channel_width_mhz = bit->second.width_mhz;
                                         }
 
                                         auto dit = dedup.find(w.ssid);
@@ -1817,13 +1940,38 @@ public:
                                             }
                                             if (w.signal_quality > dit->second.signal_quality) {
                                                 dit->second.signal_quality = w.signal_quality;
+                                                if (w.rssi_dbm != 0) dit->second.rssi_dbm = w.rssi_dbm;
                                                 if (!w.band.empty()) dit->second.band = w.band;
                                                 if (w.channel) dit->second.channel = w.channel;
                                                 if (!w.bssid.empty()) dit->second.bssid = w.bssid;
+                                                if (!w.wifi_gen.empty()) dit->second.wifi_gen = w.wifi_gen;
+                                                if (w.channel_width_mhz > dit->second.channel_width_mhz) {
+                                                    dit->second.channel_width_mhz = w.channel_width_mhz;
+                                                }
                                             }
                                         }
                                     }
                                     fn_free(net_list);
+                                }
+
+                                // ALWAYS merge any BSS entries that WlanGetAvailableNetworkList missed or was denied!
+                                for (const auto& [bssid_key, bex] : bss_map) {
+                                    if (dedup.find(bssid_key) == dedup.end()) {
+                                        WifiNetwork w;
+                                        w.ssid = bssid_key;
+                                        w.signal_quality = bex.qual;
+                                        w.rssi_dbm = bex.rssi;
+                                        w.secured = bex.secured;
+                                        w.auth = bex.auth;
+                                        w.cipher = bex.cipher;
+                                        w.band = bex.band;
+                                        w.channel = bex.channel;
+                                        w.bssid = bex.bssid;
+                                        w.wifi_gen = bex.wifi_gen;
+                                        w.channel_width_mhz = bex.width_mhz;
+                                        w.connectable = true;
+                                        dedup[bssid_key] = std::move(w);
+                                    }
                                 }
                             }
                             fn_free(if_list);
@@ -1835,12 +1983,23 @@ public:
             }
         }
 
+        // If WlanAPI was blocked by Win11 24H2 Location Privacy and no networks were cached yet,
+        // trigger an active Direct NDIS 802.11 scan immediately!
+        if (dedup.empty() && wlan_access_denied) {
+            for (auto& dn : direct_wifi_.scan_networks(true)) {
+                dedup[dn.ssid] = std::move(dn);
+            }
+        }
+
         // Tag any networks saved in StarNet's own encrypted Profile Vault
         for (const auto& vp : direct_wifi_.vault().list_profiles()) {
             auto it = dedup.find(vp.ssid);
             if (it != dedup.end()) {
                 it->second.has_profile = true;
                 if (it->second.profile_name.empty()) it->second.profile_name = vp.ssid;
+                it->second.auto_connect = vp.auto_connect;
+                it->second.metered = vp.metered;
+                it->second.randomize_mac = vp.randomize_mac;
             }
         }
 
@@ -2440,6 +2599,29 @@ public:
                 out.push_back(std::move(d));
             }
         }
+
+        // 4. Guarantee any IF_TYPE_IEEE80211 Wi-Fi adapter seen by IP Helper is included
+        for (const auto& iface : list_interfaces()) {
+            if (iface.kind != STARNET_ADAPTER_WIFI) continue;
+            bool matched = false;
+            for (const auto& d : out) {
+                if ((!d.if_guid.empty() && contains_ci(d.if_guid, iface.name)) ||
+                    contains_ci(d.description, iface.description)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                WifiAdapterDiag d;
+                d.description = iface.description.empty() ? iface.friendly_name : iface.description;
+                d.if_guid = iface.name;
+                d.ndis_direct_available = ndis_ready;
+                d.wlansvc_running = svc_running;
+                d.pnp_power_hardened = hardened;
+                d.diagnosis = iface.oper_up ? "Healthy" : "Wi-Fi adapter detected via IP Helper (disconnected)";
+                out.push_back(std::move(d));
+            }
+        }
         return out;
     }
 
@@ -2937,7 +3119,6 @@ public:
 
 private:
     wifi::NdisDirectWifiEngine direct_wifi_;
-    std::atomic<int> wifi_mode_{static_cast<int>(WifiEngineMode::Auto)};
     std::wstring last_wan_name_;
     std::wstring last_lan_name_;
 

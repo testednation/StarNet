@@ -11,12 +11,15 @@
 #include "starnet/qr_code.hpp"
 #include "starnet/service_host.hpp"
 #include "starnet/socket_util.hpp"
+#include "starnet/wifi_80211_protocol.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
+#include <map>
 #include <sstream>
 #include <string>
 
@@ -69,20 +72,27 @@ std::string default_proxy_for_dll(const std::string& exe_dir, const std::string&
 void print_help() {
     std::cout << "StarNet CLI v" << STARNET_VERSION_STR << " — Zero-Dependency Windows Networking Stack\n"
               << "Usage: starnet [--ipc <endpoint>] [--pin <pin>] <command> [args...]\n\n"
-              << "Unbreakable Wi-Fi (Bypasses Win11 Disappearing Wi-Fi & 24H2 Location Lockout):\n"
-              << "  wifi [scan]                        Scan nearby Wi-Fi (band, channel, signal, auth)\n"
-              << "  wifi connect <ssid> [pass] [--auth <open|wpa2|wpa3>] [--hidden]\n"
-              << "                                     Connect directly via StarNet Native WLAN / Service\n"
+              << "Autonomous Zero-MS-Service Wi-Fi (Direct \\\\.\\Ndisuio 802.11 + WPA2/WPA3-SAE):\n"
+              << "  wifi [scan]                        Scan nearby Wi-Fi (band, channel, Wi-Fi 6E/7, auth)\n"
+              << "  wifi connect <ssid> [pass] [--auth <open|wpa2|wpa3>] [--hidden] [--direct]\n"
+              << "                                     Connect via StarNet Direct 802.11 / WlanAPI\n"
+              << "  wifi mode [auto|direct|wlanapi]    Get or switch Wi-Fi engine mode\n"
+              << "  wifi takeover [--keep-wlansvc]     Switch to pure Direct 802.11 & optionally stop WlanSvc\n"
+              << "  wifi channels                      Analyze 2.4/5/6 GHz congestion & cleanest channels\n"
+              << "  wifi autoroam <on|off>             Toggle autonomous Direct 802.11 auto-connect/roaming\n"
+              << "  wifi pcap <start <file>|stop>      Capture raw L2 EAPOL/DHCP frames to Wireshark .pcap\n"
+              << "  wifi mac <random|restore|MAC>      Randomize or restore Wi-Fi adapter MAC address\n"
               << "  wifi disconnect                    Disconnect active Wi-Fi session\n"
               << "  wifi profiles [--keys]             List saved Wi-Fi profiles (optionally show keys)\n"
               << "  wifi forget <ssid>                 Delete a saved Wi-Fi profile\n"
               << "  wifi qr [ssid]                     Render scannable Wi-Fi QR code in terminal\n"
-              << "  wifi diag                          Diagnose Win11 Code 10/43/45, WlanSvc & radio state\n"
+              << "  wifi diag                          Diagnose Win11 Code 10/43/45, WlanSvc & Direct NDIS\n"
               << "  wifi rescue [--soft]               Auto-revive disappeared/crashed Win11 Wi-Fi adapter\n"
               << "  wifi harden <on|off>               Disable/restore Win11 Wi-Fi power-off (PnPCapabilities)\n"
               << "  hotspot start <ssid> <pass>        Start Mobile Hotspot (Win10/11 WinRT + Win7 HostedNet)\n"
               << "  hotspot stop                       Stop Mobile Hotspot\n\n"
               << "1:1 Windows Networking Stack Parity, Explorer Integration & Repair:\n"
+              << "  adapters                           Verify all detected network & Wi-Fi adapters\n"
               << "  shell <install|uninstall|open>     Register/open Windows Explorer StarNet Network namespace\n"
               << "  mount <unc_or_url> <drive_letter>  Map peer SMB2/WebDAV share to drive letter (e.g. Z:)\n"
               << "  unmount <drive_letter>             Disconnect mapped network drive\n"
@@ -102,17 +112,20 @@ void print_help() {
               << "  wol <peer_name | mac_addr>         Send Wake-on-LAN magic packet\n"
               << "  speedtest <ip> [mb]                Run direct LAN download/upload throughput test\n"
               << "  doctor                             Inspect elevation, Wi-Fi health & planned ICS\n\n"
-              << "Transactional DLL Rename/Replace, Per-App Binding & Uninstall Rollback:\n"
+              << "Transactional DLL Rename/Replace, Per-App QoS/Firewall & Uninstall Rollback:\n"
               << "  swap status                        List active DLL replacements & verify SHA-256\n"
               << "  swap verify [--repair]             Detect Windows Update overwrites & optionally re-apply\n"
               << "  swap apply <dll> [--proxy <file>] [--rename-to <name>] [--dir <dir>|--wow64|--both]\n"
               << "  swap restore <dll | --all>         Reverse replacement(s) & restore exact original(s)\n"
-              << "  swap app-bind <app_dir> [--bind-ip <ip>] [--lan-only] [--proxy <ip:port>]\n"
+              << "  swap app-bind <app_dir> [--bind-ip <ip>] [--lan-only] [--proxy <ip:port>] [--max-kbps <N>] [--block-all]\n"
               << "  swap app-unbind <app_dir>          Remove per-app split-tunnel policy\n\n"
-              << "Ad-Blocker, Encrypted Mesh, Software KVM & Automatic Device Sharing:\n"
+              << "Encrypted DNS, Ad-Blocker, Encrypted Mesh, KVM, Backup & LAN Control Panel:\n"
+              << "  dnscrypt <status|on [sdns://...|https://...]|off>  Zero-dep DNSCrypt v2 / DoH\n"
               << "  adblock <status|on|off|add <dom>|del <dom>|load <file>|log>\n"
-              << "  mesh <status|keygen|start [port]|add <name> <ip> <port> <pubkey>>\n"
+              << "  mesh <status|keygen|start [port]|nat [stun_ip]|add <name> <ip> <port> <pubkey>>\n"
               << "  kvm <status|start [port]|move <ip> <dx> <dy>|key <ip> <vk>>\n"
+              << "  backup <file.snbak> <passphrase>   Export encrypted StarNet vault & config bundle\n"
+              << "  restore <file.snbak> <passphrase>  Restore encrypted StarNet backup bundle\n"
               << "  status | peers | leases | dns | shares | devices | reconcile\n"
               << "  pin <set <pin> | clear>            Set/clear LAN Pairing PIN for write/clipboard protection\n"
               << "  share-add <name> <path> [ro|rw]    Export a folder live over WebDAV & SMB2\n"
@@ -400,6 +413,72 @@ int run_wifi(int argc, char* argv[], int arg_idx, const std::string& endpoint) {
         bool ok = hal->takeover_wifi_direct(!keep_ms);
         std::cout << (ok ? "OK: StarNet Direct 802.11 takeover active (Zero MS WlanSvc dependency)\n"
                          : "ERR: Direct 802.11 takeover failed (run as Administrator)\n");
+        return ok ? 0 : 1;
+    }
+
+    if (sub == "channels") {
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "wifi-channels")) {
+            std::cout << *resp;
+            return 0;
+        }
+        auto rep = starnet::wifi::analyze_channel_congestion(hal->scan_wifi());
+        std::cout << "Recommended Cleanest Channels: 2.4GHz=Ch" << rep.best_24ghz_channel
+                  << "  5GHz=Ch" << rep.best_5ghz_channel
+                  << "  6GHz=Ch" << rep.best_6ghz_channel << "\n";
+        for (const auto& c : rep.channels) {
+            if (c.ap_count == 0 && !c.recommended) continue;
+            std::cout << "  " << c.band << " Ch" << c.channel << "  APs=" << c.ap_count
+                      << "  congestion=" << c.score << "/100" << (c.recommended ? "  [BEST]" : "") << "\n";
+        }
+        return 0;
+    }
+
+    if (sub == "autoroam") {
+        std::string opt = (arg_idx + 2 < argc) ? argv[arg_idx + 2] : "status";
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "wifi-autoroam " + opt)) {
+            std::cout << *resp;
+            return 0;
+        }
+        if (opt == "on" || opt == "1") hal->set_wifi_auto_roam(true);
+        else if (opt == "off" || opt == "0") hal->set_wifi_auto_roam(false);
+        std::cout << "Wi-Fi Auto-Roam: " << (hal->is_wifi_auto_roam() ? "ON\n" : "OFF\n");
+        return 0;
+    }
+
+    if (sub == "pcap") {
+        std::string act = (arg_idx + 2 < argc) ? argv[arg_idx + 2] : "status";
+        std::string path = (arg_idx + 3 < argc) ? argv[arg_idx + 3] : "";
+        std::string ipc = "wifi-pcap " + act + (path.empty() ? "" : (" " + path));
+        if (auto resp = starnet::IpcClient::send_command(endpoint, ipc)) {
+            std::cout << *resp;
+            return 0;
+        }
+        std::cout << "PCAP capture requires running starnetd daemon.\n";
+        return 1;
+    }
+
+    if (sub == "mac") {
+        std::string val = (arg_idx + 2 < argc) ? argv[arg_idx + 2] : "";
+        if (val.empty()) {
+            std::cerr << "Usage: starnet wifi mac <random|restore|AABBCCDDEEFF>\n";
+            return 1;
+        }
+        if (val == "restore") {
+            bool ok = hal->set_adapter_mac_override("", "");
+            std::cout << (ok ? "Restored original hardware MAC (re-enable adapter to apply).\n" : "Failed to restore MAC (requires Admin).\n");
+            return ok ? 0 : 1;
+        }
+        if (val == "random") {
+            uint8_t m[6]{};
+            starnet::wifi::fill_secure_random(m, 6);
+            m[0] = static_cast<uint8_t>((m[0] & 0xFEu) | 0x02u); // Locally administered unicast
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%02X%02X%02X%02X%02X%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+            val = buf;
+        }
+        bool ok = hal->set_adapter_mac_override("", val);
+        std::cout << (ok ? ("Set Wi-Fi MAC override to " + val + " (cycle adapter to activate).\n")
+                         : "Failed to set MAC override (requires Admin).\n");
         return ok ? 0 : 1;
     }
 
@@ -701,18 +780,22 @@ int run_swap(int argc, char* argv[], int arg_idx, const char* argv0) {
     if (sub == "app-bind") {
         std::string bind_ip, socks5;
         bool lan_only = false;
+        bool block_all = false;
+        uint32_t max_kbps = 0;
         for (int i = arg_idx + 2; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--bind-ip" && i + 1 < argc) bind_ip = argv[++i];
             else if (a == "--lan-only") lan_only = true;
+            else if (a == "--block-all") block_all = true;
+            else if (a == "--max-kbps" && i + 1 < argc) { try { max_kbps = static_cast<uint32_t>(std::stoul(argv[++i])); } catch (...) {} }
             else if (a == "--proxy" && i + 1 < argc) socks5 = argv[++i];
         }
         if (target_arg.empty()) {
-            std::cerr << "Usage: starnet swap app-bind <app_dir_or_exe> [--bind-ip <ip>] [--lan-only] [--proxy <ip:port>]\n";
+            std::cerr << "Usage: starnet swap app-bind <app_dir_or_exe> [--bind-ip <ip>] [--lan-only] [--proxy <ip:port>] [--max-kbps <N>] [--block-all]\n";
             return 1;
         }
         std::string ws2_proxy = default_proxy_for_dll(executable_dir(argv0), "ws2_32.dll");
-        auto res = mgr.apply_app_bind(target_arg, ws2_proxy, bind_ip, lan_only, socks5);
+        auto res = mgr.apply_app_bind(target_arg, ws2_proxy, bind_ip, lan_only, socks5, max_kbps, block_all);
         std::cout << (res.ok ? "[StarNet AppBind] OK: " : "[StarNet AppBind] FAILED: ") << res.message << "\n";
         return res.ok ? 0 : 1;
     }
@@ -1204,6 +1287,105 @@ int main(int argc, char* argv[]) {
             argv[arg_idx + 1], STARNET_FILESHARE_PORT, argv[arg_idx + 2], argv[arg_idx + 3], status, nullptr, pin);
         std::cout << (ok ? "Upload complete.\n" : ("Upload failed (HTTP " + std::to_string(status) + ")\n"));
         return ok ? 0 : 1;
+    }
+
+    if (cmd == "adapters") {
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "adapters")) {
+            std::cout << *resp;
+            return 0;
+        }
+        auto hal = starnet::create_platform_net_hal();
+        auto ifaces = hal->list_interfaces();
+        if (ifaces.empty()) {
+            std::cout << "No network adapters detected.\n";
+            return 0;
+        }
+        for (const auto& iface : ifaces) {
+            const char* kstr = "ETH";
+            if (iface.kind == STARNET_ADAPTER_WIFI) kstr = "WIFI";
+            else if (iface.kind == STARNET_ADAPTER_LOOPBACK) kstr = "LO";
+            else if (iface.kind == STARNET_ADAPTER_VIRTUAL) kstr = "VIRT";
+            else if (iface.kind == STARNET_ADAPTER_USB_RNDIS) kstr = "USB";
+            std::cout << "[" << iface.if_index << "] " << iface.friendly_name
+                      << " (" << kstr << ", " << (iface.oper_up ? "UP" : "DOWN") << ")"
+                      << "  ip=" << starnet::format_ipv4(iface.ipv4_addr)
+                      << "  gw=" << (iface.ipv4_gateway ? starnet::format_ipv4(iface.ipv4_gateway) : "-")
+                      << "  mac=" << starnet::format_mac(iface.mac)
+                      << "  mtu=" << iface.mtu << "\n";
+        }
+        return 0;
+    }
+
+    if (cmd == "dnscrypt") {
+        std::string sub = (arg_idx + 1 < argc) ? argv[arg_idx + 1] : "status";
+        std::string ipc_cmd = "dnscrypt-status";
+        if (sub == "on") {
+            ipc_cmd = "dnscrypt-on" + ((arg_idx + 2 < argc) ? (std::string(" ") + argv[arg_idx + 2]) : "");
+        } else if (sub == "off") {
+            ipc_cmd = "dnscrypt-off";
+        }
+        auto resp = starnet::IpcClient::send_command(endpoint, ipc_cmd);
+        if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+        std::cout << *resp;
+        return 0;
+    }
+
+    if (cmd == "backup") {
+        if (arg_idx + 2 >= argc) {
+            std::cerr << "Usage: starnet backup <out_file.snbak> <passphrase>\n";
+            return 1;
+        }
+        std::string out_file = argv[arg_idx + 1];
+        std::string pass = argv[arg_idx + 2];
+        std::map<std::string, std::string> blobs;
+        auto load_blob = [&](const std::string& key, const std::string& fpath) {
+            std::ifstream in(fpath, std::ios::binary);
+            if (in.good()) {
+                blobs[key] = std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            }
+        };
+        load_blob("wifi_vault", starnet::wifi::WifiProfileVault::default_vault_path());
+        blobs["meta"] = "starnet_version=" + std::string(STARNET_VERSION_STR) + "\nnode=" + def_cfg.node_name + "\n";
+        std::vector<uint8_t> packed;
+        if (!starnet::wifi::pack_encrypted_backup(blobs, pass, packed)) {
+            std::cerr << "Failed to encrypt backup bundle.\n";
+            return 1;
+        }
+        std::ofstream of(out_file, std::ios::binary | std::ios::trunc);
+        if (!of.good()) {
+            std::cerr << "Cannot write backup file: " << out_file << "\n";
+            return 1;
+        }
+        of.write(reinterpret_cast<const char*>(packed.data()), static_cast<std::streamsize>(packed.size()));
+        std::cout << "OK: Wrote encrypted StarNet backup (" << packed.size() << " bytes, "
+                  << blobs.size() << " item(s)) to " << out_file << "\n";
+        return 0;
+    }
+
+    if (cmd == "restore") {
+        if (arg_idx + 2 >= argc) {
+            std::cerr << "Usage: starnet restore <in_file.snbak> <passphrase>\n";
+            return 1;
+        }
+        std::string in_file = argv[arg_idx + 1];
+        std::string pass = argv[arg_idx + 2];
+        std::ifstream inf(in_file, std::ios::binary);
+        if (!inf.good()) {
+            std::cerr << "Cannot open backup file: " << in_file << "\n";
+            return 1;
+        }
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(inf)), std::istreambuf_iterator<char>());
+        std::map<std::string, std::string> blobs;
+        if (!starnet::wifi::unpack_encrypted_backup(raw.data(), raw.size(), pass, blobs)) {
+            std::cerr << "ERR: Backup authentication failed (wrong passphrase or corrupted file).\n";
+            return 1;
+        }
+        if (auto it = blobs.find("wifi_vault"); it != blobs.end()) {
+            std::ofstream vf(starnet::wifi::WifiProfileVault::default_vault_path(), std::ios::binary | std::ios::trunc);
+            if (vf.good()) vf.write(it->second.data(), static_cast<std::streamsize>(it->second.size()));
+        }
+        std::cout << "OK: Restored " << blobs.size() << " authenticated item(s) from " << in_file << "\n";
+        return 0;
     }
 
     std::ostringstream full_cmd;

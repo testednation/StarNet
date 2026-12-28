@@ -405,6 +405,11 @@ void FileShareEngine::set_device_identity(const std::string& hostname, const std
     if (!uuid.empty()) device_uuid_ = uuid;
 }
 
+void FileShareEngine::set_control_handler(ControlHandler handler) {
+    std::lock_guard<std::mutex> lk(mu_);
+    control_handler_ = std::move(handler);
+}
+
 std::string FileShareEngine::build_upnp_device_xml(const std::string& host_hdr) const {
     std::string hname, uid;
     {
@@ -598,6 +603,86 @@ void FileShareEngine::handle_client(UniqueSocket client) {
         auto it = headers.find("x-starnet-pin");
         return it != headers.end() && it->second == req_pin;
     };
+
+    // Zero-config Mobile-Friendly LAN Web Control Panel (/_starnet/ & /_starnet/api/cmd)
+    if (url_path == "/_starnet" || url_path == "/_starnet/" || url_path == "/__starnet" || url_path == "/__starnet/") {
+        std::string host_name;
+        { std::lock_guard<std::mutex> lk(mu_); host_name = device_hostname_; }
+        std::string html =
+            "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>StarNet " STARNET_VERSION_STR " — " + xml_escape(host_name) + "</title>"
+            "<style>body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;padding:16px;}"
+            ".hdr{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #21262d;padding-bottom:12px;margin-bottom:16px}"
+            ".badge{background:#1f6feb;color:#fff;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600}"
+            ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}"
+            ".card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px}"
+            ".card h3{margin:0 0 10px;font-size:15px;color:#58a6ff}"
+            "pre{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:10px;overflow:auto;font-size:12px;max-height:240px;margin:0}"
+            ".row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}"
+            "button{background:#238636;color:#fff;border:0;border-radius:6px;padding:7px 12px;cursor:pointer;font-size:13px;font-weight:600}"
+            "button.sec{background:#30363d}button:hover{opacity:.9}input{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 10px}"
+            "a{color:#58a6ff;text-decoration:none}</style></head><body>"
+            "<div class=hdr><div><strong>StarNet Control Panel</strong> &middot; " + xml_escape(host_name) + "</div>"
+            "<div><span class=badge>v" STARNET_VERSION_STR "</span> &nbsp;<a href='/'>Browse Shares &rarr;</a></div></div>"
+            "<div class=row>"
+            "<input id=pin placeholder='Pairing PIN (optional)' type=password>"
+            "<button onclick='refreshAll()'>Refresh</button>"
+            "<button class=sec onclick=\"runCmd('wifi-scan','wifi')\">Scan Wi-Fi</button>"
+            "<button class=sec onclick=\"runCmd('adblock-on','status')\">AdBlock ON</button>"
+            "<button class=sec onclick=\"runCmd('adblock-off','status')\">AdBlock OFF</button>"
+            "<button class=sec onclick=\"runCmd('dnscrypt-on','status')\">Encrypted DNS ON</button>"
+            "</div>"
+            "<div class=grid>"
+            "<div class=card><h3>Node &amp; Stack Status</h3><pre id=status>Loading...</pre></div>"
+            "<div class=card><h3>Detected Adapters</h3><pre id=adapters>Loading...</pre></div>"
+            "<div class=card><h3>Wi-Fi Networks</h3><pre id=wifi>Loading...</pre></div>"
+            "<div class=card><h3>Peers &amp; Shares</h3><pre id=peers>Loading...</pre></div>"
+            "</div>"
+            "<script>"
+            "async function runCmd(cmd,target){"
+            "const h={'Content-Type':'text/plain'};const p=document.getElementById('pin').value;if(p)h['X-StarNet-Pin']=p;"
+            "const r=await fetch('/_starnet/api/cmd',{method:'POST',headers:h,body:cmd});"
+            "document.getElementById(target).textContent=await r.text();}"
+            "function refreshAll(){runCmd('status','status');runCmd('adapters','adapters');runCmd('wifi-scan','wifi');runCmd('peers','peers');}"
+            "refreshAll();</script></body></html>";
+        send_http_response(client.get(), 200, "OK", "text/html; charset=utf-8", html);
+        return;
+    }
+
+    if (url_path == "/_starnet/api/cmd" || url_path == "/__starnet/api/cmd") {
+        if (!check_pin()) {
+            send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
+            return;
+        }
+        if (method == "POST") {
+            if (!read_remaining_body(client.get(), content_length, 4096, initial_body)) {
+                send_http_response(client.get(), 400, "Bad Request", "text/plain", "Invalid command body\n");
+                return;
+            }
+            ControlHandler h;
+            { std::lock_guard<std::mutex> lk(mu_); h = control_handler_; }
+            if (!h) {
+                send_http_response(client.get(), 503, "Service Unavailable", "text/plain", "Control handler not attached\n");
+                return;
+            }
+            // Allowlist safe read & toggle commands for browser control
+            std::string cmd = initial_body;
+            while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n' || cmd.back() == ' ')) cmd.pop_back();
+            std::string verb = cmd.substr(0, cmd.find(' '));
+            bool allowed = (verb == "status" || verb == "adapters" || verb == "peers" || verb == "shares" ||
+                            verb == "wifi-scan" || verb == "wifi-diag" || verb == "wifi-mode" || verb == "wifi-channels" ||
+                            verb == "adblock-status" || verb == "adblock-on" || verb == "adblock-off" ||
+                            verb == "dnscrypt-status" || verb == "dnscrypt-on" || verb == "dnscrypt-off" ||
+                            verb == "mesh-status" || verb == "wol");
+            if (!allowed) {
+                send_http_response(client.get(), 403, "Forbidden", "text/plain", "Command not allowed via Web UI\n");
+                return;
+            }
+            std::string out = h(cmd);
+            send_http_response(client.get(), 200, "OK", "text/plain; charset=utf-8", out);
+            return;
+        }
+    }
 
     // Built-in LAN Speedtest endpoint (/__starnet/speedtest?mb=16)
     if (url_path == "/__starnet/speedtest") {

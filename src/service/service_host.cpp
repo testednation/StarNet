@@ -2,6 +2,7 @@
 #include "starnet/log.hpp"
 #include "starnet/qr_code.hpp"
 #include "starnet/socket_util.hpp"
+#include "starnet/wifi_80211_protocol.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -104,6 +105,9 @@ bool ServiceHost::start(const Config& cfg) {
     file_share_.set_pairing_pin(cfg_.pairing_pin);
     if (cfg_.enable_file_sharing) {
         file_share_.set_device_identity(cfg_.node_name, "8d4f6a2e-7a9b-4e15-9c61-" + cfg_.node_name);
+        file_share_.set_control_handler([this](const std::string& cmd) {
+            return handle_control_command(cmd);
+        });
         file_share_.start(cfg_.file_share_port, cfg_.shares);
     }
     if (cfg_.enable_smb2) {
@@ -549,6 +553,95 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
         }
         return "OK mode=" + wifi_engine_mode_name(hal_->wifi_engine_mode()) +
                " direct_ready=" + (hal_->is_direct_wifi_available() ? "1" : "0") + "\n";
+    }
+    if (verb == "adapters") {
+        auto ifaces = hal_->list_interfaces();
+        if (ifaces.empty()) return "No network adapters detected.\n";
+        std::ostringstream oss;
+        for (const auto& iface : ifaces) {
+            const char* kstr = "ETH";
+            if (iface.kind == STARNET_ADAPTER_WIFI) kstr = "WIFI";
+            else if (iface.kind == STARNET_ADAPTER_LOOPBACK) kstr = "LO";
+            else if (iface.kind == STARNET_ADAPTER_VIRTUAL) kstr = "VIRT";
+            else if (iface.kind == STARNET_ADAPTER_USB_RNDIS) kstr = "USB";
+            oss << "[" << iface.if_index << "] " << iface.friendly_name
+                << " (" << kstr << ", " << (iface.oper_up ? "UP" : "DOWN") << ")"
+                << "  ip=" << format_ipv4(iface.ipv4_addr)
+                << "  gw=" << (iface.ipv4_gateway ? format_ipv4(iface.ipv4_gateway) : "-")
+                << "  mac=" << format_mac(iface.mac)
+                << "  mtu=" << iface.mtu << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "wifi-channels") {
+        auto nets = hal_->scan_wifi();
+        auto rep = wifi::analyze_channel_congestion(nets);
+        std::ostringstream oss;
+        oss << "Recommended Cleanest Channels: 2.4GHz=Ch" << rep.best_24ghz_channel
+            << "  5GHz=Ch" << rep.best_5ghz_channel
+            << "  6GHz=Ch" << rep.best_6ghz_channel << "\n";
+        for (const auto& c : rep.channels) {
+            if (c.ap_count == 0 && !c.recommended) continue;
+            oss << "  " << c.band << " Ch" << c.channel << "  APs=" << c.ap_count
+                << "  congestion=" << c.score << "/100" << (c.recommended ? "  [BEST]" : "") << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "wifi-autoroam") {
+        std::string opt;
+        iss >> opt;
+        if (opt == "on" || opt == "1") hal_->set_wifi_auto_roam(true);
+        else if (opt == "off" || opt == "0") hal_->set_wifi_auto_roam(false);
+        return std::string("OK auto_roam=") + (hal_->is_wifi_auto_roam() ? "ON\n" : "OFF\n");
+    }
+    if (verb == "wifi-pcap") {
+        std::string sub, path;
+        iss >> sub;
+        std::getline(iss, path);
+        while (!path.empty() && path.front() == ' ') path.erase(path.begin());
+        if (sub == "start") {
+            if (path.empty()) path = "starnet_wifi.pcap";
+            bool ok = hal_->start_wifi_pcap(path);
+            return ok ? ("OK PCAP capture started -> " + path + "\n") : ("ERR failed to open PCAP: " + path + "\n");
+        }
+        if (sub == "stop") {
+            uint64_t pkts = hal_->wifi_pcap_packet_count();
+            hal_->stop_wifi_pcap();
+            return "OK PCAP capture stopped (packets=" + std::to_string(pkts) + ")\n";
+        }
+        return std::string("PCAP: ") + (hal_->is_wifi_pcap_active() ? "ACTIVE" : "IDLE") +
+               "  packets=" + std::to_string(hal_->wifi_pcap_packet_count()) + "\n";
+    }
+    if (verb == "dnscrypt-status") {
+        return dns_.encrypted_dns_status() + "\n";
+    }
+    if (verb == "dnscrypt-on") {
+        std::string spec;
+        iss >> spec;
+        dns_.set_encrypted_dns(true, spec);
+        return "OK " + dns_.encrypted_dns_status() + "\n";
+    }
+    if (verb == "dnscrypt-off") {
+        dns_.set_encrypted_dns(false);
+        return "OK " + dns_.encrypted_dns_status() + "\n";
+    }
+    if (verb == "mesh-nat") {
+        std::string stun_ip = "74.125.250.129";
+        uint16_t stun_port = 19302;
+        iss >> stun_ip >> stun_port;
+        uint16_t mport = mesh_.bound_port() ? mesh_.bound_port() : 47895;
+        auto sr = MeshOverlay::discover_public_endpoint(stun_ip, stun_port, 0, 1500);
+        auto topo = ics_->current_topology();
+        std::string loc_ip = (topo.wan && topo.wan->ipv4_addr) ? format_ipv4(topo.wan->ipv4_addr) : "";
+        bool upnp_ok = !loc_ip.empty() && MeshOverlay::upnp_request_port_mapping(mport, mport, loc_ip, "UDP", 1200);
+        std::ostringstream oss;
+        if (sr.ok) {
+            oss << "OK STUN public=" << format_ipv4(sr.public_ip) << ":" << sr.public_port;
+        } else {
+            oss << "STUN unavailable (" << sr.error << ")";
+        }
+        oss << "  UPnP-IGD=" << (upnp_ok ? "MAPPED" : "unavailable") << "  mesh_port=" << mport << "\n";
+        return oss.str();
     }
     if (verb == "wifi-takeover") {
         std::string opt;

@@ -18,7 +18,16 @@ namespace starnet {
 
 using Key32 = std::array<uint8_t, 32>;
 using Nonce12 = std::array<uint8_t, 12>;
+using Nonce24 = std::array<uint8_t, 24>;
 using Tag16 = std::array<uint8_t, 16>;
+
+struct StunResult {
+    bool ok = false;
+    uint32_t public_ip = 0; // Host byte order
+    uint16_t public_port = 0;
+    std::string server;
+    std::string error;
+};
 
 struct MeshPeer {
     std::string name;
@@ -34,7 +43,8 @@ struct MeshPeer {
 
 // Pure-C++20 Zero-Dependency Encrypted Mesh Overlay:
 // - RFC 7748 X25519 Elliptic Curve Diffie-Hellman (Curve25519)
-// - RFC 8439 ChaCha20-Poly1305 AEAD authenticated encryption
+// - RFC 8439 ChaCha20-Poly1305 & XChaCha20-Poly1305 AEAD authenticated encryption
+// - RFC 5389 STUN & UPnP-IGD NAT traversal for internet-wide mesh connectivity
 // - UDP NAT-friendly encrypted mesh tunnel (default UDP 47895)
 class MeshOverlay {
 public:
@@ -48,6 +58,8 @@ public:
     static Key32 x25519_public_from_private(const Key32& priv);
     static Key32 generate_private_key();
 
+    static Key32 hchacha20(const Key32& key, const uint8_t nonce16[16]);
+
     static std::vector<uint8_t> chacha20_poly1305_encrypt(
         const Key32& key, const Nonce12& nonce,
         const uint8_t* aad, size_t aad_len,
@@ -59,6 +71,34 @@ public:
         const uint8_t* aad, size_t aad_len,
         const uint8_t* ciphertext, size_t ct_len,
         const Tag16& tag);
+
+    static std::vector<uint8_t> xchacha20_poly1305_encrypt(
+        const Key32& key, const Nonce24& nonce,
+        const uint8_t* aad, size_t aad_len,
+        const uint8_t* plaintext, size_t pt_len,
+        Tag16& out_tag);
+
+    static std::optional<std::vector<uint8_t>> xchacha20_poly1305_decrypt(
+        const Key32& key, const Nonce24& nonce,
+        const uint8_t* aad, size_t aad_len,
+        const uint8_t* ciphertext, size_t ct_len,
+        const Tag16& tag);
+
+    // RFC 5389 STUN NAT Discovery & UPnP-IGD Port Mapping
+    static std::vector<uint8_t> stun_build_binding_request(const uint8_t txid[12]);
+    static StunResult stun_parse_binding_response(const uint8_t* data, size_t len, const uint8_t expected_txid[12]);
+    static StunResult discover_public_endpoint(const std::string& stun_ip = "74.125.250.129",
+                                               uint16_t stun_port = 19302,
+                                               uint16_t local_port = 0,
+                                               uint32_t timeout_ms = 1800);
+    static std::string build_upnp_add_port_mapping_soap(uint16_t ext_port, uint16_t int_port,
+                                                        const std::string& local_ip,
+                                                        const std::string& proto = "UDP",
+                                                        const std::string& desc = "StarNet Mesh");
+    static bool upnp_request_port_mapping(uint16_t ext_port, uint16_t int_port,
+                                          const std::string& local_ip,
+                                          const std::string& proto = "UDP",
+                                          uint32_t timeout_ms = 1500);
 
     static std::string key_to_hex(const Key32& k);
     static std::optional<Key32> hex_to_key(const std::string& hex);

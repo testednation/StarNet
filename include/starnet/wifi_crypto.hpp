@@ -86,4 +86,75 @@ void secure_zero(void* ptr, size_t len);
 // Cryptographic random bytes (RtlGenRandom on Windows XP-11, /dev/urandom on POSIX)
 void fill_secure_random(uint8_t* out, size_t len);
 
+// ============================================================================
+// Pure Zero-Dependency NIST P-256 (secp256r1) ECC & IEEE 802.11-2020 WPA3-SAE
+// (Dragonfly Key Exchange: Hunt-and-Peck & H2E PWE, Commit/Confirm -> PMK/PMKID)
+// ============================================================================
+
+struct P256Point {
+    std::array<uint8_t, 32> x{}; // Big-endian
+    std::array<uint8_t, 32> y{}; // Big-endian
+    bool infinity = true;
+};
+
+bool p256_point_is_on_curve(const P256Point& pt);
+P256Point p256_point_add(const P256Point& a, const P256Point& b);
+P256Point p256_scalar_mul(const std::array<uint8_t, 32>& scalar_be, const P256Point& base);
+P256Point p256_scalar_mul_base(const std::array<uint8_t, 32>& scalar_be);
+bool p256_decompress_x(const std::array<uint8_t, 32>& x_be, bool odd_y, P256Point& out);
+
+struct SaeCommitMsg {
+    uint16_t group_id = 19; // IANA Group 19 = NIST P-256 (secp256r1)
+    std::array<uint8_t, 32> scalar{};
+    P256Point element{};
+};
+
+struct SaeConfirmMsg {
+    uint16_t send_confirm = 1;
+    std::array<uint8_t, 32> confirm{};
+};
+
+struct SaePeerState {
+    uint8_t own_mac[6]{};
+    uint8_t peer_mac[6]{};
+    P256Point pwe{};
+    std::array<uint8_t, 32> rand_val{};
+    std::array<uint8_t, 32> mask_val{};
+    SaeCommitMsg own_commit{};
+    SaeCommitMsg peer_commit{};
+    std::array<uint8_t, 32> kck{};
+    std::array<uint8_t, 32> pmk{};
+    std::array<uint8_t, 16> pmkid{};
+    bool commit_ready = false;
+    bool keys_derived = false;
+};
+
+// Derive Password Element (PWE) on NIST P-256 via Hunt-and-Peck (IEEE 802.11-2020 12.4.4.2.2)
+bool sae_derive_pwe_hunt_and_peck(const std::string& passphrase,
+                                  const uint8_t mac_a[6], const uint8_t mac_b[6],
+                                  P256Point& out_pwe);
+
+// Derive Password Element (PWE) on NIST P-256 via Hash-to-Element H2E (WPA3 R3 / 6 GHz)
+bool sae_derive_pwe_h2e(const std::string& passphrase, const std::string& ssid,
+                        P256Point& out_pwe);
+
+// Generate SAE Commit message (optional deterministic rand/mask for RFC/IEEE test vectors)
+bool sae_generate_commit(SaePeerState& st,
+                         const uint8_t own_mac[6], const uint8_t peer_mac[6],
+                         const std::string& passphrase, const std::string& ssid,
+                         bool use_h2e = false,
+                         const uint8_t* fixed_rand = nullptr,
+                         const uint8_t* fixed_mask = nullptr);
+
+// Process peer's SAE Commit -> derives KCK, PMK, and PMKID
+bool sae_process_peer_commit(SaePeerState& st, const SaeCommitMsg& peer_commit);
+
+// Compute & verify SAE Confirm tokens (prevents MITM and wrong-passphrase attacks)
+SaeConfirmMsg sae_compute_confirm(const SaePeerState& st, uint16_t send_confirm = 1);
+bool sae_verify_peer_confirm(const SaePeerState& st, const SaeConfirmMsg& peer_confirm);
+
+// Compute standard 16-byte WPA2 PMKID = Trunc128(HMAC-SHA1(PMK, "PMK Name" || AA || SPA))
+std::array<uint8_t, 16> compute_pmkid_wpa2(const std::array<uint8_t, 32>& pmk,
+                                           const uint8_t aa[6], const uint8_t spa[6]);
+
 } // namespace starnet::wifi

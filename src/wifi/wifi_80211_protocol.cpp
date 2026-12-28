@@ -1,4 +1,5 @@
 #include "starnet/wifi_80211_protocol.hpp"
+#include "starnet/net_hal.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -168,6 +169,17 @@ std::string ParsedBeaconIes::cipher_string() const {
     }
 }
 
+std::string ParsedBeaconIes::wifi_generation(const std::string& band_hint) const {
+    if (has_eht) return "Wi-Fi 7";
+    if (has_he) {
+        if (has_6ghz_op || band_hint == "6GHz") return "Wi-Fi 6E";
+        return "Wi-Fi 6";
+    }
+    if (has_vht) return "Wi-Fi 5";
+    if (has_ht) return "Wi-Fi 4";
+    return {};
+}
+
 ParsedBeaconIes parse_beacon_ies(const uint8_t* ies, size_t len) {
     ParsedBeaconIes out;
     if (!ies || len < 2) return out;
@@ -180,9 +192,7 @@ ParsedBeaconIes parse_beacon_ies(const uint8_t* ies, size_t len) {
         const uint8_t* body = ies + pos + 2;
 
         if (id == 0 && elen <= 32) {
-            // SSID IE
             out.has_ssid = true;
-            // Hidden SSIDs can be 0-length or all-NUL bytes
             bool all_zero = true;
             for (uint8_t i = 0; i < elen; ++i) {
                 if (body[i] != 0) { all_zero = false; break; }
@@ -191,13 +201,61 @@ ParsedBeaconIes parse_beacon_ies(const uint8_t* ies, size_t len) {
                 out.ssid.assign(reinterpret_cast<const char*>(body), elen);
             }
         } else if (id == 3 && elen >= 1) {
-            // DS Parameter Set (current channel)
             out.ds_channel = body[0];
+        } else if (id == 45 && elen >= 2) {
+            out.has_ht = true;
+            uint16_t ht_cap = read_le16(body);
+            if ((ht_cap & 0x0002u) != 0 && out.channel_width_mhz < 40) out.channel_width_mhz = 40;
+        } else if (id == 61 && elen >= 2) {
+            out.has_ht = true;
+            if (out.ds_channel == 0) out.ds_channel = body[0];
+            if ((body[1] & 0x04u) != 0 && out.channel_width_mhz < 40) out.channel_width_mhz = 40;
+        } else if (id == 191 && elen >= 4) {
+            out.has_vht = true;
+            if (out.channel_width_mhz < 80) out.channel_width_mhz = 80;
+            uint8_t sw = (body[0] >> 2) & 0x03u;
+            if ((sw == 1 || sw == 2) && out.channel_width_mhz < 160) out.channel_width_mhz = 160;
+        } else if (id == 192 && elen >= 1) {
+            out.has_vht = true;
+            if (body[0] == 1 && out.channel_width_mhz < 80) out.channel_width_mhz = 80;
+            else if ((body[0] == 2 || body[0] == 3) && out.channel_width_mhz < 160) out.channel_width_mhz = 160;
+        } else if (id == 255 && elen >= 1) {
+            uint8_t ext = body[0];
+            if (ext == 35 || ext == 36) {
+                out.has_he = true;
+                if (out.channel_width_mhz < 80) out.channel_width_mhz = 80;
+                if (ext == 36 && elen >= 7) {
+                    uint32_t he_op = static_cast<uint32_t>(body[1]) |
+                                     (static_cast<uint32_t>(body[2]) << 8) |
+                                     (static_cast<uint32_t>(body[3]) << 16);
+                    if ((he_op & (1u << 17)) != 0) {
+                        out.has_6ghz_op = true;
+                        size_t off6 = 7;
+                        if (he_op & (1u << 14)) off6 += 3;
+                        if (he_op & (1u << 15)) off6 += 1;
+                        if (off6 + 2 <= elen) {
+                            if (out.ds_channel == 0) out.ds_channel = body[off6];
+                            uint8_t cw = body[off6 + 1] & 0x03u;
+                            if (cw == 1 && out.channel_width_mhz < 40) out.channel_width_mhz = 40;
+                            else if (cw == 2 && out.channel_width_mhz < 80) out.channel_width_mhz = 80;
+                            else if (cw == 3 && out.channel_width_mhz < 160) out.channel_width_mhz = 160;
+                        }
+                    }
+                }
+            } else if (ext == 106 || ext == 108) {
+                out.has_eht = true;
+                out.has_he = true;
+                if (out.channel_width_mhz < 160) out.channel_width_mhz = 160;
+                if (ext == 106 && elen >= 7 && (body[1] & 0x01u)) {
+                    uint8_t cw = body[2] & 0x07u;
+                    if (cw == 4) out.channel_width_mhz = 320;
+                    else if (cw == 3 && out.channel_width_mhz < 160) out.channel_width_mhz = 160;
+                }
+            }
         } else if (id == 48 && elen >= 2) {
-            // IEEE 802.11i RSN IE
             out.has_rsn = true;
             out.raw_rsn_ie.assign(ies + pos, ies + pos + 2 + elen);
-            size_t off = 2; // skip version (LE16 = 1)
+            size_t off = 2;
             if (off + 4 <= elen) {
                 out.group_cipher = map_oui_cipher(body + off, body[off + 3]);
                 off += 4;
@@ -224,11 +282,10 @@ ParsedBeaconIes parse_beacon_ies(const uint8_t* ies, size_t len) {
                 out.pmf_capable  = (out.rsn_capabilities & 0x0080u) != 0;
             }
         } else if (id == 221 && elen >= 8) {
-            // Vendor Specific: check Microsoft WPA1 OUI (00-50-F2 type 01)
             if (body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xF2 && body[3] == 0x01) {
                 out.has_wpa1 = true;
                 out.raw_wpa_ie.assign(ies + pos, ies + pos + 2 + elen);
-                size_t off = 6; // skip OUI(4) + Version(2)
+                size_t off = 6;
                 if (off + 4 <= elen) {
                     if (out.group_cipher == Dot11Cipher::None) {
                         out.group_cipher = map_oui_cipher(body + off, body[off + 3]);
@@ -312,6 +369,9 @@ void freq_khz_to_band_channel(uint32_t freq_khz, std::string& band, uint32_t& ch
     } else if (mhz >= 5160 && mhz <= 5895) {
         band = "5GHz";
         channel = (mhz - 5000u) / 5u;
+    } else if (mhz == 5935) {
+        band = "6GHz";
+        channel = 2;
     } else if (mhz >= 5955 && mhz <= 7115) {
         band = "6GHz";
         channel = (mhz - 5950u) / 5u;
@@ -319,6 +379,94 @@ void freq_khz_to_band_channel(uint32_t freq_khz, std::string& band, uint32_t& ch
         band.clear();
         channel = 0;
     }
+}
+
+ChannelAnalysisReport analyze_channel_congestion(const std::vector<WifiNetwork>& networks) {
+    ChannelAnalysisReport rep;
+    const uint32_t ch24[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    const uint32_t ch5[]  = {36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
+    const uint32_t ch6[]  = {5, 21, 37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213};
+
+    // 2.4 GHz (weighted by +/-2 adjacent channel overlap)
+    uint32_t best24_score = 999999;
+    for (uint32_t c : ch24) {
+        uint32_t ap_cnt = 0;
+        uint32_t raw_score = 0;
+        for (const auto& n : networks) {
+            if (n.band != "2.4GHz" || n.channel == 0) continue;
+            uint32_t dist = (n.channel > c) ? (n.channel - c) : (c - n.channel);
+            if (dist == 0) {
+                ++ap_cnt;
+                raw_score += 20 + n.signal_quality / 4;
+            } else if (dist <= 3) {
+                raw_score += (4 - dist) * (5 + n.signal_quality / 10);
+            }
+        }
+        uint32_t sc = std::min<uint32_t>(100u, raw_score);
+        rep.channels.push_back({"2.4GHz", c, ap_cnt, sc, false});
+        if ((c == 1 || c == 6 || c == 11) && raw_score < best24_score) {
+            best24_score = raw_score;
+            rep.best_24ghz_channel = c;
+        }
+    }
+
+    // 5 GHz (non-overlapping 20 MHz channels, check +/-4 for 80/160 MHz width)
+    uint32_t best5_score = 999999;
+    for (uint32_t c : ch5) {
+        uint32_t ap_cnt = 0;
+        uint32_t raw_score = 0;
+        for (const auto& n : networks) {
+            if (n.band != "5GHz" || n.channel == 0) continue;
+            uint32_t dist = (n.channel > c) ? (n.channel - c) : (c - n.channel);
+            if (dist == 0) {
+                ++ap_cnt;
+                raw_score += 22 + n.signal_quality / 4;
+            } else if (n.channel_width_mhz >= 80 && dist <= 8) {
+                raw_score += 8 + n.signal_quality / 12;
+            }
+        }
+        uint32_t sc = std::min<uint32_t>(100u, raw_score);
+        if (ap_cnt > 0 || c == 36 || c == 44 || c == 149 || c == 157) {
+            rep.channels.push_back({"5GHz", c, ap_cnt, sc, false});
+        }
+        if ((c == 36 || c == 40 || c == 44 || c == 48 || c == 149 || c == 153 || c == 157 || c == 161) &&
+            raw_score < best5_score) {
+            best5_score = raw_score;
+            rep.best_5ghz_channel = c;
+        }
+    }
+
+    // 6 GHz PSC channels
+    uint32_t best6_score = 999999;
+    for (uint32_t c : ch6) {
+        uint32_t ap_cnt = 0;
+        uint32_t raw_score = 0;
+        for (const auto& n : networks) {
+            if (n.band != "6GHz" || n.channel == 0) continue;
+            uint32_t dist = (n.channel > c) ? (n.channel - c) : (c - n.channel);
+            if (dist <= 4) {
+                if (dist == 0) ++ap_cnt;
+                raw_score += 20 + n.signal_quality / 5;
+            }
+        }
+        uint32_t sc = std::min<uint32_t>(100u, raw_score);
+        if (ap_cnt > 0 || c == 5 || c == 37 || c == 69) {
+            rep.channels.push_back({"6GHz", c, ap_cnt, sc, false});
+        }
+        if (raw_score < best6_score) {
+            best6_score = raw_score;
+            rep.best_6ghz_channel = c;
+        }
+    }
+
+    for (auto& e : rep.channels) {
+        if ((e.band == "2.4GHz" && e.channel == rep.best_24ghz_channel) ||
+            (e.band == "5GHz" && e.channel == rep.best_5ghz_channel) ||
+            (e.band == "6GHz" && e.channel == rep.best_6ghz_channel)) {
+            e.recommended = true;
+        }
+    }
+    return rep;
 }
 
 std::string format_mac_colon(const uint8_t mac[6]) {
@@ -355,6 +503,30 @@ void WpaSupplicantStateMachine::init(const std::string& ssid,
     std::memcpy(sta_mac_, sta_mac, 6);
     std::memcpy(ap_mac_, ap_mac, 6);
     pmk_valid_ = derive_wpa_pmk(passphrase, ssid, pmk_);
+    has_snonce_ = false;
+    has_replay_counter_ = false;
+    last_replay_counter_ = 0;
+    anonce_.fill(0);
+    ptk_ = {};
+    gtk_ = {};
+    state_ = HandshakeState::Idle;
+}
+
+void WpaSupplicantStateMachine::init_with_pmk(const std::string& ssid,
+                                              const std::array<uint8_t, 32>& pmk,
+                                              const uint8_t sta_mac[6],
+                                              const uint8_t ap_mac[6],
+                                              Dot11Akm akm,
+                                              Dot11Cipher pairwise,
+                                              Dot11Cipher group) {
+    ssid_ = ssid;
+    akm_ = akm;
+    pairwise_ = pairwise;
+    group_ = group;
+    std::memcpy(sta_mac_, sta_mac, 6);
+    std::memcpy(ap_mac_, ap_mac, 6);
+    pmk_ = pmk;
+    pmk_valid_ = true;
     has_snonce_ = false;
     has_replay_counter_ = false;
     last_replay_counter_ = 0;
@@ -723,6 +895,14 @@ bool WifiProfileVault::load_all(std::vector<VaultWifiProfile>& out) const {
             vp.hidden = (p[4] == "1");
             vp.auto_connect = (p[5] == "1");
             try { vp.last_used_epoch = std::stoull(p[6]); } catch (...) {}
+            if (p.size() >= 13) {
+                try { vp.priority = std::stoi(p[7]); } catch (...) {}
+                vp.randomize_mac = (p[8] == "1");
+                vp.metered = (p[9] == "1");
+                vp.static_ipv4 = hex_decode_str(p[10]);
+                vp.static_gateway = hex_decode_str(p[11]);
+                vp.custom_dns = hex_decode_str(p[12]);
+            }
             if (!vp.ssid.empty()) out.push_back(std::move(vp));
         }
     }
@@ -738,7 +918,13 @@ bool WifiProfileVault::store_all(const std::vector<VaultWifiProfile>& profiles) 
             << (p.cipher.empty() ? "AES" : p.cipher) << "|"
             << (p.hidden ? 1 : 0) << "|"
             << (p.auto_connect ? 1 : 0) << "|"
-            << p.last_used_epoch << "\n";
+            << p.last_used_epoch << "|"
+            << p.priority << "|"
+            << (p.randomize_mac ? 1 : 0) << "|"
+            << (p.metered ? 1 : 0) << "|"
+            << hex_encode_str(p.static_ipv4) << "|"
+            << hex_encode_str(p.static_gateway) << "|"
+            << hex_encode_str(p.custom_dns) << "\n";
     }
     std::string plain = oss.str();
 
@@ -811,6 +997,7 @@ std::vector<VaultWifiProfile> WifiProfileVault::list_profiles() const {
     std::vector<VaultWifiProfile> all;
     load_all(all);
     std::sort(all.begin(), all.end(), [](const VaultWifiProfile& a, const VaultWifiProfile& b) {
+        if (a.priority != b.priority) return a.priority > b.priority;
         return a.last_used_epoch > b.last_used_epoch;
     });
     return all;
@@ -825,6 +1012,199 @@ bool WifiProfileVault::delete_profile(const std::string& ssid) {
     }), all.end());
     if (all.size() == old_sz) return false;
     return store_all(all);
+}
+
+// ============================================================================
+// PcapWriter (Standard Libpcap Little-Endian Format, Zero External Deps)
+// ============================================================================
+
+PcapWriter::~PcapWriter() {
+    close();
+}
+
+bool PcapWriter::open(const std::string& file_path, uint32_t linktype) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (ofs_.is_open()) ofs_.close();
+    count_ = 0;
+    path_ = file_path;
+    std::error_code ec;
+    auto parent = std::filesystem::path(file_path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    ofs_.open(file_path, std::ios::binary | std::ios::trunc);
+    if (!ofs_.good()) return false;
+    struct PcapGlobalHdr {
+        uint32_t magic;
+        uint16_t ver_major;
+        uint16_t ver_minor;
+        int32_t  thiszone;
+        uint32_t sigfigs;
+        uint32_t snaplen;
+        uint32_t network;
+    } hdr{0xa1b2c3d4u, 2, 4, 0, 0, 65535u, linktype};
+    ofs_.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    ofs_.flush();
+    return ofs_.good();
+}
+
+void PcapWriter::close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (ofs_.is_open()) {
+        ofs_.flush();
+        ofs_.close();
+    }
+}
+
+bool PcapWriter::is_open() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ofs_.is_open();
+}
+
+bool PcapWriter::write_packet(const uint8_t* data, size_t len) {
+    if (!data || len == 0 || len > 65535u) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!ofs_.is_open()) return false;
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    auto sec = std::chrono::duration_cast<std::chrono::seconds>(now).count();
+    auto usec = std::chrono::duration_cast<std::chrono::microseconds>(now).count() % 1000000LL;
+    struct PcapRecHdr {
+        uint32_t ts_sec;
+        uint32_t ts_usec;
+        uint32_t incl_len;
+        uint32_t orig_len;
+    } rec{static_cast<uint32_t>(sec), static_cast<uint32_t>(usec),
+          static_cast<uint32_t>(len), static_cast<uint32_t>(len)};
+    ofs_.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+    ofs_.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
+    ofs_.flush();
+    ++count_;
+    return ofs_.good();
+}
+
+uint64_t PcapWriter::packet_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return count_;
+}
+
+std::string PcapWriter::file_path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return path_;
+}
+
+// ============================================================================
+// Authenticated Encrypted StarNet Backup Bundle (.snbak)
+// ============================================================================
+
+bool pack_encrypted_backup(const std::map<std::string, std::string>& named_blobs,
+                           const std::string& passphrase,
+                           std::vector<uint8_t>& out_bytes) {
+    if (passphrase.empty()) return false;
+    std::vector<uint8_t> plain;
+    auto push_u32 = [&](uint32_t v) {
+        plain.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        plain.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        plain.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        plain.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    push_u32(static_cast<uint32_t>(named_blobs.size()));
+    for (const auto& [k, v] : named_blobs) {
+        push_u32(static_cast<uint32_t>(k.size()));
+        plain.insert(plain.end(), k.begin(), k.end());
+        push_u32(static_cast<uint32_t>(v.size()));
+        plain.insert(plain.end(), v.begin(), v.end());
+    }
+
+    uint8_t salt[16]{}, iv[16]{};
+    fill_secure_random(salt, sizeof(salt));
+    fill_secure_random(iv, sizeof(iv));
+
+    uint8_t key_mat[32]{};
+    pbkdf2_hmac_sha1(reinterpret_cast<const uint8_t*>(passphrase.data()), passphrase.size(),
+                     salt, sizeof(salt), 16384u, key_mat, sizeof(key_mat));
+
+    std::vector<uint8_t> ct(plain.size());
+    if (!plain.empty()) {
+        aes128_ctr_xor(key_mat, iv, plain.data(), ct.data(), plain.size());
+    }
+
+    // Header: "SNBK"(4) + version(1=0x01) + salt(16) + iv(16) + tag(32) + ct
+    std::vector<uint8_t> mac_in;
+    mac_in.reserve(1 + 16 + 16 + ct.size());
+    mac_in.push_back(0x01u);
+    mac_in.insert(mac_in.end(), salt, salt + 16);
+    mac_in.insert(mac_in.end(), iv, iv + 16);
+    mac_in.insert(mac_in.end(), ct.begin(), ct.end());
+    auto tag = hmac_sha256(key_mat + 16, 16, mac_in.data(), mac_in.size());
+    secure_zero(key_mat, sizeof(key_mat));
+
+    out_bytes.clear();
+    out_bytes.reserve(4 + 1 + 16 + 16 + 32 + ct.size());
+    out_bytes.insert(out_bytes.end(), {'S', 'N', 'B', 'K', 0x01u});
+    out_bytes.insert(out_bytes.end(), salt, salt + 16);
+    out_bytes.insert(out_bytes.end(), iv, iv + 16);
+    out_bytes.insert(out_bytes.end(), tag.begin(), tag.end());
+    out_bytes.insert(out_bytes.end(), ct.begin(), ct.end());
+    return true;
+}
+
+bool unpack_encrypted_backup(const uint8_t* data, size_t len,
+                             const std::string& passphrase,
+                             std::map<std::string, std::string>& out_blobs) {
+    out_blobs.clear();
+    if (!data || len < 4 + 1 + 16 + 16 + 32 || passphrase.empty()) return false;
+    if (std::memcmp(data, "SNBK", 4) != 0 || data[4] != 0x01u) return false;
+
+    const uint8_t* salt = data + 5;
+    const uint8_t* iv   = data + 21;
+    const uint8_t* tag  = data + 37;
+    const uint8_t* ct   = data + 69;
+    const size_t ct_len = len - 69;
+
+    uint8_t key_mat[32]{};
+    pbkdf2_hmac_sha1(reinterpret_cast<const uint8_t*>(passphrase.data()), passphrase.size(),
+                     salt, 16, 16384u, key_mat, sizeof(key_mat));
+
+    std::vector<uint8_t> mac_in;
+    mac_in.reserve(1 + 16 + 16 + ct_len);
+    mac_in.push_back(0x01u);
+    mac_in.insert(mac_in.end(), salt, salt + 16);
+    mac_in.insert(mac_in.end(), iv, iv + 16);
+    mac_in.insert(mac_in.end(), ct, ct + ct_len);
+    auto calc = hmac_sha256(key_mat + 16, 16, mac_in.data(), mac_in.size());
+    if (!constant_time_equal(calc.data(), tag, 32)) {
+        secure_zero(key_mat, sizeof(key_mat));
+        return false;
+    }
+
+    std::vector<uint8_t> plain(ct_len);
+    if (ct_len > 0) {
+        aes128_ctr_xor(key_mat, iv, ct, plain.data(), ct_len);
+    }
+    secure_zero(key_mat, sizeof(key_mat));
+
+    auto read_u32 = [&](size_t& pos, uint32_t& out_v) -> bool {
+        if (pos + 4 > plain.size()) return false;
+        out_v = (static_cast<uint32_t>(plain[pos]) << 24) |
+                (static_cast<uint32_t>(plain[pos + 1]) << 16) |
+                (static_cast<uint32_t>(plain[pos + 2]) << 8) |
+                static_cast<uint32_t>(plain[pos + 3]);
+        pos += 4;
+        return true;
+    };
+
+    size_t pos = 0;
+    uint32_t count = 0;
+    if (!read_u32(pos, count) || count > 10000u) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t klen = 0, vlen = 0;
+        if (!read_u32(pos, klen) || pos + klen > plain.size()) return false;
+        std::string k(reinterpret_cast<const char*>(plain.data() + pos), klen);
+        pos += klen;
+        if (!read_u32(pos, vlen) || pos + vlen > plain.size()) return false;
+        std::string v(reinterpret_cast<const char*>(plain.data() + pos), vlen);
+        pos += vlen;
+        out_blobs[std::move(k)] = std::move(v);
+    }
+    return true;
 }
 
 } // namespace starnet::wifi

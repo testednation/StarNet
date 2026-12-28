@@ -5,9 +5,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace starnet { struct WifiNetwork; }
 
 namespace starnet::wifi {
 
@@ -49,11 +54,20 @@ struct ParsedBeaconIes {
     bool pmf_capable = false;
     bool pmf_required = false;
 
+    // Wi-Fi Generation & Channel Width (IE 45/61 HT, IE 191/192 VHT, IE 255 ext 35/36 HE, ext 106/108 EHT)
+    bool has_ht = false;   // 802.11n (Wi-Fi 4)
+    bool has_vht = false;  // 802.11ac (Wi-Fi 5)
+    bool has_he = false;   // 802.11ax (Wi-Fi 6 / 6E)
+    bool has_eht = false;  // 802.11be (Wi-Fi 7)
+    bool has_6ghz_op = false;
+    uint16_t channel_width_mhz = 20;
+
     std::vector<uint8_t> raw_rsn_ie;
     std::vector<uint8_t> raw_wpa_ie;
 
     std::string auth_string() const;
     std::string cipher_string() const;
+    std::string wifi_generation(const std::string& band_hint = "") const;
     Dot11Cipher preferred_pairwise_cipher() const;
     Dot11Akm preferred_akm() const;
 };
@@ -65,11 +79,32 @@ ParsedBeaconIes parse_beacon_ies(const uint8_t* ies, size_t len);
 std::vector<uint8_t> build_rsn_ie(Dot11Cipher pairwise, Dot11Cipher group, Dot11Akm akm);
 std::vector<uint8_t> build_wpa1_ie(Dot11Cipher pairwise, Dot11Cipher group);
 
-// Signal / Frequency utilities
+// Signal / Frequency utilities (accepts either kHz or MHz; supports 2.4 / 5 / 6 GHz)
 uint32_t rssi_to_signal_quality(int32_t rssi_dbm);
-void freq_khz_to_band_channel(uint32_t freq_khz, std::string& band, uint32_t& channel);
+void freq_khz_to_band_channel(uint32_t freq_khz_or_mhz, std::string& band, uint32_t& channel);
 std::string format_mac_colon(const uint8_t mac[6]);
 bool parse_mac_colon(const std::string& s, uint8_t out[6]);
+
+// ============================================================================
+// 2.4 / 5 / 6 GHz Channel Congestion Analyzer
+// ============================================================================
+
+struct ChannelCongestionEntry {
+    std::string band;       // "2.4GHz", "5GHz", "6GHz"
+    uint32_t channel = 0;
+    uint32_t ap_count = 0;
+    uint32_t score = 0;     // 0 (clean) .. 100 (heavily congested, includes +/-2 overlap on 2.4GHz)
+    bool recommended = false;
+};
+
+struct ChannelAnalysisReport {
+    std::vector<ChannelCongestionEntry> channels;
+    uint32_t best_24ghz_channel = 1;
+    uint32_t best_5ghz_channel = 36;
+    uint32_t best_6ghz_channel = 37;
+};
+
+ChannelAnalysisReport analyze_channel_congestion(const std::vector<WifiNetwork>& networks);
 
 // ============================================================================
 // IEEE 802.11i EAPOL-Key 4-Way Handshake & Group Key Supplicant State Machine
@@ -111,6 +146,15 @@ public:
               Dot11Akm akm = Dot11Akm::Wpa2Psk,
               Dot11Cipher pairwise = Dot11Cipher::CCMP128,
               Dot11Cipher group = Dot11Cipher::CCMP128);
+
+    // Optional pre-derived PMK (e.g. from WPA3-SAE Dragonfly or PMKID cache)
+    void init_with_pmk(const std::string& ssid,
+                       const std::array<uint8_t, 32>& pmk,
+                       const uint8_t sta_mac[6],
+                       const uint8_t ap_mac[6],
+                       Dot11Akm akm = Dot11Akm::Wpa3Sae,
+                       Dot11Cipher pairwise = Dot11Cipher::CCMP128,
+                       Dot11Cipher group = Dot11Cipher::CCMP128);
 
     // Optional deterministic SNonce injection for RFC/IEEE unit test vectors
     void set_fixed_snonce_for_test(const uint8_t snonce[32]);
@@ -175,6 +219,12 @@ struct VaultWifiProfile {
     bool hidden = false;
     bool auto_connect = true;
     uint64_t last_used_epoch = 0;
+    int32_t priority = 0;
+    bool randomize_mac = false;
+    bool metered = false;
+    std::string static_ipv4;    // Optional e.g. "192.168.1.50/24"
+    std::string static_gateway; // Optional e.g. "192.168.1.1"
+    std::string custom_dns;     // Optional CSV e.g. "1.1.1.1,9.9.9.9"
 };
 
 class WifiProfileVault {
@@ -187,6 +237,7 @@ public:
     std::optional<VaultWifiProfile> get_profile(const std::string& ssid) const;
     std::vector<VaultWifiProfile> list_profiles() const;
     bool delete_profile(const std::string& ssid);
+    const std::string& path() const { return path_; }
 
 private:
     bool load_all(std::vector<VaultWifiProfile>& out) const;
@@ -195,5 +246,41 @@ private:
 
     std::string path_;
 };
+
+// ============================================================================
+// Zero-Dependency Wireshark-Compatible .pcap Packet Capture Writer (DLT_EN10MB)
+// ============================================================================
+
+class PcapWriter {
+public:
+    PcapWriter() = default;
+    ~PcapWriter();
+
+    bool open(const std::string& file_path, uint32_t linktype = 1u /* DLT_EN10MB */);
+    void close();
+    bool is_open() const;
+    bool write_packet(const uint8_t* data, size_t len);
+    uint64_t packet_count() const;
+    std::string file_path() const;
+
+private:
+    mutable std::mutex mu_;
+    std::ofstream ofs_;
+    std::string path_;
+    uint64_t count_ = 0;
+};
+
+// ============================================================================
+// Authenticated Encrypted StarNet Backup Bundle (.snbak)
+// PBKDF2-HMAC-SHA1 (16384 rounds) + AES-128-CTR + HMAC-SHA256
+// ============================================================================
+
+bool pack_encrypted_backup(const std::map<std::string, std::string>& named_blobs,
+                           const std::string& passphrase,
+                           std::vector<uint8_t>& out_bytes);
+
+bool unpack_encrypted_backup(const uint8_t* data, size_t len,
+                             const std::string& passphrase,
+                             std::map<std::string, std::string>& out_blobs);
 
 } // namespace starnet::wifi

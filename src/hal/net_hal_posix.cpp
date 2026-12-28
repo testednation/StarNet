@@ -1,17 +1,21 @@
 #include "starnet/net_hal.hpp"
 #include "starnet/log.hpp"
 #include "starnet/socket_util.hpp"
+#include "starnet/wifi_80211_protocol.hpp"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifdef __linux__
 #include <netpacket/packet.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +26,19 @@
 namespace starnet {
 
 namespace {
+
+bool path_exists_posix(const std::string& p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0;
+}
+
+bool is_linux_wireless_iface(const std::string& name) {
+    if (path_exists_posix("/sys/class/net/" + name + "/wireless") ||
+        path_exists_posix("/sys/class/net/" + name + "/phy80211")) {
+        return true;
+    }
+    return name.rfind("wl", 0) == 0 || name.rfind("wifi", 0) == 0 || name.rfind("ath", 0) == 0;
+}
 
 std::string format_ipv6_bytes(const uint8_t b[16]) {
     char buf[INET6_ADDRSTRLEN] = {};
@@ -116,14 +133,26 @@ public:
                 if (ifa->ifa_flags & IFF_LOOPBACK) {
                     entry.kind = STARNET_ADAPTER_LOOPBACK;
                     entry.role = STARNET_ROLE_LOOPBACK;
-                } else if (name.rfind("wl", 0) == 0) {
+                } else if (is_linux_wireless_iface(name)) {
                     entry.kind = STARNET_ADAPTER_WIFI;
                 } else if (name.rfind("usb", 0) == 0 || name.rfind("enx", 0) == 0) {
                     entry.kind = STARNET_ADAPTER_USB_RNDIS;
-                } else if (name.rfind("docker", 0) == 0 || name.rfind("veth", 0) == 0 || name.rfind("br-", 0) == 0) {
+                } else if (name.rfind("docker", 0) == 0 || name.rfind("veth", 0) == 0 ||
+                           name.rfind("br-", 0) == 0 || name.rfind("virbr", 0) == 0 ||
+                           name.rfind("sit", 0) == 0 || name.rfind("tun", 0) == 0) {
                     entry.kind = STARNET_ADAPTER_VIRTUAL;
                 } else {
                     entry.kind = STARNET_ADAPTER_ETHERNET;
+                }
+                {
+                    std::ifstream mf("/sys/class/net/" + name + "/mtu");
+                    uint32_t mtu_v = 0;
+                    if (mf >> mtu_v && mtu_v > 0) entry.mtu = mtu_v;
+                    std::ifstream sf("/sys/class/net/" + name + "/speed");
+                    long spd_mbps = 0;
+                    if (sf >> spd_mbps && spd_mbps > 0) {
+                        entry.link_speed_bps = static_cast<uint64_t>(spd_mbps) * 1000000ULL;
+                    }
                 }
                 auto dit = dev_stats.find(name);
                 if (dit != dev_stats.end()) {
@@ -333,6 +362,94 @@ public:
         return hops;
     }
 
+    std::vector<WifiAdapterDiag> diagnose_wifi() override {
+        std::vector<WifiAdapterDiag> out;
+        for (const auto& iface : list_interfaces()) {
+            if (iface.kind != STARNET_ADAPTER_WIFI) continue;
+            WifiAdapterDiag d;
+            d.description = iface.description;
+            d.if_guid = iface.name;
+            d.device_instance_id = "/sys/class/net/" + iface.name;
+            d.present_in_wlanapi = true;
+            d.wlansvc_running = true;
+            d.diagnosis = iface.oper_up ? "Healthy (Linux wireless interface UP)" : "Linux wireless interface DOWN";
+            out.push_back(std::move(d));
+        }
+        return out;
+    }
+
+    std::vector<WifiNetwork> scan_wifi() override {
+        std::vector<WifiNetwork> out;
+        // Read active Linux wireless links from /proc/net/wireless if present
+        std::ifstream wf("/proc/net/wireless");
+        std::string line;
+        std::getline(wf, line);
+        std::getline(wf, line);
+        while (std::getline(wf, line)) {
+            auto colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            std::string ifname = line.substr(0, colon);
+            while (!ifname.empty() && ifname.front() == ' ') ifname.erase(ifname.begin());
+            std::istringstream iss(line.substr(colon + 1));
+            int status = 0;
+            double link_q = 0, level_dbm = -70;
+            if (iss >> status >> link_q >> level_dbm) {
+                WifiNetwork w;
+                w.ssid = ifname;
+                w.rssi_dbm = static_cast<int32_t>(level_dbm);
+                w.signal_quality = wifi::rssi_to_signal_quality(w.rssi_dbm);
+                w.connected = true;
+                w.auth = "WPA2-PSK";
+                w.cipher = "AES";
+                w.secured = true;
+                out.push_back(std::move(w));
+            }
+        }
+        return out;
+    }
+
+    std::vector<WifiProfileInfo> list_wifi_profiles(bool include_keys) override {
+        std::vector<WifiProfileInfo> out;
+        for (const auto& vp : vault_.list_profiles()) {
+            WifiProfileInfo info;
+            info.name = vp.ssid;
+            info.ssid = vp.ssid;
+            info.auth = vp.auth;
+            if (include_keys) info.key = vp.passphrase;
+            info.auto_connect = vp.auto_connect;
+            info.randomize_mac = vp.randomize_mac;
+            info.metered = vp.metered;
+            info.custom_dns = vp.custom_dns;
+            out.push_back(std::move(info));
+        }
+        return out;
+    }
+
+    bool forget_wifi_profile(const std::string& profile_name) override {
+        return vault_.delete_profile(profile_name);
+    }
+
+    bool update_wifi_profile_prefs(const std::string& ssid, bool auto_connect,
+                                   bool randomize_mac, bool metered,
+                                   const std::string& custom_dns) override {
+        if (ssid.empty()) return false;
+        auto existing = vault_.get_profile(ssid);
+        wifi::VaultWifiProfile vp = existing.value_or(wifi::VaultWifiProfile{});
+        vp.ssid = ssid;
+        if (vp.auth.empty()) vp.auth = "WPA2-PSK";
+        if (vp.cipher.empty()) vp.cipher = "AES";
+        vp.auto_connect = auto_connect;
+        vp.randomize_mac = randomize_mac;
+        vp.metered = metered;
+        vp.custom_dns = custom_dns;
+        return vault_.save_profile(vp);
+    }
+
+    bool start_wifi_pcap(const std::string& path) override { return pcap_.open(path); }
+    void stop_wifi_pcap() override { pcap_.close(); }
+    bool is_wifi_pcap_active() const override { return pcap_.is_open(); }
+    uint64_t wifi_pcap_packet_count() const override { return pcap_.packet_count(); }
+
     bool start_interface_watcher(std::function<void()> on_change) override {
         on_change_ = std::move(on_change);
         return true;
@@ -341,6 +458,8 @@ public:
     bool is_elevated() const override { return geteuid() == 0; }
 
 private:
+    wifi::WifiProfileVault vault_;
+    wifi::PcapWriter pcap_;
     std::function<void()> on_change_;
 };
 

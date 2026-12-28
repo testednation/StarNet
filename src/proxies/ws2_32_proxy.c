@@ -49,8 +49,43 @@ static CRITICAL_SECTION g_lock;
 /* Per-app network policy loaded from starnet_app_policy.ini or env vars */
 static DWORD g_policy_bind_ip_net = 0; /* 0 = disabled */
 static int   g_policy_lan_only = 0;
+static int   g_policy_block_all = 0;
+static DWORD g_policy_max_kbps = 0;    /* 0 = unlimited */
 static DWORD g_policy_proxy_ip_net = 0;
 static unsigned short g_policy_proxy_port_net = 0;
+
+/* Live per-process RX/TX counters & token bucket (XP-safe GetTickCount) */
+static volatile LONG g_tx_kb = 0;
+static volatile LONG g_rx_kb = 0;
+static DWORD g_tb_last_tick = 0;
+static LONG  g_tb_bytes = 0;
+
+static void throttle_bytes_if_needed(int bytes, int is_tx) {
+    if (bytes <= 0) return;
+    if (is_tx) InterlockedExchangeAdd(&g_tx_kb, (bytes + 1023) / 1024);
+    else       InterlockedExchangeAdd(&g_rx_kb, (bytes + 1023) / 1024);
+    if (g_policy_max_kbps == 0) return;
+
+    DWORD sleep_ms = 0;
+    EnterCriticalSection(&g_lock);
+    DWORD now = GetTickCount();
+    if (g_tb_last_tick == 0) g_tb_last_tick = now;
+    DWORD elapsed = now - g_tb_last_tick;
+    if (elapsed >= 1000u) {
+        g_tb_last_tick = now;
+        g_tb_bytes = 0;
+    }
+    g_tb_bytes += bytes;
+    DWORD limit_bps = g_policy_max_kbps * 1024u;
+    if ((DWORD)g_tb_bytes > limit_bps) {
+        DWORD over = (DWORD)g_tb_bytes - limit_bps;
+        sleep_ms = (over * 1000u) / (limit_bps ? limit_bps : 1u);
+        if (sleep_ms < 10u) sleep_ms = 10u;
+        if (sleep_ms > 500u) sleep_ms = 500u;
+    }
+    LeaveCriticalSection(&g_lock);
+    if (sleep_ms > 0) Sleep(sleep_ms);
+}
 
 static unsigned short sn_htons(unsigned short v) {
     return (unsigned short)((v >> 8) | (v << 8));
@@ -131,6 +166,13 @@ static void load_app_policy(const wchar_t* self_path) {
     if (GetEnvironmentVariableA("STARNET_LAN_ONLY", env_buf, sizeof(env_buf)) > 0) {
         g_policy_lan_only = (env_buf[0] == '1' || env_buf[0] == 't' || env_buf[0] == 'T');
     }
+    if (GetEnvironmentVariableA("STARNET_BLOCK_ALL", env_buf, sizeof(env_buf)) > 0) {
+        g_policy_block_all = (env_buf[0] == '1' || env_buf[0] == 't' || env_buf[0] == 'T');
+    }
+    if (GetEnvironmentVariableA("STARNET_MAX_KBPS", env_buf, sizeof(env_buf)) > 0) {
+        int kb = atoi(env_buf);
+        if (kb > 0) g_policy_max_kbps = (DWORD)kb;
+    }
     if (GetEnvironmentVariableA("STARNET_PROXY_ADDR", env_buf, sizeof(env_buf)) > 0) {
         apply_proxy_spec(env_buf);
     }
@@ -165,6 +207,11 @@ static void load_app_policy(const wchar_t* self_path) {
             if (ip != 0) g_policy_bind_ip_net = ip;
         } else if (strncmp(line, "lan_only=", 9) == 0) {
             g_policy_lan_only = (line[9] == '1' || line[9] == 't' || line[9] == 'T');
+        } else if (strncmp(line, "block_all=", 10) == 0) {
+            g_policy_block_all = (line[10] == '1' || line[10] == 't' || line[10] == 'T');
+        } else if (strncmp(line, "max_kbps=", 9) == 0) {
+            int kb = atoi(line + 9);
+            if (kb > 0) g_policy_max_kbps = (DWORD)kb;
         } else if (strncmp(line, "socks5_proxy=", 13) == 0) {
             apply_proxy_spec(line + 13);
         }
@@ -276,10 +323,15 @@ static FARPROC resolve_orig(const char* proc_name) {
     }
 
 SN_EXPORT DWORD WINAPI StarNetWs2ProxyVersion(void) {
-    return 0x00010400u; /* 1.4.0 */
+    return 0x00010700u; /* 1.7.0 */
 }
 
-/* Policy-aware connect(): supports LAN-only sandboxing, per-app NIC bind, and SOCKS5 redirect */
+SN_EXPORT void WINAPI StarNetWs2GetStats(DWORD* out_rx_kb, DWORD* out_tx_kb) {
+    if (out_rx_kb) *out_rx_kb = (DWORD)g_rx_kb;
+    if (out_tx_kb) *out_tx_kb = (DWORD)g_tx_kb;
+}
+
+/* Policy-aware connect(): supports block-all firewall, LAN-only sandboxing, per-app NIC bind, and SOCKS5 redirect */
 SN_EXPORT int WINAPI connect(SN_SOCKET s, const SN_SOCKADDR* name, int namelen) {
     typedef int (WINAPI *ConnectFn)(SN_SOCKET, const SN_SOCKADDR*, int);
     typedef int (WINAPI *BindFn)(SN_SOCKET, const SN_SOCKADDR*, int);
@@ -294,6 +346,13 @@ SN_EXPORT int WINAPI connect(SN_SOCKET s, const SN_SOCKADDR* name, int namelen) 
 
     if (name && namelen >= (int)sizeof(SN_SOCKADDR_IN) && name->sa_family == SN_AF_INET) {
         const SN_SOCKADDR_IN* dst = (const SN_SOCKADDR_IN*)name;
+
+        /* 0. Per-app firewall kill-switch (block_all=1) */
+        if (g_policy_block_all && (dst->sin_addr & 0xFFu) != 127u) {
+            FARPROC fp_err = resolve_orig("WSASetLastError");
+            if (fp_err) { SetErrFn set_err = NULL; memcpy(&set_err, &fp_err, sizeof(set_err)); set_err(SN_WSAEACCES); }
+            return SN_SOCKET_ERROR;
+        }
 
         /* 1. LAN-only policy guard */
         if (g_policy_lan_only && !is_lan_or_loopback_net(dst->sin_addr)) {
@@ -353,6 +412,29 @@ SN_EXPORT int WINAPI connect(SN_SOCKET s, const SN_SOCKADDR* name, int namelen) 
     return orig_connect(s, name, namelen);
 }
 
+/* Rate-limited & telemetry-tracked send() / recv() */
+SN_EXPORT int WINAPI send(SN_SOCKET s, const char* buf, int len, int flags) {
+    typedef int (WINAPI *FnType)(SN_SOCKET, const char*, int, int);
+    FARPROC fp = resolve_orig("send");
+    if (!fp) return SN_SOCKET_ERROR;
+    FnType fn = NULL;
+    memcpy(&fn, &fp, sizeof(fn));
+    int r = fn(s, buf, len, flags);
+    if (r > 0) throttle_bytes_if_needed(r, 1);
+    return r;
+}
+
+SN_EXPORT int WINAPI recv(SN_SOCKET s, char* buf, int len, int flags) {
+    typedef int (WINAPI *FnType)(SN_SOCKET, char*, int, int);
+    FARPROC fp = resolve_orig("recv");
+    if (!fp) return SN_SOCKET_ERROR;
+    FnType fn = NULL;
+    memcpy(&fn, &fp, sizeof(fn));
+    int r = fn(s, buf, len, flags);
+    if (r > 0) throttle_bytes_if_needed(r, 0);
+    return r;
+}
+
 /* Standard Winsock2 API transparent forwarders */
 FORWARD_RET(int, SN_WSANOTINITIALISED, WSAStartup, (WORD a, PVOID b), (a, b))
 FORWARD_RET(int, SN_SOCKET_ERROR, WSACleanup, (void), ())
@@ -366,11 +448,9 @@ FORWARD_RET(int, SN_SOCKET_ERROR, listen, (SN_SOCKET a, int b), (a, b))
 FORWARD_RET(SN_SOCKET, SN_INVALID_SOCKET, accept, (SN_SOCKET a, SN_SOCKADDR* b, int* c), (a, b, c))
 FORWARD_RET(SN_SOCKET, SN_INVALID_SOCKET, WSAAccept, (SN_SOCKET a, SN_SOCKADDR* b, int* c, PVOID d, DWORD_PTR e), (a, b, c, d, e))
 FORWARD_RET(int, SN_SOCKET_ERROR, WSAConnect, (SN_SOCKET a, const SN_SOCKADDR* b, int c, PVOID d, PVOID e, PVOID f, PVOID g), (a, b, c, d, e, f, g))
-FORWARD_RET(int, SN_SOCKET_ERROR, send, (SN_SOCKET a, const char* b, int c, int d), (a, b, c, d))
 FORWARD_RET(int, SN_SOCKET_ERROR, sendto, (SN_SOCKET a, const char* b, int c, int d, const SN_SOCKADDR* e, int f), (a, b, c, d, e, f))
 FORWARD_RET(int, SN_SOCKET_ERROR, WSASend, (SN_SOCKET a, PVOID b, DWORD c, LPDWORD d, DWORD e, LPOVERLAPPED f, PVOID g), (a, b, c, d, e, f, g))
 FORWARD_RET(int, SN_SOCKET_ERROR, WSASendTo, (SN_SOCKET a, PVOID b, DWORD c, LPDWORD d, DWORD e, const SN_SOCKADDR* f, int g, LPOVERLAPPED h, PVOID i), (a, b, c, d, e, f, g, h, i))
-FORWARD_RET(int, SN_SOCKET_ERROR, recv, (SN_SOCKET a, char* b, int c, int d), (a, b, c, d))
 FORWARD_RET(int, SN_SOCKET_ERROR, recvfrom, (SN_SOCKET a, char* b, int c, int d, SN_SOCKADDR* e, int* f), (a, b, c, d, e, f))
 FORWARD_RET(int, SN_SOCKET_ERROR, WSARecv, (SN_SOCKET a, PVOID b, DWORD c, LPDWORD d, LPDWORD e, LPOVERLAPPED f, PVOID g), (a, b, c, d, e, f, g))
 FORWARD_RET(int, SN_SOCKET_ERROR, WSARecvFrom, (SN_SOCKET a, PVOID b, DWORD c, LPDWORD d, LPDWORD e, SN_SOCKADDR* f, int* g, LPOVERLAPPED h, PVOID i), (a, b, c, d, e, f, g, h, i))

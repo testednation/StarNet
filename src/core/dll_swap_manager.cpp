@@ -671,7 +671,9 @@ SwapResult DllSwapManager::apply_app_bind(const std::string& app_dir_or_exe,
                                           const std::string& ws2_proxy_dll_path,
                                           const std::string& bind_ip,
                                           bool lan_only,
-                                          const std::string& socks5_proxy) {
+                                          const std::string& socks5_proxy,
+                                          uint32_t max_kbps,
+                                          bool block_all) {
     SwapResult res;
     if (app_dir_or_exe.empty() || ws2_proxy_dll_path.empty()) {
         res.message = "App folder/exe path and ws2_32 proxy DLL path are required";
@@ -718,6 +720,8 @@ SwapResult DllSwapManager::apply_app_bind(const std::string& app_dir_or_exe,
     if (!bind_ip.empty()) pf << "bind_ip=" << bind_ip << "\n";
     pf << "lan_only=" << (lan_only ? "1" : "0") << "\n";
     if (!socks5_proxy.empty()) pf << "socks5_proxy=" << socks5_proxy << "\n";
+    if (max_kbps > 0) pf << "max_kbps=" << max_kbps << "\n";
+    if (block_all) pf << "block_all=1\n";
     pf.close();
 
     res.ok = true;
