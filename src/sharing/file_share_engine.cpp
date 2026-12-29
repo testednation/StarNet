@@ -1,5 +1,6 @@
 #include "starnet/file_share_engine.hpp"
 #include "starnet/log.hpp"
+#include "starnet/qr_code.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -311,7 +312,7 @@ bool FileShareEngine::start(uint16_t listen_port, const std::vector<ShareFolderC
         add_share(s);
     }
 
-    listener_ = create_tcp_listener(listen_port);
+    listener_ = create_tcp_listener_dualstack(listen_port);
     if (!listener_.valid()) {
         log_warn("FileShare", "Failed to bind TCP port " + std::to_string(listen_port));
         return false;
@@ -320,7 +321,7 @@ bool FileShareEngine::start(uint16_t listen_port, const std::vector<ShareFolderC
     bound_port_.store(get_bound_port(listener_.get()));
     running_.store(true);
     accept_thread_ = std::thread(&FileShareEngine::accept_loop, this);
-    log_info("FileShare", "Zero-config HTTP/WebDAV file sharing listening on TCP port " +
+    log_info("FileShare", "Zero-config dual-stack HTTP/WebDAV & LAN Web UI listening on TCP port " +
              std::to_string(bound_port_.load()));
     return true;
 }
@@ -564,7 +565,7 @@ void FileShareEngine::accept_loop() {
         int ready = select(static_cast<int>(lfd) + 1, &rfds, nullptr, nullptr, &tv);
         if (ready <= 0) continue;
 
-        sockaddr_in peer{};
+        sockaddr_storage peer{};
 #ifdef _WIN32
         int plen = sizeof(peer);
 #else
@@ -604,6 +605,91 @@ void FileShareEngine::handle_client(UniqueSocket client) {
         return it != headers.end() && it->second == req_pin;
     };
 
+    // Inline SVG QR Code endpoint (/_starnet/qr.svg) for 1-tap phone scan
+    if (url_path == "/_starnet/qr.svg" || url_path == "/__starnet/qr.svg") {
+        std::string host_hdr;
+        auto hit = headers.find("host");
+        if (hit != headers.end() && !hit->second.empty()) host_hdr = hit->second;
+        else host_hdr = "127.0.0.1:" + std::to_string(bound_port_.load());
+        std::string target_url = "http://" + host_hdr + "/_starnet/";
+        auto qr = QrCode::encode_text(target_url);
+        std::ostringstream svg;
+        int quiet = 2;
+        int dim = qr.empty() ? 25 : (qr.size + quiet * 2);
+        svg << "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 " << dim << " " << dim
+            << "' width='136' height='136' shape-rendering='crispEdges'>"
+            << "<rect width='100%' height='100%' fill='#ffffff'/>";
+        if (!qr.empty()) {
+            svg << "<path fill='#0d1117' d='";
+            for (int y = 0; y < qr.size; ++y) {
+                for (int x = 0; x < qr.size; ++x) {
+                    if (qr.get(x, y)) {
+                        svg << "M" << (x + quiet) << "," << (y + quiet) << "h1v1h-1z";
+                    }
+                }
+            }
+            svg << "'/>";
+        }
+        svg << "</svg>";
+        send_http_response(client.get(), 200, "OK", "image/svg+xml", svg.str());
+        return;
+    }
+
+    // Phone-to-PC Drag-and-Drop Upload endpoint (POST /_starnet/upload?name=<filename>)
+    if ((url_path == "/_starnet/upload" || url_path == "/__starnet/upload") && (method == "POST" || method == "PUT")) {
+        if (!check_pin()) {
+            send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
+            return;
+        }
+        std::string fname = "dropped_file.bin";
+        auto npos = query_str.find("name=");
+        if (npos != std::string::npos) {
+            auto nend = query_str.find('&', npos + 5);
+            fname = url_decode(query_str.substr(npos + 5, nend == std::string::npos ? std::string::npos : (nend - npos - 5)));
+        }
+        // Sanitize basename (strip any path separators or traversal)
+        auto slash = fname.find_last_of("\\/");
+        if (slash != std::string::npos) fname = fname.substr(slash + 1);
+        std::string clean_name;
+        for (char c : fname) {
+            if (c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' ||
+                static_cast<unsigned char>(c) < 32) continue;
+            clean_name.push_back(c);
+        }
+        if (clean_name.empty() || clean_name == "." || clean_name == "..") clean_name = "dropped_file.bin";
+
+        ShareFolderConfig target_share{};
+        bool found_rw = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& [sname, scfg] : shares_) {
+                if (!scfg.read_only && !scfg.path.empty()) {
+                    target_share = scfg;
+                    found_rw = true;
+                    break;
+                }
+            }
+        }
+        if (!found_rw) {
+            send_http_response(client.get(), 403, "Forbidden", "text/plain", "No writable share folder configured\n");
+            return;
+        }
+        bool is_ro = false;
+        auto resolved = resolve_safe_path(target_share.name, clean_name, is_ro);
+        if (!resolved.has_value() || is_ro) {
+            send_http_response(client.get(), 403, "Forbidden", "text/plain", "Invalid filename\n");
+            return;
+        }
+        std::ofstream out_f(*resolved, std::ios::binary | std::ios::trunc);
+        if (!out_f.good() || !stream_body_to_file(client.get(), content_length, initial_body, out_f)) {
+            send_http_response(client.get(), 500, "Internal Server Error", "text/plain", "Upload write failed\n");
+            return;
+        }
+        send_http_response(client.get(), 201, "Created", "text/plain; charset=utf-8",
+                           "Uploaded '" + clean_name + "' (" + std::to_string(content_length) + " bytes) -> " + target_share.name + "\n");
+        return;
+    }
+
     // Zero-config Mobile-Friendly LAN Web Control Panel (/_starnet/ & /_starnet/api/cmd)
     if (url_path == "/_starnet" || url_path == "/_starnet/" || url_path == "/__starnet" || url_path == "/__starnet/") {
         std::string host_name;
@@ -612,15 +698,18 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<title>StarNet " STARNET_VERSION_STR " — " + xml_escape(host_name) + "</title>"
             "<style>body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;padding:16px;}"
-            ".hdr{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #21262d;padding-bottom:12px;margin-bottom:16px}"
+            ".hdr{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #21262d;padding-bottom:12px;margin-bottom:16px;flex-wrap:wrap;gap:8px}"
             ".badge{background:#1f6feb;color:#fff;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600}"
             ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}"
             ".card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px}"
             ".card h3{margin:0 0 10px;font-size:15px;color:#58a6ff}"
-            "pre{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:10px;overflow:auto;font-size:12px;max-height:240px;margin:0}"
-            ".row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}"
+            "pre{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:10px;overflow:auto;font-size:12px;max-height:240px;margin:0;white-space:pre-wrap}"
+            ".row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center}"
+            ".drop{border:2px dashed #30363d;border-radius:8px;padding:16px;text-align:center;cursor:pointer;background:#0d1117;margin-bottom:8px;font-size:13px;color:#8b949e}"
+            ".drop.over{border-color:#58a6ff;color:#e6edf3;background:#13233a}"
             "button{background:#238636;color:#fff;border:0;border-radius:6px;padding:7px 12px;cursor:pointer;font-size:13px;font-weight:600}"
-            "button.sec{background:#30363d}button:hover{opacity:.9}input{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 10px}"
+            "button.sec{background:#30363d}button:hover{opacity:.9}input,textarea{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 10px;font-family:inherit}"
+            "textarea{width:100%;box-sizing:border-box;min-height:64px;margin-bottom:8px}"
             "a{color:#58a6ff;text-decoration:none}</style></head><body>"
             "<div class=hdr><div><strong>StarNet Control Panel</strong> &middot; " + xml_escape(host_name) + "</div>"
             "<div><span class=badge>v" STARNET_VERSION_STR "</span> &nbsp;<a href='/'>Browse Shares &rarr;</a></div></div>"
@@ -628,22 +717,43 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             "<input id=pin placeholder='Pairing PIN (optional)' type=password>"
             "<button onclick='refreshAll()'>Refresh</button>"
             "<button class=sec onclick=\"runCmd('wifi-scan','wifi')\">Scan Wi-Fi</button>"
+            "<button class=sec onclick=\"runCmd('wifi-channels','wifi')\">Channels</button>"
+            "<button class=sec onclick=\"runCmd('wifi-test-hardware','status')\">HW Test</button>"
+            "<button class=sec onclick=\"runCmd('security-alerts','sec')\">Security</button>"
             "<button class=sec onclick=\"runCmd('adblock-on','status')\">AdBlock ON</button>"
             "<button class=sec onclick=\"runCmd('adblock-off','status')\">AdBlock OFF</button>"
             "<button class=sec onclick=\"runCmd('dnscrypt-on','status')\">Encrypted DNS ON</button>"
             "</div>"
             "<div class=grid>"
+            "<div class=card><h3>Phone-to-PC File Drop &amp; QR</h3>"
+            "<div style='display:flex;gap:12px;align-items:center;flex-wrap:wrap'>"
+            "<img src='/_starnet/qr.svg' alt='Scan QR' style='border-radius:6px;border:1px solid #30363d;width:112px;height:112px'>"
+            "<div style='flex:1;min-width:170px'>"
+            "<div id=drop class=drop onclick=\"document.getElementById('fup').click()\">Drop files here or tap to upload to PC Share</div>"
+            "<input id=fup type=file multiple style='display:none' onchange='uploadFiles(this.files)'>"
+            "<pre id=upst style='max-height:70px'>Ready for drag-and-drop upload.</pre></div></div></div>"
+            "<div class=card><h3>LAN Clipboard Sync</h3>"
+            "<textarea id=clip placeholder='Paste text to push to PC clipboard...'></textarea>"
+            "<div class=row style='margin:0'><button onclick='pushClip()'>Push to PC</button>"
+            "<button class=sec onclick='pullClip()'>Pull from PC</button></div></div>"
             "<div class=card><h3>Node &amp; Stack Status</h3><pre id=status>Loading...</pre></div>"
+            "<div class=card><h3>Security Guard (Rogue AP / ARP)</h3><pre id=sec>Loading...</pre></div>"
             "<div class=card><h3>Detected Adapters</h3><pre id=adapters>Loading...</pre></div>"
             "<div class=card><h3>Wi-Fi Networks</h3><pre id=wifi>Loading...</pre></div>"
             "<div class=card><h3>Peers &amp; Shares</h3><pre id=peers>Loading...</pre></div>"
             "</div>"
             "<script>"
-            "async function runCmd(cmd,target){"
-            "const h={'Content-Type':'text/plain'};const p=document.getElementById('pin').value;if(p)h['X-StarNet-Pin']=p;"
-            "const r=await fetch('/_starnet/api/cmd',{method:'POST',headers:h,body:cmd});"
+            "function hdrs(ct){const h={};if(ct)h['Content-Type']=ct;const p=document.getElementById('pin').value;if(p)h['X-StarNet-Pin']=p;return h;}"
+            "async function runCmd(cmd,target){const r=await fetch('/_starnet/api/cmd',{method:'POST',headers:hdrs('text/plain'),body:cmd});"
             "document.getElementById(target).textContent=await r.text();}"
-            "function refreshAll(){runCmd('status','status');runCmd('adapters','adapters');runCmd('wifi-scan','wifi');runCmd('peers','peers');}"
+            "async function uploadFiles(files){const out=[];for(const f of files){"
+            "const r=await fetch('/_starnet/upload?name='+encodeURIComponent(f.name),{method:'POST',headers:hdrs('application/octet-stream'),body:f});"
+            "out.push(await r.text());}document.getElementById('upst').textContent=out.join('');}"
+            "async function pushClip(){await fetch('/__starnet/clipboard',{method:'PUT',headers:hdrs('text/plain'),body:document.getElementById('clip').value});}"
+            "async function pullClip(){const r=await fetch('/__starnet/clipboard',{headers:hdrs()});document.getElementById('clip').value=await r.text();}"
+            "const dz=document.getElementById('drop');dz.ondragover=e=>{e.preventDefault();dz.classList.add('over');};"
+            "dz.ondragleave=()=>dz.classList.remove('over');dz.ondrop=e=>{e.preventDefault();dz.classList.remove('over');uploadFiles(e.dataTransfer.files);};"
+            "function refreshAll(){runCmd('status','status');runCmd('security-alerts','sec');runCmd('adapters','adapters');runCmd('wifi-scan','wifi');runCmd('peers','peers');}"
             "refreshAll();</script></body></html>";
         send_http_response(client.get(), 200, "OK", "text/html; charset=utf-8", html);
         return;
@@ -671,9 +781,11 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             std::string verb = cmd.substr(0, cmd.find(' '));
             bool allowed = (verb == "status" || verb == "adapters" || verb == "peers" || verb == "shares" ||
                             verb == "wifi-scan" || verb == "wifi-diag" || verb == "wifi-mode" || verb == "wifi-channels" ||
-                            verb == "adblock-status" || verb == "adblock-on" || verb == "adblock-off" ||
+                            verb == "wifi-test-hardware" || verb == "security-alerts" || verb == "security-status" ||
+                            verb == "dns-list" || verb == "adblock-status" || verb == "adblock-on" || verb == "adblock-off" ||
+                            verb == "adblock-allow" || verb == "adblock-deny" ||
                             verb == "dnscrypt-status" || verb == "dnscrypt-on" || verb == "dnscrypt-off" ||
-                            verb == "mesh-status" || verb == "wol");
+                            verb == "mesh-status" || verb == "mesh-nat" || verb == "wol");
             if (!allowed) {
                 send_http_response(client.get(), 403, "Forbidden", "text/plain", "Command not allowed via Web UI\n");
                 return;

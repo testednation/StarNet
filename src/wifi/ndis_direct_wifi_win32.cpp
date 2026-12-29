@@ -1339,13 +1339,19 @@ WifiConnectResult NdisDirectWifiEngine::connect(const std::string& ssid,
         BOOLEAN hidden_flag = hidden ? TRUE : FALSE;
         ndisuio_set_oid(h_ctl, kOidDot11HiddenNetworkEnabled, &hidden_flag, sizeof(hidden_flag));
 
-        // Auth algorithm
+        // Auth algorithm (supports WPA3-SAE with automatic WPA2-PSK transition fallback)
         StarDot11AlgoList auth_list{};
         auth_list.Header = {kNdisObjectTypeDefault, 1, static_cast<USHORT>(sizeof(auth_list))};
         auth_list.uNumOfEntries = 1;
         auth_list.uTotalNumOfEntries = 1;
-        auth_list.AlgorithmIds[0] = is_open ? kDot11AuthOpen : (is_wpa1 ? kDot11AuthWpaPsk : kDot11AuthRsnaPsk);
-        ndisuio_set_oid(h_ctl, kOidDot11EnabledAuthAlgo, &auth_list, sizeof(auth_list));
+        const bool is_wpa3 = (akm == Dot11Akm::Wpa3Sae);
+        auth_list.AlgorithmIds[0] = is_open ? kDot11AuthOpen
+                                            : (is_wpa3 ? 9u /* DOT11_AUTH_ALGO_WPA3_SAE */
+                                                       : (is_wpa1 ? kDot11AuthWpaPsk : kDot11AuthRsnaPsk));
+        if (!ndisuio_set_oid(h_ctl, kOidDot11EnabledAuthAlgo, &auth_list, sizeof(auth_list)) && is_wpa3) {
+            auth_list.AlgorithmIds[0] = kDot11AuthRsnaPsk;
+            ndisuio_set_oid(h_ctl, kOidDot11EnabledAuthAlgo, &auth_list, sizeof(auth_list));
+        }
 
         // Unicast & Multicast cipher algorithms
         StarDot11AlgoList cipher_list{};
@@ -1427,7 +1433,21 @@ WifiConnectResult NdisDirectWifiEngine::connect(const std::string& ssid,
         report("Direct 802.11: Running from-scratch IEEE 802.11i 4-Way Handshake...");
         auto sup = std::make_shared<WpaSupplicantStateMachine>();
         uint8_t zero_ap[6]{};
-        sup->init(ssid, passphrase, ad.mac, found_bssid ? target_bssid : zero_ap, akm, cipher, cipher);
+        const uint8_t* ap_mac_ptr = found_bssid ? target_bssid : zero_ap;
+        std::array<uint8_t, 32> derived_pmk{};
+        if (found_bssid) {
+            if (auto cached = pmkid_cache_.find(ssid, target_bssid)) {
+                report("Direct 802.11: Fast-reconnect using cached 802.11i/802.11r PMKID");
+                derived_pmk = cached->pmk;
+                sup->init_with_pmk(ssid, cached->pmk, ad.mac, ap_mac_ptr, akm, cipher, cipher);
+            } else {
+                derive_wpa_pmk(passphrase, ssid, derived_pmk);
+                sup->init_with_pmk(ssid, derived_pmk, ad.mac, ap_mac_ptr, akm, cipher, cipher);
+            }
+        } else {
+            derive_wpa_pmk(passphrase, ssid, derived_pmk);
+            sup->init_with_pmk(ssid, derived_pmk, ad.mac, ap_mac_ptr, akm, cipher, cipher);
+        }
 
         bool hs_ok = false;
         std::string last_hs_status = "Timed out waiting for AP EAPOL-Key Msg 1/4";
@@ -1447,6 +1467,10 @@ WifiConnectResult NdisDirectWifiEngine::connect(const std::string& ssid,
             if (step.send_frame && !step.tx_frame.empty()) {
                 if (pcap_.is_open()) pcap_.write_packet(step.tx_frame.data(), step.tx_frame.size());
                 ndisuio_write_frame(h_eapol, step.tx_frame.data(), step.tx_frame.size());
+            }
+            if (step.handshake_complete && found_bssid) {
+                auto pmkid = compute_pmkid_wpa2(derived_pmk, target_bssid, ad.mac);
+                pmkid_cache_.put(ssid, target_bssid, derived_pmk.data(), pmkid.data(), akm);
             }
             if (step.ptk_installed) {
                 uint8_t bssid_install[6]{};

@@ -1,6 +1,8 @@
 #include "starnet/config.hpp"
+#include "starnet/wifi_crypto.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
@@ -143,6 +145,19 @@ Config Config::load_from_file(const std::string& path) {
         else if (key == "wifi_auto_rescue") cfg.wifi_auto_rescue = parse_bool(val);
         else if (key == "auto_wan_failover") cfg.auto_wan_failover = parse_bool(val);
         else if (key == "last_wifi_ssid") cfg.last_wifi_ssid = val;
+        else if (key == "flyout_hotkey") cfg.flyout_hotkey = val;
+        else if (key == "theme_mode") cfg.theme_mode = val;
+        else if (key == "compact_flyout") cfg.compact_flyout = parse_bool(val);
+        else if (key == "hotspot_ssid") cfg.hotspot_ssid = val;
+        else if (key == "hotspot_pass") cfg.hotspot_pass = val;
+        else if (key == "dns_map") {
+            auto bar = val.find('|');
+            if (bar != std::string::npos) {
+                std::string dom = trim(val.substr(0, bar));
+                std::string ip = trim(val.substr(bar + 1));
+                if (!dom.empty() && !ip.empty()) cfg.custom_dns_records.push_back({dom, ip});
+            }
+        }
         else if (key == "ipc_endpoint") cfg.ipc_endpoint = val;
         else if (key == "share") {
             // Format: name|path|ro_or_rw
@@ -199,7 +214,11 @@ bool Config::save_to_file(const std::string& path) const {
         if (i > 0) out << ",";
         out << upstream_dns[i];
     }
-    out << "\n\n";
+    out << "\n";
+    for (const auto& [dom, ip] : custom_dns_records) {
+        out << "dns_map = " << dom << "|" << ip << "\n";
+    }
+    out << "\n";
 
     out << "[discovery]\n";
     out << "enable_discovery = " << (enable_discovery ? "true" : "false") << "\n";
@@ -226,7 +245,71 @@ bool Config::save_to_file(const std::string& path) const {
     out << "wifi_auto_rescue = " << (wifi_auto_rescue ? "true" : "false") << "\n";
     out << "auto_wan_failover = " << (auto_wan_failover ? "true" : "false") << "\n";
     if (!last_wifi_ssid.empty()) out << "last_wifi_ssid = " << last_wifi_ssid << "\n";
+    out << "\n[ui]\n";
+    out << "flyout_hotkey = " << flyout_hotkey << "\n";
+    out << "theme_mode = " << theme_mode << "\n";
+    out << "compact_flyout = " << (compact_flyout ? "true" : "false") << "\n";
+    out << "hotspot_ssid = " << hotspot_ssid << "\n";
+    out << "hotspot_pass = " << hotspot_pass << "\n";
     return true;
+}
+
+int compare_semver(const std::string& a, const std::string& b) {
+    auto parse_parts = [](const std::string& s) {
+        int p[3]{0, 0, 0};
+        size_t i = 0;
+        while (i < s.size() && (s[i] == 'v' || s[i] == 'V' || s[i] == ' ')) ++i;
+        for (int idx = 0; idx < 3 && i < s.size(); ++idx) {
+            int val = 0;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                val = val * 10 + (s[i] - '0');
+                ++i;
+            }
+            p[idx] = val;
+            if (i < s.size() && s[i] == '.') ++i;
+            else break;
+        }
+        return std::array<int, 3>{p[0], p[1], p[2]};
+    };
+    auto pa = parse_parts(a);
+    auto pb = parse_parts(b);
+    for (int i = 0; i < 3; ++i) {
+        if (pa[i] != pb[i]) return (pa[i] < pb[i]) ? -1 : 1;
+    }
+    return 0;
+}
+
+bool verify_sha256_sums_entry(const std::string& sha256sums_text,
+                              const std::string& filename,
+                              const uint8_t* data, size_t len) {
+    if (!data || filename.empty()) return false;
+    auto digest = wifi::sha256(data, len);
+    static const char* kHex = "0123456789abcdef";
+    std::string actual;
+    actual.reserve(64);
+    for (uint8_t b : digest) {
+        actual.push_back(kHex[(b >> 4) & 0xF]);
+        actual.push_back(kHex[b & 0xF]);
+    }
+    std::istringstream iss(sha256sums_text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::istringstream ls(line);
+        std::string hash, name;
+        if (!(ls >> hash >> name)) continue;
+        while (!name.empty() && (name.front() == '*' || name.front() == '.')) {
+            if (name.front() == '*') name.erase(name.begin());
+            else break;
+        }
+        if (name == filename) {
+            std::string low = hash;
+            std::transform(low.begin(), low.end(), low.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return low == actual;
+        }
+    }
+    return false;
 }
 
 } // namespace starnet

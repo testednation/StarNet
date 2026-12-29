@@ -100,6 +100,9 @@ bool ServiceHost::start(const Config& cfg) {
 
     // 1. Start Automatic ICS / NAT / DHCP / DNS
     ics_->start(cfg_);
+    for (const auto& [dom, ip] : cfg_.custom_dns_records) {
+        dns_.set_custom_record(dom, ip);
+    }
 
     // 2. Start Zero-Config File & Folder Sharing (HTTP/WebDAV + native SMB2)
     file_share_.set_pairing_pin(cfg_.pairing_pin);
@@ -259,6 +262,16 @@ void ServiceHost::watchdog_loop() {
             if (iface.kind != STARNET_ADAPTER_LOOPBACK && iface.oper_up &&
                 iface.has_default_gateway && iface.ipv4_addr != 0) {
                 wans.push_back(iface);
+            }
+        }
+        // Continuous ARP Spoofing Guard on active default gateway(s)
+        if (!wans.empty()) {
+            auto arp_rows = hal_->list_arp_table();
+            for (const auto& w : wans) {
+                auto new_alerts = security_guard_.inspect_arp_table(w.ipv4_gateway, arp_rows);
+                for (const auto& a : new_alerts) {
+                    log_warn("SecurityGuard", "[" + a.kind + "] " + a.detail);
+                }
             }
         }
         if (wans.size() < 2) {
@@ -463,6 +476,9 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
             hal_->trigger_wifi_scan();
         }
         auto nets = hal_->scan_wifi();
+        for (const auto& a : security_guard_.inspect_wifi_scan(nets)) {
+            log_warn("SecurityGuard", "[" + a.kind + "] " + a.detail);
+        }
         std::ostringstream oss;
         for (const auto& w : nets) {
             if (w.connected && !w.ssid.empty()) {
@@ -862,6 +878,119 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
         uint16_t port = 47895;
         if (!(iss >> name >> ip >> port >> pub)) return "ERR usage: mesh-add <name> <ip> <port> <pubkey_hex>\n";
         return mesh_.add_peer(name, ip, port, pub) ? ("OK added mesh peer " + name + "\n") : "ERR invalid peer/key\n";
+    }
+    if (verb == "wifi-test-hardware") {
+        auto rows = hal_->test_wifi_hardware();
+        std::ostringstream oss;
+        int passed = 0;
+        for (const auto& r : rows) {
+            if (r.passed) ++passed;
+            oss << "[" << (r.passed ? "PASS" : "FAIL") << "] " << r.layer << " — " << r.detail << "\n";
+        }
+        oss << "Summary: " << passed << "/" << rows.size() << " layer(s) ready.\n";
+        return oss.str();
+    }
+    if (verb == "wifi-connect-eap-hex") {
+        std::string ssid_h, user_h, pass_h, eap = "PEAP", ca = "-", auth = "WPA2";
+        int hidden = 0;
+        iss >> ssid_h >> user_h >> pass_h >> eap >> ca >> auth >> hidden;
+        WifiEnterpriseSpec spec{};
+        spec.ssid = ipc_hex_decode(ssid_h);
+        spec.username = ipc_hex_decode(user_h);
+        spec.password = ipc_hex_decode(pass_h);
+        spec.eap_method = (eap == "-" || eap.empty()) ? "PEAP" : eap;
+        spec.ca_thumbprint = (ca == "-") ? "" : ca;
+        spec.auth = (auth == "-" || auth.empty()) ? "WPA2" : auth;
+        spec.hidden = (hidden != 0);
+        auto r = hal_->connect_wifi_enterprise(spec);
+        return std::string(r.ok ? "OK " : "ERR ") + r.message + "\n";
+    }
+    if (verb == "security-status" || verb == "security-alerts") {
+        auto alerts = security_guard_.recent_alerts(32);
+        std::ostringstream oss;
+        oss << "SecurityGuard: ACTIVE (Rogue AP / Evil-Twin + Gateway ARP Spoof Guard)  alerts=" << alerts.size() << "\n";
+        for (const auto& a : alerts) {
+            oss << "  [" << a.severity << "] " << a.kind << " (" << a.target << "): " << a.detail << "\n";
+        }
+        if (alerts.empty()) oss << "  No security anomalies detected.\n";
+        return oss.str();
+    }
+    if (verb == "security-clear") {
+        security_guard_.clear_alerts();
+        return "OK security alerts cleared\n";
+    }
+    if (verb == "dns-map") {
+        std::string fqdn, ip;
+        if (!(iss >> fqdn >> ip)) return "ERR usage: dns-map <fqdn> <ipv4_or_ipv6>\n";
+        return dns_.set_custom_record(fqdn, ip) ? ("OK mapped " + fqdn + " -> " + ip + "\n")
+                                                : ("ERR invalid IP address '" + ip + "'\n");
+    }
+    if (verb == "dns-unmap") {
+        std::string fqdn;
+        if (!(iss >> fqdn)) return "ERR usage: dns-unmap <fqdn>\n";
+        dns_.remove_local_record(fqdn);
+        return "OK removed DNS mapping for " + fqdn + "\n";
+    }
+    if (verb == "dns-list") {
+        auto v4 = dns_.list_local_records();
+        auto v6 = dns_.list_local_ipv6_records();
+        std::ostringstream oss;
+        oss << "Local DNS Records (" << v4.size() << " A, " << v6.size() << " AAAA):\n";
+        for (const auto& [name, ip] : v4) {
+            oss << "  A    " << name << " -> " << format_ipv4(ip) << "\n";
+        }
+        for (const auto& [name, ip6] : v6) {
+            oss << "  AAAA " << name << " -> " << ip6 << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "adblock-allow") {
+        std::string dom;
+        iss >> dom;
+        if (dom.empty()) return "ERR usage: adblock-allow <domain>\n";
+        dns_.add_allowed_domain(dom);
+        return "OK allowlisted " + dom + "\n";
+    }
+    if (verb == "adblock-deny") {
+        std::string dom;
+        iss >> dom;
+        if (dom.empty()) return "ERR usage: adblock-deny <domain>\n";
+        dns_.add_blocked_domain(dom);
+        return "OK denylisted " + dom + "\n";
+    }
+    if (verb == "mesh-socks5") {
+        uint16_t lport = 0;
+        std::string peer;
+        if (!(iss >> lport >> peer)) return "ERR usage: mesh-socks5 <local_port> <exit_peer>\n";
+        if (!mesh_.is_running()) mesh_.start(47895);
+        uint16_t bp = mesh_.start_socks5_exit(lport, peer);
+        return bp ? ("OK Mesh SOCKS5 exit proxy listening on 127.0.0.1:" + std::to_string(bp) + " -> " + peer + "\n")
+                  : "ERR failed to start Mesh SOCKS5 exit proxy\n";
+    }
+    if (verb == "mesh-tunnel") {
+        uint16_t lport = 0, rport = 0;
+        std::string peer, rhost;
+        if (!(iss >> lport >> peer >> rhost >> rport)) {
+            return "ERR usage: mesh-tunnel <local_port> <peer> <remote_host> <remote_port>\n";
+        }
+        if (!mesh_.is_running()) mesh_.start(47895);
+        uint16_t bp = mesh_.start_tcp_tunnel(lport, peer, rhost, rport);
+        return bp ? ("OK Mesh TCP tunnel 127.0.0.1:" + std::to_string(bp) + " -> " + peer + "/" + rhost + ":" + std::to_string(rport) + "\n")
+                  : "ERR failed to start Mesh TCP tunnel\n";
+    }
+    if (verb == "mesh-punch") {
+        std::string mode;
+        iss >> mode;
+        bool on = (mode != "off" && mode != "0" && mode != "false");
+        if (on && !mesh_.is_running()) mesh_.start(47895);
+        mesh_.enable_hole_punching(on);
+        return std::string("OK Mesh UDP hole-punching keepalives ") + (on ? "ON\n" : "OFF\n");
+    }
+    if (verb == "mesh-relay") {
+        std::string peer;
+        iss >> peer;
+        mesh_.set_relay_peer(peer == "none" ? "" : peer);
+        return "OK Mesh relay peer=" + (mesh_.relay_peer().empty() ? "(none)" : mesh_.relay_peer()) + "\n";
     }
     if (verb == "kvm-start") {
         uint16_t port = 47894;

@@ -218,6 +218,7 @@ void DnsForwarder::add_blocked_domain(const std::string& domain) {
     std::string norm = normalize_name(domain);
     if (norm.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
+    allowed_domains_.erase(norm);
     blocked_domains_.insert(norm);
 }
 
@@ -226,6 +227,28 @@ void DnsForwarder::remove_blocked_domain(const std::string& domain) {
     if (norm.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
     blocked_domains_.erase(norm);
+}
+
+void DnsForwarder::add_allowed_domain(const std::string& domain) {
+    std::string norm = normalize_name(domain);
+    if (norm.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    blocked_domains_.erase(norm);
+    allowed_domains_.insert(norm);
+}
+
+void DnsForwarder::remove_allowed_domain(const std::string& domain) {
+    std::string norm = normalize_name(domain);
+    if (norm.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    allowed_domains_.erase(norm);
+}
+
+std::vector<std::string> DnsForwarder::list_allowed_domains() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::string> out(allowed_domains_.begin(), allowed_domains_.end());
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 size_t DnsForwarder::load_blocklist_file(const std::string& path) {
@@ -254,6 +277,15 @@ bool DnsForwarder::is_domain_blocked(const std::string& qname) const {
     std::string norm = normalize_name(qname);
     if (norm.empty()) return false;
     std::lock_guard<std::mutex> lk(mu_);
+    // Allowlist always wins over denylist (exact or parent match)
+    if (allowed_domains_.count(norm) > 0) return false;
+    {
+        size_t apos = norm.find('.');
+        while (apos != std::string::npos) {
+            if (allowed_domains_.count(norm.substr(apos + 1)) > 0) return false;
+            apos = norm.find('.', apos + 1);
+        }
+    }
     if (blocked_domains_.count(norm) > 0) return true;
     size_t pos = norm.find('.');
     while (pos != std::string::npos) {
@@ -316,6 +348,27 @@ void DnsForwarder::set_local_ipv6_record(const std::string& hostname, const uint
     local_ipv6_records_[short_name + ".local"] = v6;
 }
 
+bool DnsForwarder::set_custom_record(const std::string& fqdn, const std::string& ip_str) {
+    std::string norm = normalize_name(fqdn);
+    if (norm.empty() || ip_str.empty()) return false;
+    uint32_t ip4 = 0;
+    if (parse_ipv4(ip_str, ip4)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        local_records_[norm] = ip4;
+        if (ip4 != 0) reverse_records_[ip4] = norm;
+        cache_.erase(norm + ":1");
+        return true;
+    }
+    uint8_t ip6[16]{};
+    if (parse_ipv6(ip_str, ip6)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        local_ipv6_records_[norm] = std::vector<uint8_t>(ip6, ip6 + 16);
+        cache_.erase(norm + ":28");
+        return true;
+    }
+    return false;
+}
+
 void DnsForwarder::remove_local_record(const std::string& hostname) {
     std::lock_guard<std::mutex> lk(mu_);
     std::string norm = normalize_name(hostname);
@@ -374,6 +427,24 @@ std::vector<std::pair<std::string, uint32_t>> DnsForwarder::list_local_records()
     return out;
 }
 
+std::vector<std::pair<std::string, std::string>> DnsForwarder::list_local_ipv6_records() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::pair<std::string, std::string>> out;
+    out.reserve(local_ipv6_records_.size());
+    for (const auto& [name, bytes] : local_ipv6_records_) {
+        if (bytes.size() != 16) continue;
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "%x:%x:%x:%x:%x:%x:%x:%x",
+                      (bytes[0] << 8) | bytes[1], (bytes[2] << 8) | bytes[3],
+                      (bytes[4] << 8) | bytes[5], (bytes[6] << 8) | bytes[7],
+                      (bytes[8] << 8) | bytes[9], (bytes[10] << 8) | bytes[11],
+                      (bytes[12] << 8) | bytes[13], (bytes[14] << 8) | bytes[15]);
+        out.push_back({name, buf});
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 std::vector<uint8_t> DnsForwarder::build_a_query(uint16_t txid, const std::string& qname) {
     std::vector<uint8_t> pkt;
     write_be16(pkt, txid);
@@ -384,6 +455,20 @@ std::vector<uint8_t> DnsForwarder::build_a_query(uint16_t txid, const std::strin
     write_be16(pkt, 0);
     encode_qname(pkt, normalize_name(qname));
     write_be16(pkt, DNS_TYPE_A);
+    write_be16(pkt, DNS_CLASS_IN);
+    return pkt;
+}
+
+std::vector<uint8_t> DnsForwarder::build_aaaa_query(uint16_t txid, const std::string& qname) {
+    std::vector<uint8_t> pkt;
+    write_be16(pkt, txid);
+    write_be16(pkt, 0x0100u);
+    write_be16(pkt, 1);
+    write_be16(pkt, 0);
+    write_be16(pkt, 0);
+    write_be16(pkt, 0);
+    encode_qname(pkt, normalize_name(qname));
+    write_be16(pkt, DNS_TYPE_AAAA);
     write_be16(pkt, DNS_CLASS_IN);
     return pkt;
 }

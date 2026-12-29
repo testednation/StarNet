@@ -13,6 +13,7 @@
 #include "starnet/peripheral_engine.hpp"
 #include "starnet/port_forwarder.hpp"
 #include "starnet/smb2_server.hpp"
+#include "starnet/wifi_80211_protocol.hpp"
 #include "starnet/windows_net_protocols.hpp"
 
 #include <atomic>
@@ -55,6 +56,7 @@ public:
     PeripheralEngine& peripherals() { return peripherals_; }
     MeshOverlay& mesh() { return mesh_; }
     KvmEngine& kvm() { return kvm_; }
+    wifi::SecurityGuard& security_guard() { return security_guard_; }
 
 #ifdef _WIN32
     static bool install_windows_service(const std::string& exe_path, const std::string& config_path);
@@ -82,6 +84,7 @@ private:
     PeripheralEngine peripherals_;
     MeshOverlay mesh_;
     KvmEngine kvm_;
+    wifi::SecurityGuard security_guard_;
     IpcServer ipc_;
     std::atomic<bool> running_{false};
     std::thread watchdog_thread_;

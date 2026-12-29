@@ -91,9 +91,145 @@ std::string build_wlan_profile_xml(const std::string& ssid,
             << "        <keyMaterial>" << xml_escape_wlan(passphrase) << "</keyMaterial>\n"
             << "      </sharedKey>\n";
     }
+    if (xml_auth == "WPA3SAE") {
+        xml << "      <PMKCacheMode>enabled</PMKCacheMode>\n"
+            << "      <PMKCacheTTL>720</PMKCacheTTL>\n"
+            << "      <PMKCacheSize>128</PMKCacheSize>\n";
+    }
     xml << "    </security>\n"
+        << "  </MSM>\n";
+    if (xml_auth == "WPA3SAE") {
+        xml << "  <MacRandomization xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v3\">\n"
+            << "    <enableRandomization>false</enableRandomization>\n"
+            << "  </MacRandomization>\n";
+    }
+    xml << "</WLANProfile>";
+    return xml.str();
+}
+
+std::string build_wlan_enterprise_profile_xml(const WifiEnterpriseSpec& spec) {
+    std::string auth_up = spec.auth;
+    std::transform(auth_up.begin(), auth_up.end(), auth_up.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    std::string eap_up = spec.eap_method;
+    std::transform(eap_up.begin(), eap_up.end(), eap_up.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
+    const std::string xml_auth = (auth_up.find("WPA3") != std::string::npos) ? "WPA3ENT192" : "WPA2";
+    const bool is_ttls = (eap_up.find("TTLS") != std::string::npos);
+    const int eap_type = is_ttls ? 21 : 25; // 25 = PEAP, 21 = TTLS
+
+    std::ostringstream xml;
+    xml << "<?xml version=\"1.0\"?>\n"
+        << "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\n"
+        << "  <name>" << xml_escape_wlan(spec.ssid) << "</name>\n"
+        << "  <SSIDConfig>\n"
+        << "    <SSID>\n"
+        << "      <hex>" << to_hex_upper(spec.ssid) << "</hex>\n"
+        << "      <name>" << xml_escape_wlan(spec.ssid) << "</name>\n"
+        << "    </SSID>\n";
+    if (spec.hidden) {
+        xml << "    <nonBroadcast>true</nonBroadcast>\n";
+    }
+    xml << "  </SSIDConfig>\n"
+        << "  <connectionType>ESS</connectionType>\n"
+        << "  <connectionMode>auto</connectionMode>\n"
+        << "  <MSM>\n"
+        << "    <security>\n"
+        << "      <authEncryption>\n"
+        << "        <authentication>" << xml_auth << "</authentication>\n"
+        << "        <encryption>AES</encryption>\n"
+        << "        <useOneX>true</useOneX>\n"
+        << "      </authEncryption>\n"
+        << "      <PMKCacheMode>enabled</PMKCacheMode>\n"
+        << "      <PMKCacheTTL>720</PMKCacheTTL>\n"
+        << "      <PMKCacheSize>128</PMKCacheSize>\n"
+        << "      <OneX xmlns=\"http://www.microsoft.com/networking/OneX/v1\">\n"
+        << "        <authMode>user</authMode>\n"
+        << "        <EAPConfig>\n"
+        << "          <EapHostConfig xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\">\n"
+        << "            <EapMethod>\n"
+        << "              <Type xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">" << eap_type << "</Type>\n"
+        << "              <AuthorId xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">" << (is_ttls ? 311 : 0) << "</AuthorId>\n"
+        << "            </EapMethod>\n"
+        << "            <Config xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\">\n";
+    if (is_ttls) {
+        xml << "              <EapTtls xmlns=\"http://www.microsoft.com/provisioning/EapTtlsConnectionPropertiesV1\">\n"
+            << "                <ServerValidation>\n"
+            << "                  <DisablePrompt>" << (spec.ca_thumbprint.empty() ? "false" : "true") << "</DisablePrompt>\n";
+        if (!spec.ca_thumbprint.empty()) {
+            xml << "                  <TrustedRootCAHash>" << xml_escape_wlan(spec.ca_thumbprint) << "</TrustedRootCAHash>\n";
+        }
+        xml << "                </ServerValidation>\n"
+            << "                <Phase2Authentication><PAPAuthentication/></Phase2Authentication>\n"
+            << "              </EapTtls>\n";
+    } else {
+        xml << "              <Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1\">\n"
+            << "                <Type>25</Type>\n"
+            << "                <EapType xmlns=\"http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV1\">\n"
+            << "                  <ServerValidation>\n"
+            << "                    <DisableUserPromptForServerValidation>" << (spec.ca_thumbprint.empty() ? "false" : "true") << "</DisableUserPromptForServerValidation>\n";
+        if (!spec.ca_thumbprint.empty()) {
+            xml << "                    <TrustedRootCA>" << xml_escape_wlan(spec.ca_thumbprint) << "</TrustedRootCA>\n";
+        }
+        xml << "                  </ServerValidation>\n"
+            << "                  <FastReconnect>true</FastReconnect>\n"
+            << "                  <Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1\">\n"
+            << "                    <Type>26</Type>\n"
+            << "                    <EapType xmlns=\"http://www.microsoft.com/provisioning/MsChapV2ConnectionPropertiesV1\">\n"
+            << "                      <UseWinLogonCredentials>false</UseWinLogonCredentials>\n"
+            << "                    </EapType>\n"
+            << "                  </Eap>\n"
+            << "                </EapType>\n"
+            << "              </Eap>\n";
+    }
+    xml << "            </Config>\n"
+        << "          </EapHostConfig>\n"
+        << "        </EAPConfig>\n"
+        << "      </OneX>\n"
+        << "    </security>\n"
         << "  </MSM>\n"
         << "</WLANProfile>";
+    return xml.str();
+}
+
+std::string build_wlan_eap_user_credentials_xml(const WifiEnterpriseSpec& spec) {
+    std::string eap_up = spec.eap_method;
+    std::transform(eap_up.begin(), eap_up.end(), eap_up.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    const bool is_ttls = (eap_up.find("TTLS") != std::string::npos);
+
+    std::ostringstream xml;
+    xml << "<?xml version=\"1.0\"?>\n"
+        << "<EapHostUserCredentials xmlns=\"http://www.microsoft.com/provisioning/EapHostUserCredentials\" "
+        << "xmlns:eapCommon=\"http://www.microsoft.com/provisioning/EapCommon\" "
+        << "xmlns:baseEap=\"http://www.microsoft.com/provisioning/BaseEapMethodUserCredentials\">\n"
+        << "  <EapMethod>\n"
+        << "    <eapCommon:Type>" << (is_ttls ? 21 : 25) << "</eapCommon:Type>\n"
+        << "    <eapCommon:AuthorId>" << (is_ttls ? 311 : 0) << "</eapCommon:AuthorId>\n"
+        << "  </EapMethod>\n"
+        << "  <Credentials xmlns:eapUser=\"http://www.microsoft.com/provisioning/EapUserPropertiesV1\">\n";
+    if (is_ttls) {
+        xml << "    <EapTtls xmlns=\"http://www.microsoft.com/provisioning/EapTtlsUserPropertiesV1\">\n"
+            << "      <Username>" << xml_escape_wlan(spec.username) << "</Username>\n"
+            << "      <Password>" << xml_escape_wlan(spec.password) << "</Password>\n"
+            << "    </EapTtls>\n";
+    } else {
+        xml << "    <baseEap:Eap>\n"
+            << "      <baseEap:Type>25</baseEap:Type>\n"
+            << "      <EapType xmlns=\"http://www.microsoft.com/provisioning/MsPeapUserPropertiesV1\">\n"
+            << "        <baseEap:Eap>\n"
+            << "          <baseEap:Type>26</baseEap:Type>\n"
+            << "          <EapType xmlns=\"http://www.microsoft.com/provisioning/MsChapV2UserPropertiesV1\">\n"
+            << "            <Username>" << xml_escape_wlan(spec.username) << "</Username>\n"
+            << "            <Password>" << xml_escape_wlan(spec.password) << "</Password>\n"
+            << "          </EapType>\n"
+            << "        </baseEap:Eap>\n"
+            << "      </EapType>\n"
+            << "    </baseEap:Eap>\n";
+    }
+    xml << "  </Credentials>\n"
+        << "</EapHostUserCredentials>";
     return xml.str();
 }
 

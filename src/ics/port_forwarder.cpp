@@ -238,7 +238,7 @@ void PortForwarder::udp_forward_loop(ActiveRule* rule) {
 
 bool PortForwarder::start_gateway_proxy(uint16_t listen_port) {
     if (proxy_running_.load()) return true;
-    proxy_listener_ = create_tcp_listener(listen_port);
+    proxy_listener_ = create_tcp_listener_dualstack(listen_port);
     if (!proxy_listener_.valid()) {
         log_warn("Proxy", "Cannot bind gateway proxy TCP port " + std::to_string(listen_port));
         return false;
@@ -246,7 +246,7 @@ bool PortForwarder::start_gateway_proxy(uint16_t listen_port) {
     proxy_bound_port_.store(get_bound_port(proxy_listener_.get()));
     proxy_running_.store(true);
     proxy_thread_ = std::thread(&PortForwarder::proxy_accept_loop, this);
-    log_info("Proxy", "HTTP CONNECT / SOCKS5 gateway proxy active on TCP:" +
+    log_info("Proxy", "Dual-stack HTTP CONNECT / SOCKS5 gateway proxy active on TCP:" +
              std::to_string(proxy_bound_port_.load()));
     return true;
 }
@@ -268,7 +268,7 @@ void PortForwarder::proxy_accept_loop() {
         timeval tv{0, 200000};
         if (select(static_cast<int>(lfd) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
 
-        sockaddr_in peer{};
+        sockaddr_storage peer{};
 #ifdef _WIN32
         int plen = sizeof(peer);
 #else

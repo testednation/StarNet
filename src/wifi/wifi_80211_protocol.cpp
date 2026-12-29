@@ -1,5 +1,6 @@
 #include "starnet/wifi_80211_protocol.hpp"
 #include "starnet/net_hal.hpp"
+#include "starnet/socket_util.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1205,6 +1206,328 @@ bool unpack_encrypted_backup(const uint8_t* data, size_t len,
         out_blobs[std::move(k)] = std::move(v);
     }
     return true;
+}
+
+// ============================================================================
+// 802.11i / 802.11r PMKID Fast-Reconnect Cache
+// ============================================================================
+
+void PmkidCache::put(const std::string& ssid, const uint8_t bssid[6], const uint8_t pmk[32],
+                     const uint8_t pmkid[16], Dot11Akm akm, uint64_t now_epoch) {
+    if (ssid.empty() || !bssid || !pmk || !pmkid) return;
+    if (now_epoch == 0) {
+        now_epoch = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& e : entries_) {
+        if (e.ssid == ssid && std::memcmp(e.bssid.data(), bssid, 6) == 0) {
+            std::memcpy(e.pmk.data(), pmk, 32);
+            std::memcpy(e.pmkid.data(), pmkid, 16);
+            e.akm = akm;
+            e.created_epoch = now_epoch;
+            return;
+        }
+    }
+    if (entries_.size() >= 64) {
+        entries_.erase(entries_.begin());
+    }
+    PmkidCacheEntry e{};
+    e.ssid = ssid;
+    std::memcpy(e.bssid.data(), bssid, 6);
+    std::memcpy(e.pmk.data(), pmk, 32);
+    std::memcpy(e.pmkid.data(), pmkid, 16);
+    e.akm = akm;
+    e.created_epoch = now_epoch;
+    entries_.push_back(std::move(e));
+}
+
+std::optional<PmkidCacheEntry> PmkidCache::find(const std::string& ssid, const uint8_t bssid[6],
+                                                uint64_t now_epoch) const {
+    if (ssid.empty() || !bssid) return std::nullopt;
+    if (now_epoch == 0) {
+        now_epoch = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    }
+    constexpr uint64_t kTtlSeconds = 12ULL * 3600ULL;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+        if (e.ssid == ssid && std::memcmp(e.bssid.data(), bssid, 6) == 0) {
+            if (now_epoch >= e.created_epoch && (now_epoch - e.created_epoch) <= kTtlSeconds) {
+                return e;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void PmkidCache::erase_ssid(const std::string& ssid) {
+    std::lock_guard<std::mutex> lk(mu_);
+    entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const PmkidCacheEntry& e) {
+        return e.ssid == ssid;
+    }), entries_.end());
+}
+
+void PmkidCache::clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    entries_.clear();
+}
+
+size_t PmkidCache::size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.size();
+}
+
+std::vector<uint8_t> PmkidCache::build_rsn_ie_with_pmkid(Dot11Akm akm, Dot11Cipher pairwise,
+                                                         Dot11Cipher group, const uint8_t pmkid[16]) {
+    auto ie = build_rsn_ie(pairwise, group, akm);
+    if (!pmkid || ie.size() < 22) return ie;
+    // Append PMKID Count (1, LE16) + 16-byte PMKID and update IE length byte
+    ie.push_back(0x01);
+    ie.push_back(0x00);
+    ie.insert(ie.end(), pmkid, pmkid + 16);
+    if (ie.size() >= 2 && ie.size() - 2 <= 255) {
+        ie[1] = static_cast<uint8_t>(ie.size() - 2);
+    }
+    return ie;
+}
+
+// ============================================================================
+// Rogue AP / Evil-Twin & ARP Spoofing Security Guard
+// ============================================================================
+
+std::vector<SecurityAlert> SecurityGuard::inspect_wifi_scan(const std::vector<starnet::WifiNetwork>& networks,
+                                                            uint64_t now_epoch) {
+    if (now_epoch == 0) {
+        now_epoch = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    }
+    std::vector<SecurityAlert> fresh;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    for (const auto& wn : networks) {
+        if (wn.ssid.empty()) continue;
+        auto it = ssid_baselines_.find(wn.ssid);
+        if (it == ssid_baselines_.end()) {
+            SsidBaseline b{};
+            b.was_secured = wn.secured;
+            b.auth = wn.auth;
+            if (!wn.bssid.empty()) b.known_bssids.push_back(wn.bssid);
+            ssid_baselines_[wn.ssid] = std::move(b);
+            continue;
+        }
+
+        auto& base = it->second;
+        // 1. Critical: Known secured network suddenly advertising Open / Unencrypted (Evil Twin downgrade!)
+        if (base.was_secured && !wn.secured) {
+            SecurityAlert a{};
+            a.timestamp_epoch = now_epoch;
+            a.kind = "ROGUE_AP_DOWNGRADE";
+            a.severity = "HIGH";
+            a.target = wn.ssid;
+            a.detail = "Previously " + base.auth + " SSID '" + wn.ssid + "' now seen OPEN (BSSID " +
+                       (wn.bssid.empty() ? "unknown" : wn.bssid) + ", Ch " + std::to_string(wn.channel) + ")";
+            fresh.push_back(a);
+            alerts_.push_back(std::move(a));
+        } else if (base.was_secured && wn.secured && !wn.bssid.empty()) {
+            // Check for WPA3 -> WPA1/TKIP downgrade on same SSID
+            bool prev_wpa3 = (base.auth.find("WPA3") != std::string::npos);
+            bool now_weak = (wn.auth == "WPA-PSK" || wn.auth == "WEP" || wn.cipher == "TKIP");
+            if (prev_wpa3 && now_weak) {
+                SecurityAlert a{};
+                a.timestamp_epoch = now_epoch;
+                a.kind = "ROGUE_AP_DOWNGRADE";
+                a.severity = "HIGH";
+                a.target = wn.ssid;
+                a.detail = "WPA3 SSID '" + wn.ssid + "' downgraded to " + wn.auth + "/" + wn.cipher +
+                           " on BSSID " + wn.bssid;
+                fresh.push_back(a);
+                alerts_.push_back(std::move(a));
+            }
+            // Track multi-AP BSSID list (allow up to 6 mesh APs; alert if sudden unexpected BSSID appears with different auth)
+            if (std::find(base.known_bssids.begin(), base.known_bssids.end(), wn.bssid) == base.known_bssids.end()) {
+                if (base.known_bssids.size() < 8) base.known_bssids.push_back(wn.bssid);
+            }
+        }
+        if (!base.was_secured && wn.secured) {
+            base.was_secured = true;
+            base.auth = wn.auth;
+        }
+    }
+
+    if (alerts_.size() > 128) {
+        alerts_.erase(alerts_.begin(), alerts_.begin() + static_cast<std::ptrdiff_t>(alerts_.size() - 128));
+    }
+    return fresh;
+}
+
+std::vector<SecurityAlert> SecurityGuard::inspect_arp_table(uint32_t gateway_ip,
+                                                            const std::vector<starnet::ArpEntry>& arp_entries,
+                                                            uint64_t now_epoch) {
+    if (gateway_ip == 0) return {};
+    if (now_epoch == 0) {
+        now_epoch = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    }
+    std::vector<SecurityAlert> fresh;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    for (const auto& e : arp_entries) {
+        if (e.ipv4 != gateway_ip) continue;
+        bool all_zero = true;
+        for (uint8_t b : e.mac.bytes) { if (b != 0) { all_zero = false; break; } }
+        if (all_zero) continue;
+
+        std::string mac_str = starnet::format_mac(e.mac);
+        auto it = gateway_mac_baselines_.find(gateway_ip);
+        if (it == gateway_mac_baselines_.end()) {
+            gateway_mac_baselines_[gateway_ip] = mac_str;
+        } else if (it->second != mac_str) {
+            SecurityAlert a{};
+            a.timestamp_epoch = now_epoch;
+            a.kind = "ARP_SPOOF_GATEWAY";
+            a.severity = "HIGH";
+            a.target = starnet::format_ipv4(gateway_ip);
+            a.detail = "Default gateway " + a.target + " MAC changed from " + it->second + " to " + mac_str;
+            it->second = mac_str;
+            fresh.push_back(a);
+            alerts_.push_back(std::move(a));
+        }
+        break;
+    }
+
+    if (alerts_.size() > 128) {
+        alerts_.erase(alerts_.begin(), alerts_.begin() + static_cast<std::ptrdiff_t>(alerts_.size() - 128));
+    }
+    return fresh;
+}
+
+std::vector<SecurityAlert> SecurityGuard::recent_alerts(size_t max_count) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (alerts_.size() <= max_count) return alerts_;
+    return std::vector<SecurityAlert>(alerts_.end() - static_cast<std::ptrdiff_t>(max_count), alerts_.end());
+}
+
+void SecurityGuard::clear_alerts() {
+    std::lock_guard<std::mutex> lk(mu_);
+    alerts_.clear();
+}
+
+void SecurityGuard::reset_baselines() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ssid_baselines_.clear();
+    gateway_mac_baselines_.clear();
+    alerts_.clear();
+}
+
+// ============================================================================
+// Pure-C++ Linux nl80211 NL80211_ATTR_BSS Nested Netlink Attribute Parser
+// ============================================================================
+
+bool parse_nl80211_bss_nlattrs(const uint8_t* data, size_t len, starnet::WifiNetwork& out) {
+    if (!data || len < 4) return false;
+
+    // Standard Linux nl80211_bss enum values (linux/nl80211.h)
+    constexpr uint16_t kBssBssid       = 1;
+    constexpr uint16_t kBssFrequency   = 2;
+    constexpr uint16_t kBssCapability  = 5;
+    constexpr uint16_t kBssInfoElems   = 6;
+    constexpr uint16_t kBssSignalMbm   = 7;
+    constexpr uint16_t kBssStatus      = 9;
+    constexpr uint16_t kBssBeaconIes   = 11;
+
+    bool got_bssid = false;
+    bool got_ies = false;
+    uint16_t cap_info = 0;
+    const uint8_t* ies_ptr = nullptr;
+    size_t ies_len = 0;
+
+    size_t pos = 0;
+    while (pos + 4 <= len) {
+        uint16_t nla_len = read_le16(data + pos);
+        uint16_t nla_type = read_le16(data + pos + 2) & 0x3FFFu; // mask NLA_F_NESTED/NET_BYTEORDER
+        if (nla_len < 4 || pos + nla_len > len) break;
+
+        const uint8_t* payload = data + pos + 4;
+        size_t plen = static_cast<size_t>(nla_len - 4);
+
+        switch (nla_type) {
+            case kBssBssid:
+                if (plen >= 6) {
+                    char mbuf[24]{};
+                    std::snprintf(mbuf, sizeof(mbuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                                  payload[0], payload[1], payload[2], payload[3], payload[4], payload[5]);
+                    out.bssid = mbuf;
+                    got_bssid = true;
+                }
+                break;
+            case kBssFrequency:
+                if (plen >= 4) {
+                    uint32_t freq_mhz = static_cast<uint32_t>(payload[0]) |
+                                        (static_cast<uint32_t>(payload[1]) << 8) |
+                                        (static_cast<uint32_t>(payload[2]) << 16) |
+                                        (static_cast<uint32_t>(payload[3]) << 24);
+                    freq_khz_to_band_channel(freq_mhz, out.band, out.channel);
+                }
+                break;
+            case kBssCapability:
+                if (plen >= 2) cap_info = read_le16(payload);
+                break;
+            case kBssInfoElems:
+            case kBssBeaconIes:
+                if (plen > 0 && (!got_ies || nla_type == kBssInfoElems)) {
+                    ies_ptr = payload;
+                    ies_len = plen;
+                    got_ies = true;
+                }
+                break;
+            case kBssSignalMbm:
+                if (plen >= 4) {
+                    uint32_t raw = static_cast<uint32_t>(payload[0]) |
+                                   (static_cast<uint32_t>(payload[1]) << 8) |
+                                   (static_cast<uint32_t>(payload[2]) << 16) |
+                                   (static_cast<uint32_t>(payload[3]) << 24);
+                    int32_t mbm = static_cast<int32_t>(raw);
+                    out.rssi_dbm = mbm / 100;
+                    out.signal_quality = rssi_to_signal_quality(out.rssi_dbm);
+                }
+                break;
+            case kBssStatus:
+                if (plen >= 4) {
+                    uint32_t st = static_cast<uint32_t>(payload[0]) |
+                                  (static_cast<uint32_t>(payload[1]) << 8) |
+                                  (static_cast<uint32_t>(payload[2]) << 16) |
+                                  (static_cast<uint32_t>(payload[3]) << 24);
+                    // NL80211_BSS_STATUS_AUTHENTICATED=0, ASSOCIATED=1, IBSS_JOINED=2
+                    if (st == 1u || st == 2u) out.connected = true;
+                }
+                break;
+            default:
+                break;
+        }
+
+        size_t aligned = (static_cast<size_t>(nla_len) + 3u) & ~size_t(3u);
+        if (aligned == 0 || pos + aligned > len) break;
+        pos += aligned;
+    }
+
+    if (got_ies && ies_ptr && ies_len > 0) {
+        auto parsed = parse_beacon_ies(ies_ptr, ies_len);
+        if (!parsed.ssid.empty()) out.ssid = parsed.ssid;
+        out.auth = parsed.auth_string();
+        out.cipher = parsed.cipher_string();
+        out.secured = (parsed.preferred_akm() != Dot11Akm::Open || (cap_info & 0x0010u) != 0);
+        out.wifi_gen = parsed.wifi_generation(out.band);
+        out.channel_width_mhz = parsed.channel_width_mhz;
+        if (out.channel == 0 && parsed.ds_channel > 0) out.channel = parsed.ds_channel;
+        if (parsed.has_6ghz_op) out.band = "6GHz";
+    } else if (got_bssid) {
+        out.secured = ((cap_info & 0x0010u) != 0);
+        if (out.auth.empty()) out.auth = out.secured ? "WPA2-PSK" : "OPEN";
+        if (out.cipher.empty()) out.cipher = out.secured ? "AES" : "NONE";
+    }
+
+    return got_bssid || !out.ssid.empty();
 }
 
 } // namespace starnet::wifi

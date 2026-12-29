@@ -48,9 +48,10 @@ private:
     starnet_socket_t fd_ = STARNET_INVALID_SOCKET;
 };
 
-// IPv4 string <-> host-order uint32_t helpers
+// IPv4/IPv6 string helpers (pure C++, zero XP-incompatible inet_pton/inet_ntop imports)
 bool parse_ipv4(const std::string& ip_str, uint32_t& out_host_order);
 std::string format_ipv4(uint32_t host_order);
+bool parse_ipv6(const std::string& ip_str, uint8_t out_bytes[16]);
 bool parse_cidr(const std::string& cidr, uint32_t& out_network, uint32_t& out_mask, uint8_t& out_prefix);
 std::string format_mac(const starnet_mac_t& mac);
 bool parse_mac(const std::string& mac_str, starnet_mac_t& out_mac);
@@ -68,6 +69,7 @@ bool recv_exact(starnet_socket_t fd, void* data, size_t len);
 // Create bound sockets
 UniqueSocket create_udp_socket(uint16_t bind_port, uint32_t bind_ip = 0, bool broadcast = false, bool reuse = true);
 UniqueSocket create_tcp_listener(uint16_t bind_port, uint32_t bind_ip = 0, int backlog = 32);
+UniqueSocket create_tcp_listener_dualstack(uint16_t bind_port, int backlog = 32);
 UniqueSocket tcp_connect(const std::string& host_ip, uint16_t port, uint32_t timeout_ms = 3000);
 uint16_t get_bound_port(starnet_socket_t fd);
 

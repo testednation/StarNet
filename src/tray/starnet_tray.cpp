@@ -70,6 +70,10 @@ constexpr UINT ID_TRAY_WIFI_DIRECT  = 1030;
 constexpr UINT ID_TRAY_WIFI_TAKEOVER= 1031;
 constexpr UINT ID_TRAY_TOGGLE_PILL  = 1032;
 constexpr UINT ID_TRAY_ELEVATE      = 1033;
+constexpr UINT ID_TRAY_OPEN_WEBUI   = 1034;
+constexpr UINT ID_TRAY_CYCLE_THEME  = 1035;
+constexpr UINT ID_TRAY_HW_TEST      = 1036;
+constexpr UINT ID_TRAY_SUPPORT_BUNDLE = 1037;
 
 constexpr UINT IDC_INLINE_SSID      = 2001;
 constexpr UINT IDC_INLINE_PASS      = 2002;
@@ -193,6 +197,11 @@ struct AppState {
     std::deque<double> rx_history;
     std::deque<double> tx_history;
     std::deque<uint32_t> signal_history;
+    std::deque<int> ping_history;
+    int last_ping_ms = -1;
+    int ping_poll_tick = 0;
+    std::string security_alert_text;
+    bool light_theme = false;
     uint64_t prev_rx_bytes = 0;
     uint64_t prev_tx_bytes = 0;
     std::chrono::steady_clock::time_point prev_sample_time{};
@@ -1018,12 +1027,30 @@ void poll_state_once(bool include_wifi) {
         }
     }
 
-    // 4. Poll AdBlock status & System DLL replacement state
+    // 4. Poll AdBlock status, SecurityGuard alerts, ping RTT & System DLL replacement state
     bool adblock_on = false;
+    std::string sec_alert;
     if (connected) {
         if (auto abr = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "adblock-status")) {
             adblock_on = (abr->find("ENABLED") != std::string::npos);
         }
+        if (auto sr = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "security-alerts")) {
+            if (sr->find("alerts=0") == std::string::npos) {
+                auto nl = sr->find('\n');
+                if (nl != std::string::npos && nl + 1 < sr->size()) {
+                    sec_alert = sr->substr(nl + 1);
+                    auto nl2 = sec_alert.find('\n');
+                    if (nl2 != std::string::npos) sec_alert.resize(nl2);
+                    while (!sec_alert.empty() && sec_alert.front() == ' ') sec_alert.erase(sec_alert.begin());
+                }
+            }
+        }
+    }
+    int sampled_ping = -2; // -2 = skipped this tick
+    if (g_app.hal && primary_wan && (g_app.ping_poll_tick++ % 3 == 0)) {
+        uint32_t target = primary_wan->ipv4_gateway ? primary_wan->ipv4_gateway : starnet_ipv4_make(1, 1, 1, 1);
+        auto pr = g_app.hal->ping_ipv4(target, 600);
+        sampled_ping = pr.success ? static_cast<int>(pr.rtt_ms) : -1;
     }
     bool swapped_flags[4]{false, false, false, false};
     {
@@ -1090,6 +1117,12 @@ void poll_state_once(bool include_wifi) {
         if (!st_lines.empty()) g_app.status_lines = std::move(st_lines);
         g_app.lease_lines = std::move(ls_lines);
         g_app.adblock_enabled = adblock_on;
+        g_app.security_alert_text = std::move(sec_alert);
+        if (sampled_ping != -2) {
+            g_app.last_ping_ms = sampled_ping;
+            g_app.ping_history.push_back(sampled_ping);
+            if (g_app.ping_history.size() > 28) g_app.ping_history.pop_front();
+        }
         for (int i = 0; i < 4; ++i) g_app.dll_swapped[i] = swapped_flags[i];
 
         if (primary_wan) {
@@ -1411,15 +1444,17 @@ void trigger_hotspot_toggle_async() {
     std::thread([]() {
         bool next_state = false;
         { std::lock_guard<std::mutex> lk(g_app.mu); next_state = !g_app.hotspot_active; }
+        std::string hs_ssid = g_app.cfg.hotspot_ssid.empty() ? "StarNet-Hotspot" : g_app.cfg.hotspot_ssid;
+        std::string hs_pass = g_app.cfg.hotspot_pass.empty() ? "StarNetShare2026" : g_app.cfg.hotspot_pass;
         bool ok = false;
         if (next_state) {
             if (auto r = starnet::IpcClient::send_command(
                     g_app.cfg.ipc_endpoint,
-                    "hotspot-start-hex " + starnet::ipc_hex_encode("StarNet-Hotspot") + " " +
-                    starnet::ipc_hex_encode("StarNetShare2026"))) {
+                    "hotspot-start-hex " + starnet::ipc_hex_encode(hs_ssid) + " " +
+                    starnet::ipc_hex_encode(hs_pass))) {
                 ok = (r->rfind("OK", 0) == 0);
             } else if (g_app.hal) {
-                ok = g_app.hal->set_wifi_hotspot(true, "StarNet-Hotspot", "StarNetShare2026");
+                ok = g_app.hal->set_wifi_hotspot(true, hs_ssid, hs_pass);
             }
         } else {
             if (auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "hotspot-stop")) {
@@ -1715,6 +1750,10 @@ void paint_flyout(HWND hwnd) {
     std::string wan_name, wan_ip, wan_ipv6, status_copy, diag_alert, captive_url, exp_ssid, engine_mode;
     double rx_kbps = 0, tx_kbps = 0;
     std::deque<double> rx_hist, tx_hist;
+    std::deque<int> ping_hist;
+    int last_ping = -1;
+    std::string sec_alert;
+    bool light_mode = false;
     std::vector<TrayPeer> peers_copy;
     std::vector<starnet::NetworkInterface> ifaces_copy;
     std::vector<starnet::WifiNetwork> wifi_copy;
@@ -1732,6 +1771,10 @@ void paint_flyout(HWND hwnd) {
         tx_kbps = g_app.tx_kbps;
         rx_hist = g_app.rx_history;
         tx_hist = g_app.tx_history;
+        ping_hist = g_app.ping_history;
+        last_ping = g_app.last_ping_ms;
+        sec_alert = g_app.security_alert_text;
+        light_mode = g_app.light_theme;
         peers_copy = g_app.peers;
         ifaces_copy = g_app.interfaces;
         wifi_copy = g_app.wifi_networks;
@@ -1765,9 +1808,9 @@ void paint_flyout(HWND hwnd) {
     int tabbar_h = S(BASE_TABBAR_H);
     int footer_h = S(BASE_FOOTER_H);
 
-    // ---- HEADER BAR + LIVE SPARKLINE ----
+    // ---- HEADER BAR + LIVE THROUGHPUT & PING SPARKLINE ----
     RECT hdr{1, 1, w - 1, header_h};
-    HBRUSH hbr = CreateSolidBrush(RGB(24, 32, 46));
+    HBRUSH hbr = CreateSolidBrush(light_mode ? RGB(234, 240, 248) : RGB(24, 32, 46));
     FillRect(mem, &hdr, hbr);
     DeleteObject(hbr);
 
@@ -1775,28 +1818,37 @@ void paint_flyout(HWND hwnd) {
         DrawIconEx(mem, S(12), S(11), g_app.icon_large, S(28), S(28), 0, nullptr, DI_NORMAL);
     }
     SelectObject(mem, g_app.font_title);
-    SetTextColor(mem, RGB(242, 248, 255));
+    SetTextColor(mem, light_mode ? RGB(18, 28, 44) : RGB(242, 248, 255));
     RECT title_rc{S(46), S(7), S(220), S(29)};
     DrawTextW(mem, L"StarNet", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(mem, g_app.font_small);
-    SetTextColor(mem, (daemon_ok || direct_ready) ? RGB(74, 222, 128) : RGB(250, 204, 21));
+    if (!sec_alert.empty()) {
+        SetTextColor(mem, RGB(248, 113, 113));
+    } else {
+        SetTextColor(mem, (daemon_ok || direct_ready) ? (light_mode ? RGB(16, 140, 74) : RGB(74, 222, 128))
+                                                      : RGB(220, 150, 10));
+    }
     RECT sub_rc{S(46), S(29), S(244), S(45)};
-    std::wstring sub = (engine_mode == "direct")
-        ? L"● Direct 802.11 • Zero MS Services"
-        : (daemon_ok ? L"● Service Active • Direct 802.11 Ready"
-                     : (direct_ready ? L"● Standalone • Direct 802.11 Ready" : L"● Standalone • Ctrl+Alt+W"));
-    DrawTextW(mem, sub.c_str(), -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    std::wstring sub = !sec_alert.empty()
+        ? utf8_to_wide("! " + sec_alert)
+        : ((engine_mode == "direct")
+            ? L"● Direct 802.11 • Zero MS Services"
+            : (daemon_ok ? L"● Service Active • Direct 802.11 Ready"
+                         : (direct_ready ? L"● Standalone • Direct 802.11 Ready" : L"● Standalone • Ctrl+Alt+W")));
+    DrawTextW(mem, sub.c_str(), -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    SetTextColor(mem, RGB(154, 184, 222));
+    SetTextColor(mem, light_mode ? RGB(54, 78, 112) : RGB(154, 184, 222));
     RECT net_rc{S(12), S(52), w - S(104), S(74)};
-    std::wstring net_line = utf8_to_wide(wan_name + " (" + wan_ip + ")  ↓" +
-                                         format_rate(rx_kbps) + " ↑" + format_rate(tx_kbps));
+    std::string ping_badge = (last_ping >= 0) ? (" • " + std::to_string(last_ping) + "ms") : "";
+    std::wstring net_line = utf8_to_wide(wan_name + " (" + wan_ip + ") ↓" +
+                                         format_rate(rx_kbps) + " ↑" + format_rate(tx_kbps) + ping_badge);
     DrawTextW(mem, net_line.c_str(), -1, &net_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     RECT spk{w - S(96), S(48), w - S(10), S(74)};
-    draw_rounded_box(mem, spk, RGB(14, 20, 32), RGB(44, 60, 86), 4);
-    if (!rx_hist.empty()) {
+    draw_rounded_box(mem, spk, light_mode ? RGB(220, 228, 240) : RGB(14, 20, 32),
+                     light_mode ? RGB(166, 182, 204) : RGB(44, 60, 86), 4);
+    if (!rx_hist.empty() || !ping_hist.empty()) {
         double max_v = 10.0;
         for (double v : rx_hist) if (v > max_v) max_v = v;
         for (double v : tx_hist) if (v > max_v) max_v = v;
@@ -1811,6 +1863,16 @@ void paint_flyout(HWND hwnd) {
             HBRUSH rb = CreateSolidBrush(RGB(56, 204, 134));
             FillRect(mem, &rr, rb);
             DeleteObject(rb);
+        }
+        int pcnt = static_cast<int>(ping_hist.size());
+        for (int i = 0; i < pcnt; ++i) {
+            int ms = ping_hist[static_cast<size_t>(i)];
+            int bx = spk.left + S(2) + (28 - pcnt + i) * bw;
+            int ph = (ms < 0) ? inner_h : std::clamp(static_cast<int>((ms / 120.0) * inner_h), 1, inner_h);
+            RECT pr{bx, spk.bottom - S(2) - ph, bx + std::max(1, bw - 1), spk.bottom - S(2) - ph + S(2)};
+            HBRUSH pb = CreateSolidBrush(ms < 0 ? RGB(239, 68, 68) : RGB(250, 204, 21));
+            FillRect(mem, &pr, pb);
+            DeleteObject(pb);
         }
     }
 
@@ -2675,6 +2737,73 @@ LRESULT CALLBACK floating_pill_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+bool detect_windows_light_theme() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        DWORD val = 0, sz = sizeof(val);
+        bool light = (RegQueryValueExW(hk, L"AppsUseLightTheme", nullptr, nullptr,
+                                       reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS && val == 1u);
+        RegCloseKey(hk);
+        return light;
+    }
+    return false;
+}
+
+void sync_flyout_theme(HWND hwnd) {
+    bool light = false;
+    if (g_app.cfg.theme_mode == "light") light = true;
+    else if (g_app.cfg.theme_mode == "dark") light = false;
+    else light = detect_windows_light_theme();
+    {
+        std::lock_guard<std::mutex> lk(g_app.mu);
+        g_app.light_theme = light;
+    }
+    // Dynamically apply Win11 rounded corners + dark/light frame via dwmapi.dll (zero XP static import!)
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm) {
+        typedef HRESULT (WINAPI *DwmSetWindowAttributeFn)(HWND, DWORD, LPCVOID, DWORD);
+        DwmSetWindowAttributeFn fn_set = nullptr;
+        FARPROC p = GetProcAddress(dwm, "DwmSetWindowAttribute");
+        if (p) {
+            std::memcpy(&fn_set, &p, sizeof(fn_set));
+            DWORD corner = 2u; // DWMWCP_ROUND
+            fn_set(hwnd, 33u /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+            BOOL dark = light ? FALSE : TRUE;
+            fn_set(hwnd, 20u /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+        }
+        FreeLibrary(dwm);
+    }
+}
+
+void parse_hotkey_spec(const std::string& spec, UINT& out_mods, UINT& out_vk) {
+    out_mods = MOD_CONTROL | MOD_ALT;
+    out_vk = 'W';
+    if (spec.empty()) return;
+    UINT mods = 0;
+    UINT vk = 0;
+    std::istringstream iss(spec);
+    std::string tok;
+    while (std::getline(iss, tok, '+')) {
+        std::string low;
+        for (char c : tok) {
+            if (c != ' ') low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        if (low == "ctrl" || low == "control") mods |= MOD_CONTROL;
+        else if (low == "alt") mods |= MOD_ALT;
+        else if (low == "shift") mods |= MOD_SHIFT;
+        else if (low == "win") mods |= MOD_WIN;
+        else if (low.size() == 1 && std::isalnum(static_cast<unsigned char>(low[0]))) {
+            vk = static_cast<UINT>(std::toupper(static_cast<unsigned char>(low[0])));
+        }
+    }
+    if (mods != 0 && vk != 0) {
+        out_mods = mods;
+        out_vk = vk;
+    }
+}
+
 LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_app.wm_taskbar_created != 0 && msg == g_app.wm_taskbar_created) {
         add_or_update_tray_icons(NIM_ADD);
@@ -2692,8 +2821,11 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DragAcceptFiles(hwnd, TRUE);
             register_clipboard_listener(hwnd);
             SetTimer(hwnd, TIMER_POLL_STATE, 3000, nullptr);
-            // Global hotkey Ctrl+Alt+W opens Wi-Fi Flyout even if explorer.exe is dead/frozen!
-            RegisterHotKey(hwnd, HOTKEY_WIFI_FLYOUT, MOD_CONTROL | MOD_ALT, 'W');
+            sync_flyout_theme(hwnd);
+            // Configurable global hotkey (default Ctrl+Alt+W) opens Wi-Fi Flyout even if explorer.exe is dead!
+            UINT hk_mods = MOD_CONTROL | MOD_ALT, hk_vk = 'W';
+            parse_hotkey_spec(g_app.cfg.flyout_hotkey, hk_mods, hk_vk);
+            RegisterHotKey(hwnd, HOTKEY_WIFI_FLYOUT, hk_mods, hk_vk);
 
             g_app.edit_bg_brush = CreateSolidBrush(RGB(14, 20, 32));
             g_app.edit_ssid = CreateWindowExW(
@@ -2727,6 +2859,11 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::thread([]() { poll_state_once(true); }).detach();
                 }
             }
+            return 0;
+
+        case WM_SETTINGCHANGE:
+            sync_flyout_theme(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
         case WM_CTLCOLOREDIT: {
@@ -3413,12 +3550,17 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_STACK, L"Stack Info & DHCP Leases");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_DLLS, L"System DLLs & Proxy Manager");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_EXPLORER_NET, L"Open StarNet Network in Explorer");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_WEBUI, L"Open LAN Web Control Panel (/_starnet/)");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(menu, MF_STRING, ID_TRAY_ADBLOCK, L"Toggle DNS Ad/Tracker Blocker");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_TAKEOVER, L"Take Over Wi-Fi (Direct 802.11 / Zero MS Services)");
                 AppendMenuW(menu, MF_STRING | (g_app.pill_visible ? MF_CHECKED : 0), ID_TRAY_TOGGLE_PILL, L"Show Floating Wi-Fi Pill (No Explorer Needed)");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_RESCUE, L"Revive Disappeared Wi-Fi (Win11 Fix)");
                 AppendMenuW(menu, MF_STRING, ID_TRAY_WIFI_HARDEN, L"Harden Wi-Fi Against Win11 Dropouts");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_HW_TEST, L"Run Wi-Fi Hardware Self-Test (7-Tier)");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_SUPPORT_BUNDLE, L"Export Diagnostic Support Bundle");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_CYCLE_THEME,
+                            utf8_to_wide("Flyout Theme: " + g_app.cfg.theme_mode + " (Click to Cycle)").c_str());
                 AppendMenuW(menu, MF_STRING, ID_TRAY_NET_RESET, L"Full Native Network Reset (DNS/ARP/DHCP)");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(menu, MF_STRING, ID_TRAY_DNS_CF, L"Quick DNS: Cloudflare (1.1.1.1)");
@@ -3450,6 +3592,46 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (cmd == ID_TRAY_OPEN_STACK)     { FlyoutTab t = FlyoutTab::Stack;    open_or_toggle_flyout(hwnd, true, &t, true); }
                 else if (cmd == ID_TRAY_OPEN_DLLS)      { FlyoutTab t = FlyoutTab::Dlls;     open_or_toggle_flyout(hwnd, true, &t, true); std::thread([]() { poll_state_once(false); }).detach(); }
                 else if (cmd == ID_TRAY_EXPLORER_NET)   { open_explorer_network(); }
+                else if (cmd == ID_TRAY_OPEN_WEBUI) {
+                    std::wstring url = L"http://127.0.0.1:" + std::to_wstring(g_app.cfg.file_share_port) + L"/_starnet/";
+                    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                } else if (cmd == ID_TRAY_CYCLE_THEME) {
+                    if (g_app.cfg.theme_mode == "auto") g_app.cfg.theme_mode = "dark";
+                    else if (g_app.cfg.theme_mode == "dark") g_app.cfg.theme_mode = "light";
+                    else g_app.cfg.theme_mode = "auto";
+                    sync_flyout_theme(hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (cmd == ID_TRAY_HW_TEST) {
+                    std::thread([]() {
+                        std::string out;
+                        if (auto r = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "wifi-test-hardware")) {
+                            out = *r;
+                        } else if (g_app.hal) {
+                            for (const auto& row : g_app.hal->test_wifi_hardware()) {
+                                out += std::string(row.passed ? "[PASS] " : "[FAIL] ") + row.layer + "\n";
+                            }
+                        }
+                        show_tray_balloon(L"StarNet Wi-Fi Hardware Self-Test", utf8_to_wide(out.substr(0, 240)), 1);
+                    }).detach();
+                } else if (cmd == ID_TRAY_SUPPORT_BUNDLE) {
+                    std::thread([]() {
+                        wchar_t tmp[MAX_PATH]{};
+                        GetTempPathW(MAX_PATH, tmp);
+                        std::string out_path = wide_to_utf8(tmp) + "starnet-support-bundle.txt";
+                        std::ofstream of(out_path, std::ios::trunc);
+                        if (of.good() && g_app.hal) {
+                            of << "StarNet Support Bundle v" << STARNET_VERSION_STR << "\n";
+                            for (const auto& i : g_app.hal->list_interfaces()) {
+                                of << "IF[" << i.if_index << "] " << i.friendly_name << " ip=" << starnet::format_ipv4(i.ipv4_addr) << "\n";
+                            }
+                            for (const auto& r : g_app.hal->test_wifi_hardware()) {
+                                of << (r.passed ? "[PASS] " : "[FAIL] ") << r.layer << " — " << r.detail << "\n";
+                            }
+                            of.close();
+                            show_tray_balloon(L"StarNet Support Bundle", utf8_to_wide("Exported to " + out_path), 1);
+                        }
+                    }).detach();
+                }
                 else if (cmd == ID_TRAY_ADBLOCK)        { toggle_adblock_async(); }
                 else if (cmd == ID_TRAY_WIFI_TAKEOVER)  { trigger_wifi_takeover_async(); }
                 else if (cmd == ID_TRAY_TOGGLE_PILL)    { toggle_floating_wifi_pill(); }

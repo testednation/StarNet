@@ -156,6 +156,22 @@ struct WifiRescueReport {
     std::vector<std::string> steps;
 };
 
+struct WifiEnterpriseSpec {
+    std::string ssid;
+    std::string username;
+    std::string password;
+    std::string eap_method = "PEAP";   // "PEAP" (EAP-PEAP/MSCHAPv2) or "TTLS" (EAP-TTLS/PAP)
+    std::string ca_thumbprint;         // Optional SHA-1/SHA-256 CA thumbprint hex
+    std::string auth = "WPA2";         // "WPA2" or "WPA3"
+    bool hidden = false;
+};
+
+struct WifiHardwareProbeRow {
+    std::string layer;
+    bool passed = false;
+    std::string detail;
+};
+
 struct NatRuleSpec {
     std::string name;
     std::string internal_subnet_cidr; // e.g., "192.168.137.0/24"
@@ -277,6 +293,14 @@ public:
         return false;
     }
 
+    virtual WifiConnectResult connect_wifi_enterprise(const WifiEnterpriseSpec& spec) {
+        (void)spec;
+        return {false, 0, "802.1X Enterprise Wi-Fi unsupported on this platform"};
+    }
+    virtual std::vector<WifiHardwareProbeRow> test_wifi_hardware() {
+        return {{"PlatformHAL", true, "Generic platform HAL active"}};
+    }
+
     // Native Wi-Fi Mobile Hotspot (Win10/11 WinRT Tethering + Win7/8 Hosted Network fallback)
     virtual bool set_wifi_hotspot(bool enable, const std::string& ssid, const std::string& passphrase) {
         (void)enable; (void)ssid; (void)passphrase; return false;
@@ -310,11 +334,14 @@ protected:
     std::atomic<bool> auto_roam_{false};
 };
 
-// Pure-C++ WLAN XML profile builder (exposed for unit testing & Win32 HAL)
+// Pure-C++ WLAN XML profile builders (exposed for unit testing & Win32 HAL)
 std::string build_wlan_profile_xml(const std::string& ssid,
                                    const std::string& passphrase,
                                    const std::string& auth_hint = "",
                                    bool hidden = false);
+
+std::string build_wlan_enterprise_profile_xml(const WifiEnterpriseSpec& spec);
+std::string build_wlan_eap_user_credentials_xml(const WifiEnterpriseSpec& spec);
 
 std::unique_ptr<INetHal> create_platform_net_hal();
 

@@ -71,7 +71,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.7.0" }
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.8.0" }
 
           Copy-Item -Force "Output\StarNet-Setup-*.exe" "release-out\StarNet-Setup-$ver-Unified.exe"
           Copy-Item -Force "dist\linux\StarNet-linux-x86_64.tar.gz" "release-out\StarNet-$ver-linux-x86_64.tar.gz"
@@ -120,24 +120,21 @@ jobs:
           - **`StarNet-*-linux-x86_64.tar.gz`** — Native Linux x86_64 binaries.
           - **`SHA256SUMS.txt`** — SHA-256 verification checksums.
 
-          ### Highlights (v1.7.0 — Hardened Adapter/Wi-Fi Detection, WPA3-SAE P-256, Wi-Fi 6E/7, DNSCrypt v2, STUN/UPnP Mesh, Per-App QoS & LAN Web UI)
-          - **Hardened Real-World Adapter & Wi-Fi Network Detection (Win11 24H2 / Modern WDI / WinXP SP3 / Linux)**:
-            - Fixed `OID_DOT11_ENUM_BSS_LIST`, `OID_DOT11_ENUM_ASSOCIATION_INFO`, and `OID_DOT11_DESIRED_SSID_LIST` queries to pre-populate `NDIS_OBJECT_HEADER { 0x80, 1, sizeof(...) }` required by modern Windows 10/11 WDI (`wdiwifi.sys`) miniports.
-            - Cross-referenced `GetAdaptersAddresses` (`IF_TYPE_IEEE80211`) GUIDs + Intel AX/BE/Killer, MediaTek MT79*, Realtek RTL88*/8852, and Qualcomm FastConnect descriptions so no Wi-Fi NIC is ever missed.
-            - Always surfaces `WlanGetNetworkBssList` beacons (with raw IE parsing) even when Win11 24H2 blocks `WlanGetAvailableNetworkList`, retries with `dwFlags=0` for WinXP SP3 `wlanapi.dll` v1, handles both MHz & kHz center frequencies (including 6 GHz ch 2), and automatically triggers Direct NDIS scan fallback.
-            - Unified `INetHal` `wifi-mode` persistence and added Linux sysfs wireless/MTU/speed detection + `/proc/net/wireless` scanning.
-          - **WPA3-SAE Dragonfly (NIST P-256 ECC) & Wi-Fi 4/5/6/6E/7 Spectrum Intelligence**:
-            - Pure zero-dependency portable 32-bit-limb NIST P-256 (`secp256r1`) Solinas ECC + IEEE 802.11-2020 WPA3-SAE Dragonfly (Hunt-and-Peck + H2E PWE, Commit/Confirm, KCK/PMK/PMKID).
-            - Full HT/VHT/HE/EHT beacon IE parsing (`Wi-Fi 4/5/6/6E/7` generation, 20/40/80/160/320 MHz channel width, 6 GHz channel mapping) + 2.4 / 5 / 6 GHz **Channel Congestion Analyzer** (`starnet wifi channels` & Flyout `Ch` graph).
-            - Autonomous **Auto-Connect & Priority Roaming Watchdog** (`starnet wifi autoroam`), live Wireshark-compatible **`.pcap` Capture** (`starnet wifi pcap`), and per-adapter **MAC Override / Randomization** (`starnet wifi mac`).
-          - **Encrypted DNS, NAT-Traversing Mesh, Per-App QoS/Kill-Switch, Encrypted Backups & LAN Web Control Panel**:
-            - Native **DNSCrypt v2** (`X25519` + `XChaCha20-Poly1305` over UDP, works even on Windows XP SP3!) + **DNS-over-HTTPS (DoH)** (`starnet dnscrypt`).
-            - Zero-dependency **RFC 5389 STUN** public endpoint discovery + **UPnP-IGD** SOAP `AddPortMapping` (`starnet mesh nat`).
-            - Per-app token-bucket **QoS Bandwidth Limiter (`--max-kbps`)**, **`--block-all` Firewall Kill-Switch**, and live RX/TX stats in `starnet_ws2_32_proxy.dll`.
-            - Mobile-friendly dark-mode **LAN Web Control Panel** (`http://<node>:47891/_starnet/`) with optional Pairing PIN protection and command allowlist, plus PBKDF2 + AES-128-CTR + HMAC-SHA256 **`.snbak` Encrypted Config/Vault Backup & Restore** (`starnet backup` / `restore`).
-          - **Taskbar Wi-Fi Flyout UX Upgrades & 400-Iteration Fuzz Hardening**:
-            - Live Channel Congestion graph view, Captive Portal auto-detector banner (`Sign In`), Wi-Fi 4/5/6/6E/7 + MHz width badges, Per-Network Quick Settings (`Auto`, `RandMAC`, `Metered`), Floating Pill live signal bar + screen-edge snapping, and full keyboard navigation (`Up`/`Down`/`Enter`/`Esc`/`F5`/`Tab`).
-            - Verified with 22 automated suites (including 400-iteration malformed-packet fuzzing), ASan/LSan/UBSan zero-leak checks, and zero-Vista+-imports PE audit across all 9 Windows XP SP3 binaries.
+          ### Highlights (v1.8.0 — 802.1X Enterprise, PMKID Roaming, Linux nl80211, SMB3 Signing/Ops, Mesh TCP/SOCKS5 Tunnels, SecurityGuard & Dual-Stack IPv6)
+          - **Wi-Fi Enterprise, PMKID Caching, Linux `nl80211` & 7-Tier Hardware Self-Test**:
+            - Added **WPA2/WPA3-Enterprise (`802.1X` EAP-PEAP/MSCHAPv2 & EAP-TTLS/PAP)** profile generation and `WlanSetProfileEapXmlUserData` connect (`starnet wifi connect-eap`) with optional CA thumbprint pinning.
+            - Wired **802.11i/802.11r `PmkidCache`** + WPA3-SAE auth algorithm negotiation with automatic WPA2-PSK fallback into Direct 802.11 (`\\.\Ndisuio`).
+            - Implemented pure zero-dependency **Linux `AF_NETLINK` (`NETLINK_GENERIC` / `nl80211`)** Wi-Fi scanning + cross-platform `parse_nl80211_bss_nlattrs()` parser, plus **`starnet wifi test-hardware`** 7-tier driver/adapter self-test matrix.
+          - **Win11 24H2-Ready SMB3 Server & Phone-to-PC Drag-and-Drop Web UI**:
+            - Upgraded `Smb2Server` with **SMB 3.0 / 3.0.2** dialect negotiation, **RFC 4493 AES-128-CMAC** packet signing/verification, `SMB2_SET_INFO` (rename, delete-on-close, EOF truncate, basic info), `SMB2_FLUSH`, `SMB2_CANCEL`, and directory creation.
+            - Upgraded `/_starnet/` LAN Web Control Panel with **Phone-to-PC Drag-and-Drop Multi-File Upload** (`POST /_starnet/upload`), **Inline SVG QR Code** (`/_starnet/qr.svg`), live **Phone↔PC Clipboard Push/Pull**, and dual-stack **IPv6 (`AF_INET6`)** listeners across HTTP/WebDAV, SMB3, and HTTP CONNECT/SOCKS5 Gateway Proxy.
+          - **Encrypted Mesh TCP/SOCKS5 Tunnels & UDP Hole-Punching Relay**:
+            - Layered zero-driver **TCP Port-Forwarding (`starnet mesh tunnel`)** and **SOCKS5 Exit Proxy (`starnet mesh socks5`)** over X25519 + ChaCha20-Poly1305 encrypted Mesh, plus periodic **UDP NAT Hole-Punching Keepalives (`starnet mesh punch`)** and symmetric-NAT **Peer Relay (`starnet mesh relay`)**.
+          - **SecurityGuard (Rogue AP & ARP Spoofing), Custom A/AAAA DNS, AdBlock Allowlist & Flyout Polish**:
+            - Continuous **Rogue AP / Evil-Twin** security-downgrade detection and **Default Gateway ARP Spoofing** monitoring (`starnet security alerts`), surfaced live in `/_starnet/` and the Taskbar Flyout.
+            - Added custom local **IPv4 `A` + IPv6 `AAAA` DNS records** (`starnet dns map`), **AdBlock Allowlist** overrides (`starnet adblock allow`), **`starnet doctor --export`** sanitized support bundles, and **`starnet update`** SHA-256 verified release checker.
+            - Upgraded Taskbar Flyout with automatic **Windows Dark/Light Theme Sync** (`AppsUseLightTheme` + `WM_SETTINGCHANGE`), dynamic Win11 **`DwmSetWindowAttribute` rounded corners** (zero XP static imports), live **Ping RTT / Jitter Sparkline**, configurable global hotkey (`flyout_hotkey`), and configurable Hotspot SSID/password.
+            - Verified across 23 automated suites (including 600-iteration malformed-packet fuzzing), ASan/LSan/UBSan zero-leak checks, Windows MSVC x64/x86 CI, and zero-Vista+-imports PE audit across all 9 Windows XP SP3 binaries.
           '@
           $notes = $notesTemplate.Replace('__TAG__', $tag)
           $notes | Set-Content -Encoding UTF8 release-notes.md

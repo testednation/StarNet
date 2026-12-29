@@ -323,7 +323,7 @@ static FARPROC resolve_orig(const char* proc_name) {
     }
 
 SN_EXPORT DWORD WINAPI StarNetWs2ProxyVersion(void) {
-    return 0x00010700u; /* 1.7.0 */
+    return 0x00010800u; /* 1.8.0 */
 }
 
 SN_EXPORT void WINAPI StarNetWs2GetStats(DWORD* out_rx_kb, DWORD* out_tx_kb) {

@@ -31,6 +31,10 @@ public:
     void set_shares(const std::vector<ShareFolderConfig>& shares);
     void add_share(const ShareFolderConfig& share);
 
+    // SMB 3.0 / 3.0.2 / 3.1.1 AES-128-CMAC packet signing & verification (RFC 4493)
+    static bool sign_smb3_packet(std::vector<uint8_t>& pkt, const uint8_t signing_key[16]);
+    static bool verify_smb3_packet(const uint8_t* pkt, size_t len, const uint8_t signing_key[16]);
+
 private:
     void accept_loop();
     void handle_connection(UniqueSocket client);

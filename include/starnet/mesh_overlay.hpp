@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -119,11 +120,37 @@ public:
     bool remove_peer(const std::string& name);
     std::vector<MeshPeer> list_peers() const;
 
-    // Encrypt and transmit a payload frame to a named peer
+    // Encrypt and transmit a payload frame to a named peer (with optional relay fallback)
     bool send_frame(const std::string& peer_name, const uint8_t* payload, size_t len);
+    bool send_via_relay(const std::string& target_peer_name, const uint8_t* payload, size_t len);
+    void set_relay_peer(const std::string& relay_peer_name);
+    std::string relay_peer() const;
+
+    // UDP NAT Hole-Punching keepalives (updates peer endpoint dynamically on NAT rebind)
+    bool send_keepalive_all();
+    void enable_hole_punching(bool enable, uint32_t interval_ms = 15000);
+    bool is_hole_punching_enabled() const { return punch_running_.load(); }
+
+    // Encrypted TCP Port-Forwarding & SOCKS5 Exit Node over X25519+ChaCha20-Poly1305 Mesh (zero VPN driver!)
+    // Returns bound local TCP port (0 on error). Pass local_port=0 for OS-assigned ephemeral port.
+    uint16_t start_tcp_tunnel(uint16_t local_port, const std::string& peer_name,
+                              const std::string& remote_host, uint16_t remote_port);
+    uint16_t start_socks5_exit(uint16_t local_port, const std::string& exit_peer_name);
+    void stop_tunnels();
+    size_t active_tunnel_count() const;
 
 private:
+    struct ActiveStream {
+        std::string peer_name;
+        starnet_socket_t sock = STARNET_INVALID_SOCKET;
+        std::atomic<bool> closed{false};
+    };
+
     void recv_loop();
+    void handle_control_frame(const std::string& peer_name, const uint8_t* data, size_t len);
+    void pump_stream_to_mesh(uint32_t stream_id, std::shared_ptr<ActiveStream> st);
+    void tunnel_accept_loop(UniqueSocket listener, std::string peer_name,
+                            std::string remote_host, uint16_t remote_port, bool socks5_mode);
 
     mutable std::mutex mu_;
     Key32 priv_key_{};
@@ -131,11 +158,22 @@ private:
     std::vector<MeshPeer> peers_;
     FrameCallback on_frame_;
     uint64_t tx_counter_ = 1;
+    std::string relay_peer_;
 
     UniqueSocket sock_;
     std::atomic<bool> running_{false};
     std::atomic<uint16_t> bound_port_{0};
     std::thread worker_;
+
+    std::atomic<bool> punch_running_{false};
+    uint32_t punch_interval_ms_ = 15000;
+    std::thread punch_thread_;
+
+    mutable std::mutex streams_mu_;
+    std::atomic<uint32_t> next_stream_id_{1};
+    std::vector<std::pair<uint32_t, std::shared_ptr<ActiveStream>>> streams_;
+    std::atomic<bool> tunnels_running_{false};
+    std::vector<std::thread> tunnel_threads_;
 };
 
 } // namespace starnet

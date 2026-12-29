@@ -1,5 +1,6 @@
 #include "starnet/smb2_server.hpp"
 #include "starnet/log.hpp"
+#include "starnet/wifi_crypto.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -13,6 +14,7 @@
 #else
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace starnet {
@@ -26,11 +28,14 @@ constexpr uint16_t SMB2_TREE_CONNECT    = 0x0003;
 constexpr uint16_t SMB2_TREE_DISCONNECT = 0x0004;
 constexpr uint16_t SMB2_CREATE          = 0x0005;
 constexpr uint16_t SMB2_CLOSE           = 0x0006;
+constexpr uint16_t SMB2_FLUSH           = 0x0007;
 constexpr uint16_t SMB2_READ            = 0x0008;
 constexpr uint16_t SMB2_WRITE           = 0x0009;
+constexpr uint16_t SMB2_CANCEL          = 0x000C;
 constexpr uint16_t SMB2_ECHO            = 0x000D;
 constexpr uint16_t SMB2_QUERY_DIRECTORY = 0x000E;
 constexpr uint16_t SMB2_QUERY_INFO      = 0x0010;
+constexpr uint16_t SMB2_SET_INFO        = 0x0011;
 
 constexpr uint32_t NT_STATUS_SUCCESS               = 0x00000000u;
 constexpr uint32_t NT_STATUS_NO_MORE_FILES         = 0x80000006u;
@@ -291,6 +296,46 @@ std::vector<uint8_t> make_smb2_error(uint16_t cmd, uint32_t status, uint64_t msg
     return msg;
 }
 
+bool portable_mkdir(const std::string& path) {
+#ifdef _WIN32
+    return CreateDirectoryA(path.c_str(), nullptr) != FALSE || GetLastError() == ERROR_ALREADY_EXISTS;
+#else
+    return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
+#endif
+}
+
+bool portable_delete(const std::string& path, bool is_dir) {
+#ifdef _WIN32
+    return is_dir ? (RemoveDirectoryA(path.c_str()) != FALSE) : (DeleteFileA(path.c_str()) != FALSE);
+#else
+    return is_dir ? (rmdir(path.c_str()) == 0) : (unlink(path.c_str()) == 0);
+#endif
+}
+
+bool portable_rename(const std::string& old_path, const std::string& new_path, bool replace) {
+#ifdef _WIN32
+    return MoveFileExA(old_path.c_str(), new_path.c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0) != FALSE;
+#else
+    (void)replace;
+    return std::rename(old_path.c_str(), new_path.c_str()) == 0;
+#endif
+}
+
+bool portable_truncate(const std::string& path, uint64_t new_size) {
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(new_size);
+    BOOL ok = SetFilePointerEx(h, li, nullptr, FILE_BEGIN) && SetEndOfFile(h);
+    CloseHandle(h);
+    return ok != FALSE;
+#else
+    return truncate(path.c_str(), static_cast<off_t>(new_size)) == 0;
+#endif
+}
+
 } // namespace
 
 Smb2Server::~Smb2Server() {
@@ -310,11 +355,32 @@ void Smb2Server::add_share(const ShareFolderConfig& share) {
     shares_[to_lower(share.name)] = share;
 }
 
+bool Smb2Server::sign_smb3_packet(std::vector<uint8_t>& pkt, const uint8_t signing_key[16]) {
+    if (pkt.size() < 64 || !signing_key) return false;
+    if (pkt[0] != 0xFE || pkt[1] != 'S' || pkt[2] != 'M' || pkt[3] != 'B') return false;
+    uint32_t flags = rd_le32(&pkt[16]);
+    wr_le32(&pkt[16], flags | 0x00000008u); // SMB2_FLAGS_SIGNED
+    std::memset(&pkt[48], 0, 16);
+    auto mac = wifi::aes128_cmac(signing_key, pkt.data(), pkt.size());
+    std::memcpy(&pkt[48], mac.data(), 16);
+    return true;
+}
+
+bool Smb2Server::verify_smb3_packet(const uint8_t* pkt, size_t len, const uint8_t signing_key[16]) {
+    if (!pkt || len < 64 || !signing_key) return false;
+    if (pkt[0] != 0xFE || pkt[1] != 'S' || pkt[2] != 'M' || pkt[3] != 'B') return false;
+    if ((rd_le32(&pkt[16]) & 0x00000008u) == 0) return false;
+    std::vector<uint8_t> tmp(pkt, pkt + len);
+    std::memset(&tmp[48], 0, 16);
+    auto expected = wifi::aes128_cmac(signing_key, tmp.data(), tmp.size());
+    return wifi::constant_time_equal(expected.data(), &pkt[48], 16);
+}
+
 bool Smb2Server::start(uint16_t listen_port, const std::vector<ShareFolderConfig>& shares) {
     if (running_.load()) return true;
     set_shares(shares);
 
-    listener_ = create_tcp_listener(listen_port);
+    listener_ = create_tcp_listener_dualstack(listen_port);
     if (!listener_.valid()) {
         log_warn("SMB2", "Unable to bind TCP port " + std::to_string(listen_port) +
                  " (port may be held by Windows LanmanServer)");
@@ -323,7 +389,7 @@ bool Smb2Server::start(uint16_t listen_port, const std::vector<ShareFolderConfig
     bound_port_.store(get_bound_port(listener_.get()));
     running_.store(true);
     accept_thread_ = std::thread(&Smb2Server::accept_loop, this);
-    log_info("SMB2", "Native SMB2 (0x0202) server listening on TCP:" + std::to_string(bound_port_.load()));
+    log_info("SMB2", "Native SMB2/SMB3 (0x0202..0x0311) server listening on TCP:" + std::to_string(bound_port_.load()));
     return true;
 }
 
@@ -346,7 +412,7 @@ void Smb2Server::accept_loop() {
         timeval tv{0, 200000};
         if (select(static_cast<int>(lfd) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
 
-        sockaddr_in peer{};
+        sockaddr_storage peer{};
 #ifdef _WIN32
         int plen = sizeof(peer);
 #else
@@ -366,13 +432,16 @@ void Smb2Server::handle_connection(UniqueSocket client) {
         bool is_ipc = false;
     };
     struct OpenHandle {
+        std::string share_root;
         std::string full_path;
         bool is_dir = false;
         bool read_only = false;
         bool dir_enumerated = false;
+        bool delete_on_close = false;
     };
 
     uint64_t active_session_id = 0x0000000100000001ull;
+    uint16_t negotiated_dialect = 0x0202;
     uint32_t next_tree_id = 1;
     uint64_t next_file_id = 1;
     std::unordered_map<uint32_t, TreeBinding> trees;
@@ -388,7 +457,7 @@ void Smb2Server::handle_connection(UniqueSocket client) {
         std::vector<uint8_t> req(frame_len);
         if (!recv_exact(client.get(), req.data(), frame_len)) break;
 
-        // Handle SMB1 multi-protocol NEGOTIATE upgrade to SMB 2.0.2
+        // Handle SMB1 multi-protocol NEGOTIATE upgrade to SMB 2/3
         if (req[0] == 0xFF && req[1] == 'S' && req[2] == 'M' && req[3] == 'B') {
             auto resp = make_smb2_header(SMB2_NEGOTIATE, NT_STATUS_SUCCESS, 0, 0, 0, 65);
             wr_le16(&resp[64], 65);       // StructureSize
@@ -415,10 +484,24 @@ void Smb2Server::handle_connection(UniqueSocket client) {
         std::vector<uint8_t> resp;
 
         if (cmd == SMB2_NEGOTIATE) {
+            // Select best supported dialect among 0x0302, 0x0300, 0x0210, 0x0202
+            uint16_t chosen = 0x0202;
+            if (frame_len >= 100) {
+                uint16_t dcount = rd_le16(&req[66]);
+                for (uint16_t i = 0; i < dcount && static_cast<size_t>(100 + i * 2 + 2) <= frame_len; ++i) {
+                    uint16_t d = rd_le16(&req[100 + i * 2]);
+                    if ((d == 0x0202 || d == 0x0210 || d == 0x0300 || d == 0x0302) && d > chosen) {
+                        chosen = d;
+                    }
+                }
+            }
+            negotiated_dialect = chosen;
             resp = make_smb2_header(SMB2_NEGOTIATE, NT_STATUS_SUCCESS, msg_id, 0, 0, 65);
             wr_le16(&resp[64], 65);
-            wr_le16(&resp[66], 0x0001);
-            wr_le16(&resp[68], 0x0202); // SMB 2.0.2
+            wr_le16(&resp[66], 0x0001); // SMB2_NEGOTIATE_SIGNING_ENABLED
+            wr_le16(&resp[68], negotiated_dialect);
+            // Server GUID (deterministic non-zero StarNet ID)
+            resp[72] = 0x53; resp[73] = 0x4E; resp[74] = 0x33; resp[75] = 0x00;
             wr_le32(&resp[92], 65536);
             wr_le32(&resp[96], 65536);
             wr_le32(&resp[100], 65536);
@@ -437,6 +520,12 @@ void Smb2Server::handle_connection(UniqueSocket client) {
             break;
         } else if (cmd == SMB2_ECHO) {
             resp = make_smb2_header(SMB2_ECHO, NT_STATUS_SUCCESS, msg_id, 0, session_id, 4);
+            wr_le16(&resp[64], 4);
+        } else if (cmd == SMB2_CANCEL) {
+            // Per MS-SMB2 3.3.5.16, SMB2_CANCEL does not generate its own response
+            continue;
+        } else if (cmd == SMB2_FLUSH && frame_len >= 88) {
+            resp = make_smb2_header(SMB2_FLUSH, NT_STATUS_SUCCESS, msg_id, tree_id, session_id, 4);
             wr_le16(&resp[64], 4);
         } else if (cmd == SMB2_TREE_CONNECT && frame_len >= 72) {
             uint16_t path_off = rd_le16(&req[68]);
@@ -488,6 +577,7 @@ void Smb2Server::handle_connection(UniqueSocket client) {
                 resp = make_smb2_error(SMB2_CREATE, NT_STATUS_BAD_NETWORK_NAME, msg_id, tree_id, session_id);
             } else {
                 uint32_t disp = rd_le32(&req[100]); // CreateDisposition: 1=OPEN, 2=CREATE, 3=OPEN_IF, 5=OVERWRITE_IF
+                uint32_t create_opts = rd_le32(&req[104]); // 0x01=FILE_DIRECTORY_FILE, 0x1000=FILE_DELETE_ON_CLOSE
                 uint16_t name_off = rd_le16(&req[108]);
                 uint16_t name_len = rd_le16(&req[110]);
                 std::string rel;
@@ -501,21 +591,29 @@ void Smb2Server::handle_connection(UniqueSocket client) {
                 } else {
                     auto st = portable_stat(full_path);
                     bool want_create = (disp == 2 || disp == 3 || disp == 5);
+                    bool want_dir = ((create_opts & 0x00000001u) != 0);
                     if (!st.exists && want_create) {
                         if (tit->second.cfg.read_only) {
                             resp = make_smb2_error(SMB2_CREATE, NT_STATUS_ACCESS_DENIED, msg_id, tree_id, session_id);
+                        } else if (want_dir) {
+                            portable_mkdir(full_path);
+                            st = portable_stat(full_path);
                         } else {
                             std::ofstream nf(full_path, std::ios::binary | std::ios::trunc);
                             nf.close();
                             st = portable_stat(full_path);
                         }
+                    } else if (st.exists && !st.is_dir && disp == 5 && !tit->second.cfg.read_only) {
+                        portable_truncate(full_path, 0);
+                        st = portable_stat(full_path);
                     }
                     if (resp.empty()) {
                         if (!st.exists) {
                             resp = make_smb2_error(SMB2_CREATE, NT_STATUS_OBJECT_NAME_NOT_FOUND, msg_id, tree_id, session_id);
                         } else {
                             uint64_t fid = next_file_id++;
-                            handles[fid] = {full_path, st.is_dir, tit->second.cfg.read_only, false};
+                            bool del_on_close = ((create_opts & 0x00001000u) != 0) && !tit->second.cfg.read_only;
+                            handles[fid] = {tit->second.cfg.path, full_path, st.is_dir, tit->second.cfg.read_only, false, del_on_close};
                             resp = make_smb2_header(SMB2_CREATE, NT_STATUS_SUCCESS, msg_id, tree_id, session_id, 89);
                             wr_le16(&resp[64], 89);
                             wr_le32(&resp[68], 1); // FILE_OPENED
@@ -530,7 +628,14 @@ void Smb2Server::handle_connection(UniqueSocket client) {
             }
         } else if (cmd == SMB2_CLOSE && frame_len >= 88) {
             uint64_t fid = rd_le64(&req[72]);
-            handles.erase(fid);
+            auto hit = handles.find(fid);
+            if (hit != handles.end()) {
+                if (hit->second.delete_on_close && !hit->second.read_only &&
+                    hit->second.full_path != hit->second.share_root) {
+                    portable_delete(hit->second.full_path, hit->second.is_dir);
+                }
+                handles.erase(hit);
+            }
             resp = make_smb2_header(SMB2_CLOSE, NT_STATUS_SUCCESS, msg_id, tree_id, session_id, 60);
             wr_le16(&resp[64], 60);
         } else if (cmd == SMB2_READ && frame_len >= 112) {
@@ -632,6 +737,53 @@ void Smb2Server::handle_connection(UniqueSocket client) {
                 wr_le64(&resp[80], st.size);
                 wr_le32(&resp[88], 1); // NumberOfLinks
                 resp[93] = st.is_dir ? 1 : 0;
+            }
+        } else if (cmd == SMB2_SET_INFO && frame_len >= 96) {
+            uint8_t info_type = req[66];
+            uint8_t file_info_class = req[67];
+            uint32_t buf_len = rd_le32(&req[68]);
+            uint16_t buf_off = rd_le16(&req[72]);
+            uint64_t fid = rd_le64(&req[80]);
+            auto hit = handles.find(fid);
+            if (hit == handles.end() || info_type != 1 /* SMB2_0_INFO_FILE */ ||
+                buf_off + buf_len > frame_len) {
+                resp = make_smb2_error(SMB2_SET_INFO, NT_STATUS_INVALID_PARAMETER, msg_id, tree_id, session_id);
+            } else if (hit->second.read_only) {
+                resp = make_smb2_error(SMB2_SET_INFO, NT_STATUS_ACCESS_DENIED, msg_id, tree_id, session_id);
+            } else if (file_info_class == 13 /* FileDispositionInformation */ && buf_len >= 1) {
+                hit->second.delete_on_close = (req[buf_off] != 0);
+                resp = make_smb2_header(SMB2_SET_INFO, NT_STATUS_SUCCESS, msg_id, tree_id, session_id, 2);
+                wr_le16(&resp[64], 2);
+            } else if (file_info_class == 20 /* FileEndOfFileInformation */ && buf_len >= 8 && !hit->second.is_dir) {
+                uint64_t eof = rd_le64(&req[buf_off]);
+                if (portable_truncate(hit->second.full_path, eof)) {
+                    resp = make_smb2_header(SMB2_SET_INFO, NT_STATUS_SUCCESS, msg_id, tree_id, session_id, 2);
+                    wr_le16(&resp[64], 2);
+                } else {
+                    resp = make_smb2_error(SMB2_SET_INFO, NT_STATUS_ACCESS_DENIED, msg_id, tree_id, session_id);
+                }
+            } else if (file_info_class == 10 /* FileRenameInformation */ && buf_len >= 20) {
+                bool replace = (req[buf_off] != 0);
+                uint32_t name_len = rd_le32(&req[buf_off + 16]);
+                if (20u + name_len <= buf_len) {
+                    std::string new_rel = utf16le_to_ascii(&req[buf_off + 20], name_len);
+                    std::string new_full;
+                    if (safe_join_share_path(hit->second.share_root, new_rel, new_full) &&
+                        portable_rename(hit->second.full_path, new_full, replace)) {
+                        hit->second.full_path = new_full;
+                        resp = make_smb2_header(SMB2_SET_INFO, NT_STATUS_SUCCESS, msg_id, tree_id, session_id, 2);
+                        wr_le16(&resp[64], 2);
+                    } else {
+                        resp = make_smb2_error(SMB2_SET_INFO, NT_STATUS_ACCESS_DENIED, msg_id, tree_id, session_id);
+                    }
+                } else {
+                    resp = make_smb2_error(SMB2_SET_INFO, NT_STATUS_INVALID_PARAMETER, msg_id, tree_id, session_id);
+                }
+            } else if (file_info_class == 4 /* FileBasicInformation */) {
+                resp = make_smb2_header(SMB2_SET_INFO, NT_STATUS_SUCCESS, msg_id, tree_id, session_id, 2);
+                wr_le16(&resp[64], 2);
+            } else {
+                resp = make_smb2_error(SMB2_SET_INFO, NT_STATUS_NOT_SUPPORTED, msg_id, tree_id, session_id);
             }
         } else {
             resp = make_smb2_error(cmd, NT_STATUS_NOT_SUPPORTED, msg_id, tree_id, session_id);

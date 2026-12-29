@@ -66,11 +66,19 @@ struct Config {
     bool auto_share_serial = true;
     bool auto_share_usb = true;
 
-    // Security & Reliability (v1.4.0)
+    // Security & Reliability (v1.4.0+)
     std::string pairing_pin;       // Optional LAN sharing PIN (empty = open LAN)
     bool wifi_auto_rescue = true;  // Auto-revive Win11 disappeared/errored Wi-Fi on sleep wake
     bool auto_wan_failover = false;// Auto-adjust route metrics if primary WAN stalls
     std::string last_wifi_ssid;    // Remembered SSID for post-rescue auto-reconnect
+
+    // Flyout UX, Hotspot & Custom DNS (v1.8.0)
+    std::string flyout_hotkey = "Ctrl+Alt+W";
+    std::string theme_mode = "auto"; // "auto" (follow Windows AppsUseLightTheme), "dark", "light"
+    bool compact_flyout = false;
+    std::string hotspot_ssid = "StarNet-Hotspot";
+    std::string hotspot_pass = "StarNetShare2026";
+    std::vector<std::pair<std::string, std::string>> custom_dns_records; // {fqdn, ipv4_or_ipv6}
 
     // Control IPC endpoint
     std::string ipc_endpoint; // Default: \\.\pipe\StarNetControl (Win) or /tmp/starnetd.sock (POSIX)
@@ -79,5 +87,11 @@ struct Config {
     static Config load_from_file(const std::string& path);
     bool save_to_file(const std::string& path) const;
 };
+
+// Pure-C++ semantic version comparator (<0 if a<b, 0 if equal, >0 if a>b) & SHA256SUMS verifier
+int compare_semver(const std::string& a, const std::string& b);
+bool verify_sha256_sums_entry(const std::string& sha256sums_text,
+                              const std::string& filename,
+                              const uint8_t* data, size_t len);
 
 } // namespace starnet

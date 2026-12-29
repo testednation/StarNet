@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace starnet { struct WifiNetwork; }
+namespace starnet { struct WifiNetwork; struct ArpEntry; }
 
 namespace starnet::wifi {
 
@@ -282,5 +282,82 @@ bool pack_encrypted_backup(const std::map<std::string, std::string>& named_blobs
 bool unpack_encrypted_backup(const uint8_t* data, size_t len,
                              const std::string& passphrase,
                              std::map<std::string, std::string>& out_blobs);
+
+// ============================================================================
+// 802.11i / 802.11r PMKID Fast-Reconnect Cache
+// ============================================================================
+
+struct PmkidCacheEntry {
+    std::string ssid;
+    std::array<uint8_t, 6> bssid{};
+    std::array<uint8_t, 32> pmk{};
+    std::array<uint8_t, 16> pmkid{};
+    Dot11Akm akm = Dot11Akm::Wpa2Psk;
+    uint64_t created_epoch = 0;
+};
+
+class PmkidCache {
+public:
+    void put(const std::string& ssid, const uint8_t bssid[6], const uint8_t pmk[32],
+             const uint8_t pmkid[16], Dot11Akm akm, uint64_t now_epoch = 0);
+    std::optional<PmkidCacheEntry> find(const std::string& ssid, const uint8_t bssid[6],
+                                        uint64_t now_epoch = 0) const;
+    void erase_ssid(const std::string& ssid);
+    void clear();
+    size_t size() const;
+
+    // Build RSN IE (Element ID 48) including PMKID List for fast-reconnect / 802.11r
+    static std::vector<uint8_t> build_rsn_ie_with_pmkid(Dot11Akm akm, Dot11Cipher pairwise,
+                                                        Dot11Cipher group, const uint8_t pmkid[16]);
+
+private:
+    mutable std::mutex mu_;
+    std::vector<PmkidCacheEntry> entries_;
+};
+
+// ============================================================================
+// Rogue AP / Evil-Twin & ARP Spoofing Security Guard
+// ============================================================================
+
+struct SecurityAlert {
+    uint64_t timestamp_epoch = 0;
+    std::string kind;      // "ROGUE_AP_DOWNGRADE", "EVIL_TWIN_BSSID", "ARP_SPOOF_GATEWAY"
+    std::string severity;  // "HIGH", "MEDIUM"
+    std::string target;    // SSID or Gateway IP
+    std::string detail;
+};
+
+class SecurityGuard {
+public:
+    // Inspect a Wi-Fi scan for Evil-Twin / security downgrades (e.g. WPA2/3 -> Open)
+    std::vector<SecurityAlert> inspect_wifi_scan(const std::vector<starnet::WifiNetwork>& networks,
+                                                 uint64_t now_epoch = 0);
+
+    // Inspect gateway ARP bindings for unexpected gateway MAC changes (ARP spoofing)
+    std::vector<SecurityAlert> inspect_arp_table(uint32_t gateway_ip,
+                                                 const std::vector<starnet::ArpEntry>& arp_entries,
+                                                 uint64_t now_epoch = 0);
+
+    std::vector<SecurityAlert> recent_alerts(size_t max_count = 32) const;
+    void clear_alerts();
+    void reset_baselines();
+
+private:
+    mutable std::mutex mu_;
+    struct SsidBaseline {
+        bool was_secured = false;
+        std::string auth;
+        std::vector<std::string> known_bssids;
+    };
+    std::map<std::string, SsidBaseline> ssid_baselines_;
+    std::map<uint32_t, std::string> gateway_mac_baselines_;
+    std::vector<SecurityAlert> alerts_;
+};
+
+// ============================================================================
+// Pure-C++ Linux nl80211 NL80211_ATTR_BSS Netlink Attribute Parser (cross-platform testable/fuzzable)
+// ============================================================================
+
+bool parse_nl80211_bss_nlattrs(const uint8_t* data, size_t len, starnet::WifiNetwork& out);
 
 } // namespace starnet::wifi

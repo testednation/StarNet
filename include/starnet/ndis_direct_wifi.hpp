@@ -74,9 +74,11 @@ public:
                                                          const uint8_t mac[6],
                                                          uint32_t timeout_ms = 5000);
 
-    // Access the standalone encrypted profile vault (independent of WlanSvc)
+    // Access the standalone encrypted profile vault & 802.11i/802.11r PMKID fast-reconnect cache
     WifiProfileVault& vault() { return vault_; }
     const WifiProfileVault& vault() const { return vault_; }
+    PmkidCache& pmkid_cache() { return pmkid_cache_; }
+    const PmkidCache& pmkid_cache() const { return pmkid_cache_; }
 
     // Autonomous Auto-Connect & Multi-AP Roaming Watchdog (Zero WlanSvc!)
     void set_auto_roam(bool enable, INetHal* hal_for_ip_config = nullptr);
@@ -93,6 +95,7 @@ public:
 
 private:
     WifiProfileVault vault_;
+    PmkidCache pmkid_cache_;
     PcapWriter pcap_;
     std::mutex mu_;
     std::atomic<bool> rekey_running_{false};

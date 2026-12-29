@@ -248,6 +248,95 @@ UniqueSocket create_tcp_listener(uint16_t bind_port, uint32_t bind_ip, int backl
     return sock;
 }
 
+bool parse_ipv6(const std::string& ip_str, uint8_t out_bytes[16]) {
+    if (!out_bytes || ip_str.empty()) return false;
+    std::string s = ip_str;
+    auto pct = s.find('%');
+    if (pct != std::string::npos) s = s.substr(0, pct);
+    if (s.empty()) return false;
+
+    uint16_t head[8]{}, tail[8]{};
+    int head_cnt = 0, tail_cnt = 0;
+    bool seen_dc = false;
+
+    size_t i = 0;
+    if (s.size() >= 2 && s[0] == ':' && s[1] == ':') {
+        seen_dc = true;
+        i = 2;
+    }
+    while (i < s.size()) {
+        if (s[i] == ':') return false;
+        size_t start = i;
+        uint32_t val = 0;
+        int digits = 0;
+        while (i < s.size() && s[i] != ':') {
+            char c = s[i];
+            uint32_t d = 0;
+            if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
+            else return false;
+            val = (val << 4) | d;
+            if (++digits > 4) return false;
+            ++i;
+        }
+        if (i == start) return false;
+        if (!seen_dc) {
+            if (head_cnt >= 8) return false;
+            head[head_cnt++] = static_cast<uint16_t>(val);
+        } else {
+            if (tail_cnt >= 8) return false;
+            tail[tail_cnt++] = static_cast<uint16_t>(val);
+        }
+        if (i < s.size()) {
+            if (s[i] != ':') return false;
+            ++i;
+            if (i < s.size() && s[i] == ':') {
+                if (seen_dc) return false;
+                seen_dc = true;
+                ++i;
+            } else if (i == s.size()) {
+                return false;
+            }
+        }
+    }
+
+    if (!seen_dc && head_cnt != 8) return false;
+    if (seen_dc && head_cnt + tail_cnt > 7) return false;
+
+    uint16_t groups[8]{};
+    for (int k = 0; k < head_cnt; ++k) groups[k] = head[k];
+    for (int k = 0; k < tail_cnt; ++k) groups[8 - tail_cnt + k] = tail[k];
+    for (int k = 0; k < 8; ++k) {
+        out_bytes[k * 2] = static_cast<uint8_t>((groups[k] >> 8) & 0xFF);
+        out_bytes[k * 2 + 1] = static_cast<uint8_t>(groups[k] & 0xFF);
+    }
+    return true;
+}
+
+UniqueSocket create_tcp_listener_dualstack(uint16_t bind_port, int backlog) {
+    SocketRuntime::init();
+#if defined(AF_INET6) && !defined(STARNET_WINXP)
+    UniqueSocket sock6(socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP));
+    if (sock6.valid()) {
+        set_socket_reuse(sock6.get());
+        int v6only = 0;
+#ifdef IPV6_V6ONLY
+        setsockopt(sock6.get(), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+#endif
+        sockaddr_in6 addr6{};
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_port = htons(bind_port);
+        addr6.sin6_addr = in6addr_any;
+        if (bind(sock6.get(), reinterpret_cast<sockaddr*>(&addr6), sizeof(addr6)) == 0 &&
+            listen(sock6.get(), backlog) == 0) {
+            return sock6;
+        }
+    }
+#endif
+    return create_tcp_listener(bind_port, 0, backlog);
+}
+
 UniqueSocket tcp_connect(const std::string& host_ip, uint16_t port, uint32_t timeout_ms) {
     SocketRuntime::init();
     UniqueSocket sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -307,16 +396,24 @@ UniqueSocket tcp_connect(const std::string& host_ip, uint16_t port, uint32_t tim
 }
 
 uint16_t get_bound_port(starnet_socket_t fd) {
-    sockaddr_in addr{};
+    sockaddr_storage ss{};
 #ifdef _WIN32
-    int len = sizeof(addr);
+    int len = sizeof(ss);
 #else
-    socklen_t len = sizeof(addr);
+    socklen_t len = sizeof(ss);
 #endif
-    if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) {
         return 0;
     }
-    return ntohs(addr.sin_port);
+    if (ss.ss_family == AF_INET) {
+        return ntohs(reinterpret_cast<const sockaddr_in*>(&ss)->sin_port);
+    }
+#ifdef AF_INET6
+    if (ss.ss_family == AF_INET6) {
+        return ntohs(reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_port);
+    }
+#endif
+    return 0;
 }
 
 std::vector<uint8_t> build_wol_magic_packet(const starnet_mac_t& mac) {

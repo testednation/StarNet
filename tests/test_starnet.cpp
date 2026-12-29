@@ -1854,6 +1854,262 @@ void test_v170_malformed_packet_fuzz_suite() {
     EXPECT_TRUE(!starnet::DnsForwarder::parse_sdns_stamp("not-a-stamp").valid);
 }
 
+void test_v180_all_features_and_fuzz() {
+    using namespace starnet::wifi;
+
+    // 1. 802.1X Enterprise XML (PEAP & TTLS), WPA3 PMKCache XML, and PMKID Fast-Reconnect Cache
+    starnet::WifiEnterpriseSpec peap{};
+    peap.ssid = "eduroam";
+    peap.username = "alice@uni.edu";
+    peap.password = "CampusPass!99";
+    peap.eap_method = "PEAP";
+    peap.ca_thumbprint = "AA11BB22";
+    peap.auth = "WPA2";
+    auto peap_xml = starnet::build_wlan_enterprise_profile_xml(peap);
+    auto peap_user = starnet::build_wlan_eap_user_credentials_xml(peap);
+    EXPECT_TRUE(peap_xml.find("<useOneX>true</useOneX>") != std::string::npos);
+    EXPECT_TRUE(peap_xml.find("<Type>25</Type>") != std::string::npos);
+    EXPECT_TRUE(peap_xml.find("AA11BB22") != std::string::npos);
+    EXPECT_TRUE(peap_user.find("alice@uni.edu") != std::string::npos);
+
+    starnet::WifiEnterpriseSpec ttls = peap;
+    ttls.eap_method = "TTLS";
+    ttls.auth = "WPA3";
+    auto ttls_xml = starnet::build_wlan_enterprise_profile_xml(ttls);
+    EXPECT_TRUE(ttls_xml.find("WPA3ENT192") != std::string::npos);
+    EXPECT_TRUE(ttls_xml.find("EapTtls") != std::string::npos);
+
+    auto wpa3_xml = starnet::build_wlan_profile_xml("Home6E", "SecretPass123", "WPA3-SAE", false);
+    EXPECT_TRUE(wpa3_xml.find("<PMKCacheMode>enabled</PMKCacheMode>") != std::string::npos);
+
+    PmkidCache pcache;
+    const uint8_t bssid[6] = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33};
+    std::array<uint8_t, 32> pmk{};
+    derive_wpa_pmk("FastRoamPass", "CorpWiFi", pmk);
+    const uint8_t sta[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    auto pmkid = compute_pmkid_wpa2(pmk, bssid, sta);
+    pcache.put("CorpWiFi", bssid, pmk.data(), pmkid.data(), Dot11Akm::Wpa2Psk, 1000);
+    EXPECT_EQ(pcache.size(), size_t(1));
+    auto hit = pcache.find("CorpWiFi", bssid, 1500);
+    EXPECT_TRUE(hit.has_value());
+    EXPECT_TRUE(!pcache.find("CorpWiFi", bssid, 1000 + 13 * 3600).has_value()); // Expired after 12h TTL
+    auto rsn_pmkid = PmkidCache::build_rsn_ie_with_pmkid(Dot11Akm::Wpa2Psk, Dot11Cipher::CCMP128,
+                                                         Dot11Cipher::CCMP128, pmkid.data());
+    EXPECT_TRUE(rsn_pmkid.size() >= 40);
+    EXPECT_EQ(rsn_pmkid[0], uint8_t(48));
+
+    // 2. Pure-C++ Linux nl80211 NL80211_ATTR_BSS Parser
+    auto push_nla = [](std::vector<uint8_t>& buf, uint16_t type, const uint8_t* payload, size_t plen) {
+        uint16_t nla_len = static_cast<uint16_t>(4 + plen);
+        size_t aligned = (static_cast<size_t>(nla_len) + 3u) & ~size_t(3u);
+        size_t base = buf.size();
+        buf.resize(base + aligned, 0);
+        buf[base + 0] = static_cast<uint8_t>(nla_len & 0xFF);
+        buf[base + 1] = static_cast<uint8_t>((nla_len >> 8) & 0xFF);
+        buf[base + 2] = static_cast<uint8_t>(type & 0xFF);
+        buf[base + 3] = static_cast<uint8_t>((type >> 8) & 0xFF);
+        if (plen > 0) std::memcpy(buf.data() + base + 4, payload, plen);
+    };
+    std::vector<uint8_t> nl_bss;
+    push_nla(nl_bss, 1 /* BSSID */, bssid, 6);
+    uint32_t freq_5g = 5180u;
+    push_nla(nl_bss, 2 /* FREQ */, reinterpret_cast<const uint8_t*>(&freq_5g), 4);
+    int32_t sig_mbm = -5400;
+    push_nla(nl_bss, 7 /* SIGNAL_MBM */, reinterpret_cast<const uint8_t*>(&sig_mbm), 4);
+    uint32_t assoc_st = 1u;
+    push_nla(nl_bss, 9 /* STATUS */, reinterpret_cast<const uint8_t*>(&assoc_st), 4);
+    std::vector<uint8_t> ies = {0, 8, 'L','i','n','u','x','6','G','H'};
+    auto rsn = build_rsn_ie(Dot11Cipher::CCMP128, Dot11Cipher::CCMP128, Dot11Akm::Wpa2Psk);
+    ies.insert(ies.end(), rsn.begin(), rsn.end());
+    push_nla(nl_bss, 6 /* IEs */, ies.data(), ies.size());
+
+    starnet::WifiNetwork parsed_nl{};
+    EXPECT_TRUE(parse_nl80211_bss_nlattrs(nl_bss.data(), nl_bss.size(), parsed_nl));
+    EXPECT_EQ(parsed_nl.ssid, std::string("Linux6GH"));
+    EXPECT_EQ(parsed_nl.bssid, std::string("AA:BB:CC:11:22:33"));
+    EXPECT_EQ(parsed_nl.channel, 36u);
+    EXPECT_EQ(parsed_nl.band, std::string("5GHz"));
+    EXPECT_EQ(parsed_nl.rssi_dbm, -54);
+    EXPECT_TRUE(parsed_nl.connected);
+    EXPECT_TRUE(parsed_nl.secured);
+
+    // 3. SecurityGuard: Rogue AP / Evil-Twin Downgrade & Default Gateway ARP Spoofing
+    SecurityGuard guard;
+    starnet::WifiNetwork legit{};
+    legit.ssid = "OfficeSecure"; legit.bssid = "10:20:30:40:50:60";
+    legit.secured = true; legit.auth = "WPA3-SAE"; legit.cipher = "AES"; legit.channel = 36;
+    EXPECT_EQ(guard.inspect_wifi_scan({legit}, 100).size(), size_t(0));
+    starnet::WifiNetwork evil = legit;
+    evil.bssid = "DE:AD:BE:EF:00:99"; evil.secured = false; evil.auth = "OPEN"; evil.cipher = "NONE";
+    auto wifi_alerts = guard.inspect_wifi_scan({evil}, 105);
+    EXPECT_EQ(wifi_alerts.size(), size_t(1));
+    EXPECT_EQ(wifi_alerts[0].kind, std::string("ROGUE_AP_DOWNGRADE"));
+
+    uint32_t gw_ip = starnet_ipv4_make(192, 168, 1, 1);
+    starnet::ArpEntry a1{}; a1.ipv4 = gw_ip; a1.mac = {{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}};
+    EXPECT_EQ(guard.inspect_arp_table(gw_ip, {a1}, 100).size(), size_t(0));
+    starnet::ArpEntry a2{}; a2.ipv4 = gw_ip; a2.mac = {{0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB}};
+    auto arp_alerts = guard.inspect_arp_table(gw_ip, {a2}, 110);
+    EXPECT_EQ(arp_alerts.size(), size_t(1));
+    EXPECT_EQ(arp_alerts[0].kind, std::string("ARP_SPOOF_GATEWAY"));
+    EXPECT_EQ(guard.recent_alerts().size(), size_t(2));
+
+    // 4. SMB3 AES-128-CMAC Signing / Verification + Tamper Detection
+    std::vector<uint8_t> smb_pkt(80, 0);
+    smb_pkt[0] = 0xFE; smb_pkt[1] = 'S'; smb_pkt[2] = 'M'; smb_pkt[3] = 'B';
+    smb_pkt[4] = 64;
+    const uint8_t smb_key[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    EXPECT_TRUE(starnet::Smb2Server::sign_smb3_packet(smb_pkt, smb_key));
+    EXPECT_TRUE(starnet::Smb2Server::verify_smb3_packet(smb_pkt.data(), smb_pkt.size(), smb_key));
+    smb_pkt[70] ^= 0x01;
+    EXPECT_TRUE(!starnet::Smb2Server::verify_smb3_packet(smb_pkt.data(), smb_pkt.size(), smb_key));
+
+    // 5. Phone-to-PC Drag-and-Drop Upload + Inline SVG QR in FileShareEngine (Dual-Stack IPv6)
+    fs::path drop_dir = fs::temp_directory_path() / "starnet_v180_drop_test";
+    std::error_code ec;
+    fs::remove_all(drop_dir, ec);
+    fs::create_directories(drop_dir);
+    starnet::FileShareEngine fse;
+    EXPECT_TRUE(fse.start(0, {{"Public", drop_dir.string(), false}}));
+    uint16_t fport = fse.bound_port();
+    int st = 0;
+    auto qr_svg = starnet::FileShareClient::http_get("127.0.0.1", fport, "/_starnet/qr.svg", st);
+    EXPECT_TRUE(qr_svg.has_value());
+    EXPECT_EQ(st, 200);
+    if (qr_svg) EXPECT_TRUE(qr_svg->find("<svg") != std::string::npos);
+
+    int up_st = 0;
+    EXPECT_TRUE(starnet::FileShareClient::http_put("127.0.0.1", fport, "/_starnet/upload?name=phone_note.txt",
+                                                   "Dropped from Phone!", up_st));
+    EXPECT_EQ(up_st, 201);
+    {
+        std::ifstream f((drop_dir / "phone_note.txt").string());
+        std::string got((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(got, std::string("Dropped from Phone!"));
+    }
+    fse.stop();
+    fs::remove_all(drop_dir, ec);
+
+    // 6. Encrypted Mesh TCP Port-Forwarding Tunnel + Peer Relay + Keepalive
+    // Start a tiny local TCP echo server to prove real bytes flow end-to-end over X25519+ChaCha20-Poly1305 Mesh!
+    auto echo_listener = starnet::create_tcp_listener(0, starnet_ipv4_make(127, 0, 0, 1));
+    EXPECT_TRUE(echo_listener.valid());
+    uint16_t echo_port = starnet::get_bound_port(echo_listener.get());
+    std::atomic<bool> echo_stop{false};
+    std::thread echo_thr([&]() {
+        starnet::set_socket_recv_timeout(echo_listener.get(), 200);
+        while (!echo_stop.load()) {
+            fd_set rfds; FD_ZERO(&rfds); FD_SET(echo_listener.get(), &rfds);
+            timeval tv{0, 100000};
+            if (select(static_cast<int>(echo_listener.get()) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+            sockaddr_in p{};
+#ifdef _WIN32
+            int pl = sizeof(p);
+#else
+            socklen_t pl = sizeof(p);
+#endif
+            auto cfd = accept(echo_listener.get(), reinterpret_cast<sockaddr*>(&p), &pl);
+            if (cfd == STARNET_INVALID_SOCKET) continue;
+            starnet::UniqueSocket cs(cfd);
+            starnet::set_socket_recv_timeout(cs.get(), 1500);
+            char buf[64]{};
+#ifdef _WIN32
+            int n = recv(cs.get(), buf, sizeof(buf), 0);
+#else
+            ssize_t n = recv(cs.get(), buf, sizeof(buf), 0);
+#endif
+            if (n > 0) starnet::send_all(cs.get(), buf, static_cast<size_t>(n));
+        }
+    });
+
+    starnet::MeshOverlay mesh_a, mesh_b;
+    EXPECT_TRUE(mesh_a.start(0));
+    EXPECT_TRUE(mesh_b.start(0));
+    EXPECT_TRUE(mesh_a.add_peer("nodeB", "127.0.0.1", mesh_b.bound_port(), mesh_b.public_key_hex()));
+    EXPECT_TRUE(mesh_b.add_peer("nodeA", "127.0.0.1", mesh_a.bound_port(), mesh_a.public_key_hex()));
+    EXPECT_TRUE(mesh_a.send_keepalive_all());
+    uint16_t tun_port = mesh_a.start_tcp_tunnel(0, "nodeB", "127.0.0.1", echo_port);
+    EXPECT_TRUE(tun_port != 0);
+    {
+        auto tc = starnet::tcp_connect("127.0.0.1", tun_port, 2000);
+        EXPECT_TRUE(tc.valid());
+        starnet::set_socket_recv_timeout(tc.get(), 2000);
+        const std::string ping_msg = "STARNET-MESH-TCP-OK";
+        EXPECT_TRUE(starnet::send_all(tc.get(), ping_msg.data(), ping_msg.size()));
+        std::string reply(ping_msg.size(), '\0');
+        EXPECT_TRUE(starnet::recv_exact(tc.get(), reply.data(), reply.size()));
+        EXPECT_EQ(reply, ping_msg);
+    }
+    echo_stop.store(true);
+    mesh_a.stop();
+    mesh_b.stop();
+    if (echo_thr.joinable()) echo_thr.join();
+
+    // 7. Custom DNS A + AAAA Records, Pure-C++ parse_ipv6, and AdBlock Allowlist Precedence
+    uint8_t ip6_out[16]{};
+    EXPECT_TRUE(starnet::parse_ipv6("fd00::50", ip6_out));
+    EXPECT_EQ(ip6_out[0], uint8_t(0xFD));
+    EXPECT_EQ(ip6_out[15], uint8_t(0x50));
+    EXPECT_TRUE(!starnet::parse_ipv6("not::an::ipv6::addr", ip6_out));
+
+    starnet::DnsForwarder dns;
+    starnet::DnsConfig dcfg;
+    dcfg.local_domain = "starnet";
+    dns.configure(dcfg);
+    EXPECT_TRUE(dns.set_custom_record("nas.lan", "192.168.50.10"));
+    EXPECT_TRUE(dns.set_custom_record("nas.lan", "fd00::50"));
+    auto q4 = starnet::DnsForwarder::build_a_query(0x1111, "nas.lan");
+    auto r4 = dns.handle_query(q4.data(), q4.size(), false);
+    EXPECT_TRUE(r4.has_value() && r4->size() >= 16);
+    auto q6 = starnet::DnsForwarder::build_aaaa_query(0x2222, "nas.lan");
+    auto r6 = dns.handle_query(q6.data(), q6.size(), false);
+    EXPECT_TRUE(r6.has_value() && r6->size() >= 28);
+
+    dns.set_adblock_enabled(true);
+    dns.add_blocked_domain("tracker.example.com");
+    EXPECT_TRUE(dns.is_domain_blocked("sub.tracker.example.com"));
+    dns.add_allowed_domain("sub.tracker.example.com");
+    EXPECT_TRUE(!dns.is_domain_blocked("sub.tracker.example.com"));
+    EXPECT_TRUE(dns.is_domain_blocked("other.tracker.example.com"));
+
+    // 8. Updater Semver Comparator, SHA256SUMS Verifier, Config v1.8.0 INI, & Hardware Self-Test
+    EXPECT_TRUE(starnet::compare_semver("1.7.0", "v1.8.0") < 0);
+    EXPECT_EQ(starnet::compare_semver("v1.8.0", "1.8.0"), 0);
+    EXPECT_TRUE(starnet::compare_semver("1.8.1", "1.8.0") > 0);
+
+    const std::string payload = "StarNet-Binary-Payload";
+    auto digest = sha256(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+    static const char* kH = "0123456789abcdef";
+    std::string hex;
+    for (uint8_t b : digest) { hex.push_back(kH[b >> 4]); hex.push_back(kH[b & 0xF]); }
+    std::string sums = hex + "  StarNet-Setup-1.8.0-Unified.exe\n";
+    EXPECT_TRUE(starnet::verify_sha256_sums_entry(
+        sums, "StarNet-Setup-1.8.0-Unified.exe",
+        reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+    EXPECT_TRUE(!starnet::verify_sha256_sums_entry(
+        sums, "StarNet-Setup-1.8.0-Unified.exe",
+        reinterpret_cast<const uint8_t*>("Tampered"), 8));
+
+    auto hal = starnet::create_platform_net_hal();
+    auto hw_rows = hal->test_wifi_hardware();
+    EXPECT_TRUE(!hw_rows.empty());
+
+    // 9. Fuzz nl80211 parser & SMB3 signature verifier (200 deterministic mutated inputs)
+    uint64_t fseed = 0x51A8E7180ULL;
+    for (int iter = 0; iter < 200; ++iter) {
+        fseed ^= fseed << 13; fseed ^= fseed >> 7; fseed ^= fseed << 17;
+        size_t len = static_cast<size_t>(fseed % 180);
+        std::vector<uint8_t> junk(len);
+        for (size_t i = 0; i < len; ++i) {
+            fseed ^= fseed << 13; fseed ^= fseed >> 7; fseed ^= fseed << 17;
+            junk[i] = static_cast<uint8_t>(fseed & 0xFF);
+        }
+        starnet::WifiNetwork dummy{};
+        (void)parse_nl80211_bss_nlattrs(junk.data(), junk.size(), dummy);
+        (void)starnet::Smb2Server::verify_smb3_packet(junk.data(), junk.size(), smb_key);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1883,6 +2139,7 @@ int main() {
     test_v15_autonomous_80211_crypto_handshake_vault_and_dhcp_client();
     test_v170_wpa3_sae_wifi7_channels_dnscrypt_stun_pcap_backup_and_webui();
     test_v170_malformed_packet_fuzz_suite();
+    test_v180_all_features_and_fuzz();
 
     starnet::SocketRuntime::shutdown();
 

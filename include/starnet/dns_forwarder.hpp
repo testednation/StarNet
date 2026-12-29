@@ -61,17 +61,22 @@ public:
     // Register/remove local LAN A-record (e.g., "desktop.starnet" or "desktop") and optional AAAA
     void set_local_record(const std::string& hostname, uint32_t ipv4_host);
     void set_local_ipv6_record(const std::string& hostname, const uint8_t ipv6_bytes[16]);
+    bool set_custom_record(const std::string& fqdn, const std::string& ip_str);
     void remove_local_record(const std::string& hostname);
     std::optional<uint32_t> resolve_local(const std::string& qname) const;
     std::optional<std::string> reverse_lookup(uint32_t ipv4_host) const;
     std::vector<std::pair<std::string, uint32_t>> list_local_records() const;
+    std::vector<std::pair<std::string, std::string>> list_local_ipv6_records() const;
     size_t flush_cache();
 
-    // Built-in DNS Ad/Tracker Blocker & live query log
+    // Built-in DNS Ad/Tracker Blocker (denylist + allowlist) & live query log
     void set_adblock_enabled(bool enabled);
     bool adblock_enabled() const { return adblock_enabled_.load(); }
     void add_blocked_domain(const std::string& domain);
     void remove_blocked_domain(const std::string& domain);
+    void add_allowed_domain(const std::string& domain);
+    void remove_allowed_domain(const std::string& domain);
+    std::vector<std::string> list_allowed_domains() const;
     size_t load_blocklist_file(const std::string& path);
     bool is_domain_blocked(const std::string& qname) const;
     size_t blocked_domain_count() const;
@@ -99,6 +104,7 @@ public:
 
     // Build standard RFC 1035 query packets (helpers for clients & tests)
     static std::vector<uint8_t> build_a_query(uint16_t txid, const std::string& qname);
+    static std::vector<uint8_t> build_aaaa_query(uint16_t txid, const std::string& qname);
     static std::vector<uint8_t> build_ptr_query(uint16_t txid, uint32_t ipv4_host);
 
 private:
@@ -121,6 +127,7 @@ private:
     std::unordered_map<std::string, std::vector<uint8_t>> local_ipv6_records_;
     std::unordered_map<std::string, CacheEntry> cache_;
     std::unordered_set<std::string> blocked_domains_;
+    std::unordered_set<std::string> allowed_domains_;
     std::vector<DnsQueryLogEntry> query_log_;
 
     std::atomic<bool> adblock_enabled_{false};

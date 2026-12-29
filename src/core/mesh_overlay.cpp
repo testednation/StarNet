@@ -769,6 +769,8 @@ bool MeshOverlay::start(uint16_t port, FrameCallback on_frame) {
 }
 
 void MeshOverlay::stop() {
+    enable_hole_punching(false);
+    stop_tunnels();
     if (!running_.exchange(false)) return;
     if (worker_.joinable()) worker_.join();
     sock_.reset();
@@ -806,6 +808,16 @@ bool MeshOverlay::remove_peer(const std::string& name) {
 std::vector<MeshPeer> MeshOverlay::list_peers() const {
     std::lock_guard<std::mutex> lk(mu_);
     return peers_;
+}
+
+void MeshOverlay::set_relay_peer(const std::string& relay_peer_name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    relay_peer_ = relay_peer_name;
+}
+
+std::string MeshOverlay::relay_peer() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return relay_peer_;
 }
 
 bool MeshOverlay::send_frame(const std::string& peer_name, const uint8_t* payload, size_t len) {
@@ -851,6 +863,315 @@ bool MeshOverlay::send_frame(const std::string& peer_name, const uint8_t* payloa
     return sent == static_cast<decltype(sent)>(wire.size());
 }
 
+bool MeshOverlay::send_via_relay(const std::string& target_peer_name, const uint8_t* payload, size_t len) {
+    if (!payload || len == 0) return false;
+    std::string relay;
+    Key32 target_pk{};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        relay = relay_peer_;
+        if (relay.empty() || relay == target_peer_name) return false;
+        auto it = std::find_if(peers_.begin(), peers_.end(),
+                               [&](const MeshPeer& p) { return p.name == target_peer_name; });
+        if (it == peers_.end()) return false;
+        target_pk = it->public_key;
+    }
+    std::vector<uint8_t> frame;
+    frame.reserve(4 + 32 + len);
+    frame.push_back('S'); frame.push_back('N'); frame.push_back('C'); frame.push_back(0x02); // RELAY
+    frame.insert(frame.end(), target_pk.begin(), target_pk.end());
+    frame.insert(frame.end(), payload, payload + len);
+    return send_frame(relay, frame.data(), frame.size());
+}
+
+bool MeshOverlay::send_keepalive_all() {
+    auto plist = list_peers();
+    if (plist.empty()) return false;
+    const uint8_t ka[4] = {'S', 'N', 'C', 0x01}; // KEEPALIVE
+    bool any = false;
+    for (const auto& p : plist) {
+        if (send_frame(p.name, ka, sizeof(ka))) any = true;
+    }
+    return any;
+}
+
+void MeshOverlay::enable_hole_punching(bool enable, uint32_t interval_ms) {
+    if (!enable) {
+        punch_running_.store(false);
+        if (punch_thread_.joinable()) punch_thread_.join();
+        return;
+    }
+    punch_interval_ms_ = std::max<uint32_t>(1000, interval_ms);
+    if (punch_running_.exchange(true)) return;
+    punch_thread_ = std::thread([this]() {
+        while (punch_running_.load() && running_.load()) {
+            send_keepalive_all();
+            for (uint32_t waited = 0; waited < punch_interval_ms_ && punch_running_.load() && running_.load(); waited += 200) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+    });
+}
+
+void MeshOverlay::pump_stream_to_mesh(uint32_t stream_id, std::shared_ptr<ActiveStream> st) {
+    uint8_t buf[1200];
+    while (running_.load() && !st->closed.load()) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(st->sock, &rfds);
+        timeval tv{0, 200000};
+        int ready = select(static_cast<int>(st->sock) + 1, &rfds, nullptr, nullptr, &tv);
+        if (ready < 0) break;
+        if (ready == 0) continue;
+#ifdef _WIN32
+        int n = recv(st->sock, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+#else
+        ssize_t n = recv(st->sock, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+#endif
+        if (n <= 0) break;
+        std::vector<uint8_t> pkt(8 + static_cast<size_t>(n));
+        pkt[0] = 'S'; pkt[1] = 'N'; pkt[2] = 'C'; pkt[3] = 0x11; // TCP_DATA
+        store_le32(pkt.data() + 4, stream_id);
+        std::memcpy(pkt.data() + 8, buf, static_cast<size_t>(n));
+        send_frame(st->peer_name, pkt.data(), pkt.size());
+    }
+    if (!st->closed.exchange(true)) {
+        uint8_t fin[8] = {'S', 'N', 'C', 0x12, 0, 0, 0, 0}; // TCP_CLOSE
+        store_le32(fin + 4, stream_id);
+        send_frame(st->peer_name, fin, sizeof(fin));
+        UniqueSocket closer(st->sock);
+        st->sock = STARNET_INVALID_SOCKET;
+    }
+    std::lock_guard<std::mutex> lk(streams_mu_);
+    streams_.erase(std::remove_if(streams_.begin(), streams_.end(),
+                                  [&](const auto& kv) { return kv.first == stream_id; }),
+                   streams_.end());
+}
+
+void MeshOverlay::tunnel_accept_loop(UniqueSocket listener, std::string peer_name,
+                                     std::string remote_host, uint16_t remote_port, bool socks5_mode) {
+    while (tunnels_running_.load() && running_.load()) {
+        starnet_socket_t lfd = listener.get();
+        if (lfd == STARNET_INVALID_SOCKET) break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(lfd, &rfds);
+        timeval tv{0, 200000};
+        if (select(static_cast<int>(lfd) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+
+        sockaddr_storage peer{};
+#ifdef _WIN32
+        int plen = sizeof(peer);
+#else
+        socklen_t plen = sizeof(peer);
+#endif
+        starnet_socket_t cfd = accept(lfd, reinterpret_cast<sockaddr*>(&peer), &plen);
+        if (cfd == STARNET_INVALID_SOCKET) continue;
+
+        std::string target_host = remote_host;
+        uint16_t target_port = remote_port;
+
+        if (socks5_mode) {
+            set_socket_recv_timeout(cfd, 5000);
+            uint8_t greeting[2]{};
+            if (!recv_exact(cfd, greeting, 2) || greeting[0] != 0x05) {
+                UniqueSocket drop(cfd);
+                continue;
+            }
+            std::vector<uint8_t> methods(greeting[1]);
+            if (greeting[1] > 0 && !recv_exact(cfd, methods.data(), methods.size())) {
+                UniqueSocket drop(cfd);
+                continue;
+            }
+            const uint8_t auth_ok[2] = {0x05, 0x00}; // No auth
+            if (!send_all(cfd, auth_ok, 2)) {
+                UniqueSocket drop(cfd);
+                continue;
+            }
+            uint8_t req_hdr[4]{};
+            if (!recv_exact(cfd, req_hdr, 4) || req_hdr[0] != 0x05 || req_hdr[1] != 0x01) {
+                UniqueSocket drop(cfd);
+                continue;
+            }
+            if (req_hdr[3] == 0x01) { // IPv4
+                uint8_t ip4[4]{};
+                if (!recv_exact(cfd, ip4, 4)) { UniqueSocket drop(cfd); continue; }
+                target_host = format_ipv4(starnet_ipv4_make(ip4[0], ip4[1], ip4[2], ip4[3]));
+            } else if (req_hdr[3] == 0x03) { // Domain name
+                uint8_t dlen = 0;
+                if (!recv_exact(cfd, &dlen, 1) || dlen == 0) { UniqueSocket drop(cfd); continue; }
+                std::string dom(dlen, '\0');
+                if (!recv_exact(cfd, dom.data(), dlen)) { UniqueSocket drop(cfd); continue; }
+                target_host = dom;
+            } else {
+                UniqueSocket drop(cfd);
+                continue;
+            }
+            uint8_t pbuf[2]{};
+            if (!recv_exact(cfd, pbuf, 2)) { UniqueSocket drop(cfd); continue; }
+            target_port = static_cast<uint16_t>((static_cast<uint16_t>(pbuf[0]) << 8) | pbuf[1]);
+            const uint8_t rep[10] = {0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+            if (!send_all(cfd, rep, sizeof(rep))) { UniqueSocket drop(cfd); continue; }
+        }
+
+        uint32_t sid = next_stream_id_.fetch_add(1);
+        auto st = std::make_shared<ActiveStream>();
+        st->peer_name = peer_name;
+        st->sock = cfd;
+        {
+            std::lock_guard<std::mutex> lk(streams_mu_);
+            streams_.push_back({sid, st});
+        }
+        // Send TCP_OPEN to remote mesh peer
+        std::string h_trunc = target_host.substr(0, 200);
+        std::vector<uint8_t> open_pkt(11 + h_trunc.size());
+        open_pkt[0] = 'S'; open_pkt[1] = 'N'; open_pkt[2] = 'C'; open_pkt[3] = 0x10; // TCP_OPEN
+        store_le32(open_pkt.data() + 4, sid);
+        open_pkt[8] = static_cast<uint8_t>((target_port >> 8) & 0xFF);
+        open_pkt[9] = static_cast<uint8_t>(target_port & 0xFF);
+        open_pkt[10] = static_cast<uint8_t>(h_trunc.size());
+        std::memcpy(open_pkt.data() + 11, h_trunc.data(), h_trunc.size());
+        send_frame(peer_name, open_pkt.data(), open_pkt.size());
+
+        std::thread(&MeshOverlay::pump_stream_to_mesh, this, sid, st).detach();
+    }
+}
+
+uint16_t MeshOverlay::start_tcp_tunnel(uint16_t local_port, const std::string& peer_name,
+                                       const std::string& remote_host, uint16_t remote_port) {
+    if (!running_.load() || peer_name.empty() || remote_host.empty() || remote_port == 0) return 0;
+    auto listener = create_tcp_listener(local_port, starnet_ipv4_make(127, 0, 0, 1));
+    if (!listener.valid()) return 0;
+    uint16_t bp = get_bound_port(listener.get());
+    tunnels_running_.store(true);
+    std::lock_guard<std::mutex> lk(streams_mu_);
+    tunnel_threads_.emplace_back(&MeshOverlay::tunnel_accept_loop, this,
+                                 std::move(listener), peer_name, remote_host, remote_port, false);
+    return bp;
+}
+
+uint16_t MeshOverlay::start_socks5_exit(uint16_t local_port, const std::string& exit_peer_name) {
+    if (!running_.load() || exit_peer_name.empty()) return 0;
+    auto listener = create_tcp_listener(local_port, starnet_ipv4_make(127, 0, 0, 1));
+    if (!listener.valid()) return 0;
+    uint16_t bp = get_bound_port(listener.get());
+    tunnels_running_.store(true);
+    std::lock_guard<std::mutex> lk(streams_mu_);
+    tunnel_threads_.emplace_back(&MeshOverlay::tunnel_accept_loop, this,
+                                 std::move(listener), exit_peer_name, std::string{}, uint16_t(0), true);
+    return bp;
+}
+
+void MeshOverlay::stop_tunnels() {
+    tunnels_running_.store(false);
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lk(streams_mu_);
+        to_join.swap(tunnel_threads_);
+        for (auto& [sid, st] : streams_) {
+            if (!st->closed.exchange(true) && st->sock != STARNET_INVALID_SOCKET) {
+                UniqueSocket closer(st->sock);
+                st->sock = STARNET_INVALID_SOCKET;
+            }
+        }
+        streams_.clear();
+    }
+    for (auto& t : to_join) {
+        if (t.joinable()) t.join();
+    }
+}
+
+size_t MeshOverlay::active_tunnel_count() const {
+    std::lock_guard<std::mutex> lk(streams_mu_);
+    return tunnel_threads_.size();
+}
+
+void MeshOverlay::handle_control_frame(const std::string& peer_name, const uint8_t* data, size_t len) {
+    if (!data || len < 4) return;
+    uint8_t cmd = data[3];
+    if (cmd == 0x01) {
+        // KEEPALIVE (endpoint already refreshed in recv_loop)
+        return;
+    }
+    if (cmd == 0x02 && len > 36) {
+        // RELAY: forward payload to peer matching target public key
+        Key32 target_pk{};
+        std::memcpy(target_pk.data(), data + 4, 32);
+        std::string target_name;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& p : peers_) {
+                if (p.public_key == target_pk) {
+                    target_name = p.name;
+                    break;
+                }
+            }
+        }
+        if (!target_name.empty()) {
+            send_frame(target_name, data + 36, len - 36);
+        }
+        return;
+    }
+    if (cmd == 0x10 && len >= 11) {
+        // TCP_OPEN: open outbound TCP connection and start pumping replies back over Mesh
+        uint32_t sid = load_le32(data + 4);
+        uint16_t rport = static_cast<uint16_t>((static_cast<uint16_t>(data[8]) << 8) | data[9]);
+        uint8_t hlen = data[10];
+        if (static_cast<size_t>(11) + hlen > len || hlen == 0 || rport == 0) return;
+        std::string rhost(reinterpret_cast<const char*>(data + 11), hlen);
+        auto out_sock = tcp_connect(rhost, rport, 3000);
+        if (!out_sock.valid()) {
+            uint8_t fin[8] = {'S', 'N', 'C', 0x12, 0, 0, 0, 0};
+            store_le32(fin + 4, sid);
+            send_frame(peer_name, fin, sizeof(fin));
+            return;
+        }
+        auto st = std::make_shared<ActiveStream>();
+        st->peer_name = peer_name;
+        st->sock = out_sock.release();
+        {
+            std::lock_guard<std::mutex> lk(streams_mu_);
+            streams_.push_back({sid, st});
+        }
+        std::thread(&MeshOverlay::pump_stream_to_mesh, this, sid, st).detach();
+        return;
+    }
+    if (cmd == 0x11 && len > 8) {
+        // TCP_DATA
+        uint32_t sid = load_le32(data + 4);
+        std::shared_ptr<ActiveStream> st;
+        {
+            std::lock_guard<std::mutex> lk(streams_mu_);
+            for (const auto& kv : streams_) {
+                if (kv.first == sid) { st = kv.second; break; }
+            }
+        }
+        if (st && !st->closed.load() && st->sock != STARNET_INVALID_SOCKET) {
+            send_all(st->sock, data + 8, len - 8);
+        }
+        return;
+    }
+    if (cmd == 0x12 && len >= 8) {
+        // TCP_CLOSE
+        uint32_t sid = load_le32(data + 4);
+        std::shared_ptr<ActiveStream> st;
+        {
+            std::lock_guard<std::mutex> lk(streams_mu_);
+            for (auto it = streams_.begin(); it != streams_.end(); ++it) {
+                if (it->first == sid) {
+                    st = it->second;
+                    streams_.erase(it);
+                    break;
+                }
+            }
+        }
+        if (st && !st->closed.exchange(true) && st->sock != STARNET_INVALID_SOCKET) {
+            UniqueSocket closer(st->sock);
+            st->sock = STARNET_INVALID_SOCKET;
+        }
+    }
+}
+
 void MeshOverlay::recv_loop() {
     std::vector<uint8_t> buf(4096);
     while (running_.load()) {
@@ -886,6 +1207,13 @@ void MeshOverlay::recv_loop() {
                 if (pt.has_value()) {
                     p.rx_packets++;
                     p.last_seen = std::chrono::steady_clock::now();
+                    // Refresh live NAT-mapped endpoint dynamically (hole-punching roaming!)
+                    std::string src_ip = format_ipv4(ntohl(from.sin_addr.s_addr));
+                    uint16_t src_port = ntohs(from.sin_port);
+                    if (!src_ip.empty() && src_port != 0) {
+                        p.endpoint_ip = src_ip;
+                        p.endpoint_port = src_port;
+                    }
                     matched_name = p.name;
                     plaintext = std::move(*pt);
                     cb = on_frame_;
@@ -893,8 +1221,12 @@ void MeshOverlay::recv_loop() {
                 }
             }
         }
-        if (cb && !matched_name.empty()) {
-            cb(matched_name, plaintext);
+        if (!matched_name.empty()) {
+            if (plaintext.size() >= 4 && plaintext[0] == 'S' && plaintext[1] == 'N' && plaintext[2] == 'C') {
+                handle_control_frame(matched_name, plaintext.data(), plaintext.size());
+            } else if (cb) {
+                cb(matched_name, plaintext);
+            }
         }
     }
 }

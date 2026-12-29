@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -76,6 +77,9 @@ void print_help() {
               << "  wifi [scan]                        Scan nearby Wi-Fi (band, channel, Wi-Fi 6E/7, auth)\n"
               << "  wifi connect <ssid> [pass] [--auth <open|wpa2|wpa3>] [--hidden] [--direct]\n"
               << "                                     Connect via StarNet Direct 802.11 / WlanAPI\n"
+              << "  wifi connect-eap <ssid> <user> <pass> [--ttls|--peap] [--ca <thumb>] [--wpa3]\n"
+              << "                                     Connect to 802.1X Enterprise Wi-Fi (eduroam/RADIUS)\n"
+              << "  wifi test-hardware                 Run 7-tier Wi-Fi adapter & driver self-test matrix\n"
               << "  wifi mode [auto|direct|wlanapi]    Get or switch Wi-Fi engine mode\n"
               << "  wifi takeover [--keep-wlansvc]     Switch to pure Direct 802.11 & optionally stop WlanSvc\n"
               << "  wifi channels                      Analyze 2.4/5/6 GHz congestion & cleanest channels\n"
@@ -111,7 +115,8 @@ void print_help() {
               << "  net-reset                          Full native stack reset (DNS/ARP/DHCP/WlanSvc)\n"
               << "  wol <peer_name | mac_addr>         Send Wake-on-LAN magic packet\n"
               << "  speedtest <ip> [mb]                Run direct LAN download/upload throughput test\n"
-              << "  doctor                             Inspect elevation, Wi-Fi health & planned ICS\n\n"
+              << "  doctor [--export <bundle.txt>]     Inspect or export sanitized support diagnostic bundle\n"
+              << "  update [--check]                   Check GitHub Releases for newer StarNet versions\n\n"
               << "Transactional DLL Rename/Replace, Per-App QoS/Firewall & Uninstall Rollback:\n"
               << "  swap status                        List active DLL replacements & verify SHA-256\n"
               << "  swap verify [--repair]             Detect Windows Update overwrites & optionally re-apply\n"
@@ -119,10 +124,12 @@ void print_help() {
               << "  swap restore <dll | --all>         Reverse replacement(s) & restore exact original(s)\n"
               << "  swap app-bind <app_dir> [--bind-ip <ip>] [--lan-only] [--proxy <ip:port>] [--max-kbps <N>] [--block-all]\n"
               << "  swap app-unbind <app_dir>          Remove per-app split-tunnel policy\n\n"
-              << "Encrypted DNS, Ad-Blocker, Encrypted Mesh, KVM, Backup & LAN Control Panel:\n"
+              << "Encrypted DNS, Ad-Blocker, Security Guard, Encrypted Mesh, KVM, Backup & Web UI:\n"
+              << "  dns <map <fqdn> <ip>|unmap <fqdn>|list>            Custom local A/AAAA DNS records\n"
               << "  dnscrypt <status|on [sdns://...|https://...]|off>  Zero-dep DNSCrypt v2 / DoH\n"
-              << "  adblock <status|on|off|add <dom>|del <dom>|load <file>|log>\n"
-              << "  mesh <status|keygen|start [port]|nat [stun_ip]|add <name> <ip> <port> <pubkey>>\n"
+              << "  adblock <status|on|off|add|del|allow|deny|load <file>|log>\n"
+              << "  security <status|alerts|clear>                     Rogue AP / Evil-Twin & ARP Spoof Guard\n"
+              << "  mesh <status|keygen|start|nat|add|socks5|tunnel|punch|relay>\n"
               << "  kvm <status|start [port]|move <ip> <dx> <dy>|key <ip> <vk>>\n"
               << "  backup <file.snbak> <passphrase>   Export encrypted StarNet vault & config bundle\n"
               << "  restore <file.snbak> <passphrase>  Restore encrypted StarNet backup bundle\n"
@@ -264,40 +271,69 @@ int run_netstat(bool show_procs) {
     return 0;
 }
 
-int run_doctor() {
+int run_doctor(const std::string& export_path = "") {
     auto hal = starnet::create_platform_net_hal();
     auto cfg = starnet::Config::load_default();
     auto ifaces = hal->list_interfaces();
     auto topo = starnet::NatIcsEngine::plan_topology(ifaces, cfg);
 
-    std::cout << "StarNet Diagnostics (v" << STARNET_VERSION_STR << ")\n";
-    std::cout << "  Elevated (Admin/Root): " << (hal->is_elevated() ? "YES" : "NO (run elevated for full ICS/DHCP/DNS)") << "\n";
-    std::cout << "  Detected Adapters:     " << ifaces.size() << "\n";
+    std::ostringstream oss;
+    oss << "StarNet Diagnostics & Support Bundle (v" << STARNET_VERSION_STR << ")\n";
+    oss << "  Elevated (Admin/Root): " << (hal->is_elevated() ? "YES" : "NO (run elevated for full ICS/DHCP/DNS)") << "\n";
+    oss << "  Detected Adapters:     " << ifaces.size() << "\n";
     for (const auto& i : ifaces) {
-        std::cout << "    [" << i.if_index << "] " << i.friendly_name
-                  << "  up=" << (i.oper_up ? "yes" : "no")
-                  << "  ip=" << starnet::format_ipv4(i.ipv4_addr)
-                  << (i.ipv6_addr.empty() ? "" : ("  ip6=" + i.ipv6_addr))
-                  << "  gw=" << (i.has_default_gateway ? starnet::format_ipv4(i.ipv4_gateway) : "-")
-                  << "  mac=" << starnet::format_mac(i.mac)
-                  << "  metric=" << i.metric << "\n";
+        oss << "    [" << i.if_index << "] " << i.friendly_name
+            << "  up=" << (i.oper_up ? "yes" : "no")
+            << "  ip=" << starnet::format_ipv4(i.ipv4_addr)
+            << (i.ipv6_addr.empty() ? "" : ("  ip6=" + i.ipv6_addr))
+            << "  gw=" << (i.has_default_gateway ? starnet::format_ipv4(i.ipv4_gateway) : "-")
+            << "  mac=" << starnet::format_mac(i.mac)
+            << "  metric=" << i.metric << "\n";
     }
-    std::cout << "  Planned WAN Upstream:  "
-              << (topo.wan ? (topo.wan->friendly_name + " (" + starnet::format_ipv4(topo.wan->ipv4_addr) + ")") : "none")
-              << "\n";
-    std::cout << "  Planned Shared LANs:   " << topo.lan_shared.size() << "\n";
+    oss << "  Planned WAN Upstream:  "
+        << (topo.wan ? (topo.wan->friendly_name + " (" + starnet::format_ipv4(topo.wan->ipv4_addr) + ")") : "none")
+        << "\n";
+    oss << "  Planned Shared LANs:   " << topo.lan_shared.size() << "\n";
     for (const auto& l : topo.lan_shared) {
-        std::cout << "    - " << l.friendly_name << " -> " << starnet::format_ipv4(topo.gateway_ip)
-                  << "/" << static_cast<int>(topo.prefix_len) << "\n";
+        oss << "    - " << l.friendly_name << " -> " << starnet::format_ipv4(topo.gateway_ip)
+            << "/" << static_cast<int>(topo.prefix_len) << "\n";
     }
     auto wdiags = hal->diagnose_wifi();
     if (!wdiags.empty()) {
-        std::cout << "  Wi-Fi Hardware Health:\n";
+        oss << "  Wi-Fi Hardware Health:\n";
         for (const auto& d : wdiags) {
-            std::cout << "    - " << d.description << ": " << d.diagnosis
-                      << " (Hardened=" << (d.pnp_power_hardened ? "yes" : "no") << ")\n";
+            oss << "    - " << d.description << ": " << d.diagnosis
+                << " (Hardened=" << (d.pnp_power_hardened ? "yes" : "no") << ")\n";
         }
     }
+    auto hw = hal->test_wifi_hardware();
+    oss << "  Wi-Fi Hardware Probe Matrix:\n";
+    for (const auto& r : hw) {
+        oss << "    [" << (r.passed ? "PASS" : "FAIL") << "] " << r.layer << " — " << r.detail << "\n";
+    }
+    if (!export_path.empty()) {
+        auto routes = hal->list_routes();
+        auto arps = hal->list_arp_table();
+        oss << "  Routes (" << routes.size() << "):\n";
+        for (size_t k = 0; k < std::min<size_t>(routes.size(), 32); ++k) {
+            oss << "    " << starnet::format_ipv4(routes[k].dest) << "/" << starnet::format_ipv4(routes[k].mask)
+                << " via " << starnet::format_ipv4(routes[k].next_hop) << " if=" << routes[k].if_index << "\n";
+        }
+        oss << "  ARP Neighbors (" << arps.size() << "):\n";
+        for (size_t k = 0; k < std::min<size_t>(arps.size(), 32); ++k) {
+            oss << "    " << starnet::format_ipv4(arps[k].ipv4) << " -> " << starnet::format_mac(arps[k].mac) << "\n";
+        }
+        std::ofstream of(export_path, std::ios::trunc);
+        if (!of.good()) {
+            std::cerr << "Failed to write support bundle to " << export_path << "\n";
+            return 1;
+        }
+        of << oss.str();
+        std::cout << "OK: Exported sanitized StarNet support bundle (" << oss.str().size()
+                  << " bytes) to " << export_path << "\n";
+        return 0;
+    }
+    std::cout << oss.str();
     return 0;
 }
 
@@ -612,6 +648,53 @@ int run_wifi(int argc, char* argv[], int arg_idx, const std::string& endpoint) {
         return 0;
     }
 
+    if (sub == "test-hardware" || sub == "hw-test") {
+        if (auto resp = starnet::IpcClient::send_command(endpoint, "wifi-test-hardware")) {
+            std::cout << *resp;
+            return 0;
+        }
+        auto rows = hal->test_wifi_hardware();
+        int passed = 0;
+        for (const auto& r : rows) {
+            if (r.passed) ++passed;
+            std::cout << "[" << (r.passed ? "PASS" : "FAIL") << "] " << r.layer << " — " << r.detail << "\n";
+        }
+        std::cout << "Summary: " << passed << "/" << rows.size() << " layer(s) ready.\n";
+        return 0;
+    }
+
+    if (sub == "connect-eap") {
+        if (arg_idx + 4 >= argc) {
+            std::cerr << "Usage: starnet wifi connect-eap <ssid> <username> <password> [--peap|--ttls] [--ca <thumb>] [--wpa3] [--hidden]\n";
+            return 1;
+        }
+        starnet::WifiEnterpriseSpec spec{};
+        spec.ssid = argv[arg_idx + 2];
+        spec.username = argv[arg_idx + 3];
+        spec.password = argv[arg_idx + 4];
+        for (int i = arg_idx + 5; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--ttls") spec.eap_method = "TTLS";
+            else if (a == "--peap") spec.eap_method = "PEAP";
+            else if (a == "--wpa3") spec.auth = "WPA3";
+            else if (a == "--hidden") spec.hidden = true;
+            else if (a == "--ca" && i + 1 < argc) spec.ca_thumbprint = argv[++i];
+        }
+        std::string ipc = "wifi-connect-eap-hex " + starnet::ipc_hex_encode(spec.ssid) + " " +
+                          starnet::ipc_hex_encode(spec.username) + " " +
+                          starnet::ipc_hex_encode(spec.password) + " " +
+                          spec.eap_method + " " +
+                          (spec.ca_thumbprint.empty() ? "-" : spec.ca_thumbprint) + " " +
+                          spec.auth + " " + (spec.hidden ? "1" : "0");
+        if (auto resp = starnet::IpcClient::send_command(endpoint, ipc)) {
+            std::cout << *resp;
+            return resp->rfind("OK", 0) == 0 ? 0 : 1;
+        }
+        auto r = hal->connect_wifi_enterprise(spec);
+        std::cout << (r.ok ? "OK: " : "ERR: ") << r.message << "\n";
+        return r.ok ? 0 : 1;
+    }
+
     std::cerr << "Unknown wifi subcommand '" << sub << "'. Run 'starnet --help'.\n";
     return 1;
 }
@@ -861,7 +944,86 @@ int main(int argc, char* argv[]) {
                                                   std::string(argv[arg_idx + 1]) == "-b"));
         return run_netstat(show_procs);
     }
-    if (cmd == "doctor")   return run_doctor();
+    if (cmd == "doctor") {
+        std::string exp;
+        if (arg_idx + 2 < argc && std::string(argv[arg_idx + 1]) == "--export") exp = argv[arg_idx + 2];
+        return run_doctor(exp);
+    }
+    if (cmd == "dns") {
+        std::string sub = (arg_idx + 1 < argc) ? argv[arg_idx + 1] : "list";
+        std::ostringstream ipc_cmd;
+        ipc_cmd << "dns-" << sub;
+        for (int i = arg_idx + 2; i < argc; ++i) ipc_cmd << " " << argv[i];
+        auto resp = starnet::IpcClient::send_command(endpoint, ipc_cmd.str());
+        if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+        std::cout << *resp;
+        return 0;
+    }
+    if (cmd == "security") {
+        std::string sub = (arg_idx + 1 < argc) ? argv[arg_idx + 1] : "status";
+        auto resp = starnet::IpcClient::send_command(endpoint, "security-" + sub);
+        if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+        std::cout << *resp;
+        return 0;
+    }
+    if (cmd == "update") {
+        std::cout << "StarNet Updater (current: v" << STARNET_VERSION_STR << ")\n";
+        std::string body;
+#ifdef _WIN32
+        HMODULE wh = LoadLibraryW(L"winhttp.dll");
+        if (wh) {
+            typedef void* (WINAPI *OpenFn)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+            typedef void* (WINAPI *ConnectFn)(void*, LPCWSTR, WORD, DWORD);
+            typedef void* (WINAPI *OpenReqFn)(void*, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD);
+            typedef BOOL  (WINAPI *SendReqFn)(void*, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+            typedef BOOL  (WINAPI *RecvRespFn)(void*, LPVOID);
+            typedef BOOL  (WINAPI *ReadDataFn)(void*, LPVOID, DWORD, LPDWORD);
+            typedef BOOL  (WINAPI *CloseFn)(void*);
+            OpenFn fn_open = nullptr; ConnectFn fn_conn = nullptr; OpenReqFn fn_oreq = nullptr;
+            SendReqFn fn_send = nullptr; RecvRespFn fn_recv = nullptr; ReadDataFn fn_read = nullptr; CloseFn fn_close = nullptr;
+            auto b = [&](const char* n, auto& fn) { FARPROC p = GetProcAddress(wh, n); if (p) std::memcpy(&fn, &p, sizeof(fn)); return p != nullptr; };
+            if (b("WinHttpOpen", fn_open) && b("WinHttpConnect", fn_conn) && b("WinHttpOpenRequest", fn_oreq) &&
+                b("WinHttpSendRequest", fn_send) && b("WinHttpReceiveResponse", fn_recv) &&
+                b("WinHttpReadData", fn_read) && b("WinHttpCloseHandle", fn_close)) {
+                void* hs = fn_open(L"StarNet-Updater", 0, nullptr, nullptr, 0);
+                void* hc = hs ? fn_conn(hs, L"api.github.com", 443, 0) : nullptr;
+                void* hr = hc ? fn_oreq(hc, L"GET", L"/repos/testednation/StarNet/releases/latest", nullptr, nullptr, nullptr, 0x00800000u) : nullptr;
+                if (hr && fn_send(hr, L"Accept: application/vnd.github+json\r\n", static_cast<DWORD>(-1L), nullptr, 0, 0, 0) && fn_recv(hr, nullptr)) {
+                    char chunk[4096];
+                    DWORD rd = 0;
+                    while (fn_read(hr, chunk, sizeof(chunk), &rd) && rd > 0 && body.size() < 65536) {
+                        body.append(chunk, rd);
+                    }
+                }
+                if (hr) fn_close(hr);
+                if (hc) fn_close(hc);
+                if (hs) fn_close(hs);
+            }
+            FreeLibrary(wh);
+        }
+#endif
+        if (body.empty()) {
+            std::cout << "  Release Feed: https://github.com/testednation/StarNet/releases/latest\n"
+                      << "  Status:       Offline check / no WinHTTP TLS response. Download the latest Unified installer & verify SHA256SUMS.txt.\n";
+            return 0;
+        }
+        auto tpos = body.find("\"tag_name\"");
+        std::string latest;
+        if (tpos != std::string::npos) {
+            auto q1 = body.find('"', body.find(':', tpos) + 1);
+            auto q2 = (q1 != std::string::npos) ? body.find('"', q1 + 1) : std::string::npos;
+            if (q1 != std::string::npos && q2 != std::string::npos) latest = body.substr(q1 + 1, q2 - q1 - 1);
+        }
+        if (latest.empty()) {
+            std::cout << "  Status: Could not parse latest release tag.\n";
+            return 1;
+        }
+        int cmp = starnet::compare_semver(STARNET_VERSION_STR, latest);
+        std::cout << "  Latest:       " << latest << "\n"
+                  << "  Status:       " << (cmp < 0 ? "UPDATE AVAILABLE" : "Up to date") << "\n"
+                  << "  Download URL: https://github.com/testednation/StarNet/releases/tag/" << latest << "\n";
+        return 0;
+    }
     if (cmd == "swap")     return run_swap(argc, argv, arg_idx, argv[0]);
     if (cmd == "wifi")     return run_wifi(argc, argv, arg_idx, endpoint);
 

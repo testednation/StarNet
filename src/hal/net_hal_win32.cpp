@@ -2197,6 +2197,171 @@ public:
         return res;
     }
 
+    WifiConnectResult connect_wifi_enterprise(const WifiEnterpriseSpec& spec) override {
+        WifiConnectResult res;
+        if (spec.ssid.empty() || spec.ssid.size() > 32 || spec.username.empty()) {
+            res.message = "Invalid 802.1X Enterprise spec (SSID and username required)";
+            return res;
+        }
+        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+        if (!wlan) {
+            res.message = "wlanapi.dll not available for 802.1X Enterprise authentication";
+            return res;
+        }
+        typedef DWORD (WINAPI *WlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+        typedef DWORD (WINAPI *WlanCloseHandleFn)(HANDLE, PVOID);
+        typedef DWORD (WINAPI *WlanEnumInterfacesFn)(HANDLE, PVOID, StarWlanInterfaceInfoList**);
+        typedef DWORD (WINAPI *WlanSetProfileFn)(HANDLE, const GUID*, DWORD, LPCWSTR, LPCWSTR, BOOL, PVOID, PDWORD);
+        typedef DWORD (WINAPI *WlanSetProfileEapXmlUserDataFn)(HANDLE, const GUID*, LPCWSTR, DWORD, LPCWSTR, PVOID);
+        typedef DWORD (WINAPI *WlanConnectFn)(HANDLE, const GUID*, const StarWlanConnectionParams*, PVOID);
+        typedef VOID  (WINAPI *WlanFreeMemoryFn)(PVOID);
+
+        WlanOpenHandleFn fn_open = nullptr;
+        WlanCloseHandleFn fn_close = nullptr;
+        WlanEnumInterfacesFn fn_enum = nullptr;
+        WlanSetProfileFn fn_set_prof = nullptr;
+        WlanSetProfileEapXmlUserDataFn fn_set_eap = nullptr;
+        WlanConnectFn fn_connect = nullptr;
+        WlanFreeMemoryFn fn_free = nullptr;
+        auto bind_fn = [&](const char* name, auto& fn) {
+            FARPROC p = GetProcAddress(wlan, name);
+            if (p) std::memcpy(&fn, &p, sizeof(fn));
+            return p != nullptr;
+        };
+
+        if (!bind_fn("WlanOpenHandle", fn_open) || !bind_fn("WlanCloseHandle", fn_close) ||
+            !bind_fn("WlanEnumInterfaces", fn_enum) || !bind_fn("WlanSetProfile", fn_set_prof) ||
+            !bind_fn("WlanConnect", fn_connect) || !bind_fn("WlanFreeMemory", fn_free)) {
+            FreeLibrary(wlan);
+            res.message = "Required WLAN API exports unavailable";
+            return res;
+        }
+        bind_fn("WlanSetProfileEapXmlUserData", fn_set_eap);
+
+        DWORD neg = 0;
+        HANDLE hc = nullptr;
+        DWORD rc = fn_open(2, nullptr, &neg, &hc);
+        if (rc != ERROR_SUCCESS) rc = fn_open(1, nullptr, &neg, &hc);
+        if (rc != ERROR_SUCCESS) {
+            FreeLibrary(wlan);
+            res.error_code = rc;
+            res.message = "WlanOpenHandle failed (err=" + std::to_string(rc) + ")";
+            return res;
+        }
+        StarWlanInterfaceInfoList* if_list = nullptr;
+        rc = fn_enum(hc, nullptr, &if_list);
+        if (rc != ERROR_SUCCESS || !if_list || if_list->dwNumberOfItems == 0) {
+            if (if_list) fn_free(if_list);
+            fn_close(hc, nullptr);
+            FreeLibrary(wlan);
+            res.error_code = rc;
+            res.message = "No Wi-Fi adapter found in WlanSvc for 802.1X Enterprise";
+            return res;
+        }
+
+        const GUID& guid = if_list->InterfaceInfo[0].InterfaceGuid;
+        std::wstring wprofile = utf8_to_wide(spec.ssid);
+        std::string xml = build_wlan_enterprise_profile_xml(spec);
+        std::wstring wxml = utf8_to_wide(xml);
+        DWORD reason = 0;
+        rc = fn_set_prof(hc, &guid, 0, wxml.c_str(), nullptr, TRUE, nullptr, &reason);
+        if (rc != ERROR_SUCCESS) {
+            fn_free(if_list);
+            fn_close(hc, nullptr);
+            FreeLibrary(wlan);
+            res.error_code = rc;
+            res.message = "WlanSetProfile (802.1X) failed (err=" + std::to_string(rc) + ", reason=" + std::to_string(reason) + ")";
+            return res;
+        }
+
+        if (fn_set_eap && !spec.password.empty()) {
+            std::string user_xml = build_wlan_eap_user_credentials_xml(spec);
+            std::wstring wuser_xml = utf8_to_wide(user_xml);
+            fn_set_eap(hc, &guid, wprofile.c_str(), 0x1u /* WLAN_SET_EAPHOST_DATA_ALL_USERS */, wuser_xml.c_str(), nullptr);
+        }
+
+        StarDot11Ssid dssid{};
+        dssid.uSSIDLength = static_cast<ULONG>(std::min<size_t>(spec.ssid.size(), 32));
+        std::memcpy(dssid.ucSSID, spec.ssid.data(), dssid.uSSIDLength);
+        StarWlanConnectionParams cp{};
+        cp.wlanConnectionMode = 0;
+        cp.strProfile = wprofile.c_str();
+        cp.pDot11Ssid = &dssid;
+        cp.dot11BssType = 1;
+        cp.dwFlags = spec.hidden ? 0x1u : 0u;
+        rc = fn_connect(hc, &guid, &cp, nullptr);
+
+        fn_free(if_list);
+        fn_close(hc, nullptr);
+        FreeLibrary(wlan);
+
+        res.error_code = rc;
+        res.ok = (rc == ERROR_SUCCESS);
+        res.message = res.ok
+            ? ("Connecting to 802.1X Enterprise '" + spec.ssid + "' (" + spec.eap_method + ", user=" + spec.username + ")")
+            : ("WlanConnect (802.1X) failed (err=" + std::to_string(rc) + ")");
+        return res;
+    }
+
+    std::vector<WifiHardwareProbeRow> test_wifi_hardware() override {
+        std::vector<WifiHardwareProbeRow> rows;
+        // Tier 1: GetAdaptersAddresses(IF_TYPE_IEEE80211)
+        auto ifaces = list_interfaces();
+        int wifi_nic_count = 0;
+        std::string wifi_names;
+        for (const auto& i : ifaces) {
+            if (i.kind == STARNET_ADAPTER_WIFI) {
+                ++wifi_nic_count;
+                if (!wifi_names.empty()) wifi_names += ", ";
+                wifi_names += i.friendly_name.empty() ? i.description : i.friendly_name;
+            }
+        }
+        rows.push_back({"1. GetAdaptersAddresses (IF_TYPE_IEEE80211)", wifi_nic_count > 0,
+                        wifi_nic_count > 0 ? (std::to_string(wifi_nic_count) + " adapter(s): " + wifi_names)
+                                           : "No IEEE 802.11 adapter reported by IP Helper"});
+
+        // Tier 2: SetupAPI / CfgMgr32 PnP Hardware Inventory
+        auto diags = diagnose_wifi();
+        int healthy_pnp = 0;
+        for (const auto& d : diags) { if (d.pnp_problem_code == 0) ++healthy_pnp; }
+        rows.push_back({"2. SetupAPI / CfgMgr32 PnP", !diags.empty(),
+                        diags.empty() ? "No wireless PnP device in Device Manager"
+                                      : (std::to_string(diags.size()) + " device(s), " + std::to_string(healthy_pnp) + " healthy")});
+
+        // Tier 3: \\.\Ndisuio Direct L2 Driver Handle
+        bool ndisuio_avail = direct_wifi_.is_available();
+        rows.push_back({"3. Direct NDISUIO (\\\\.\\Ndisuio)", ndisuio_avail,
+                        ndisuio_avail ? "Ndisuio driver accessible (zero WlanSvc dependency ready)"
+                                      : "Ndisuio unavailable (requires Administrator or Ndisuio service running)"});
+
+        // Tier 4: Direct 802.11 Adapter Bind + OID_DOT11_ENUM_BSS_LIST
+        auto direct_ads = direct_wifi_.list_wifi_adapters();
+        auto direct_nets = ndisuio_avail ? direct_wifi_.scan_networks(false) : std::vector<WifiNetwork>{};
+        rows.push_back({"4. Direct 802.11 OID_DOT11_ENUM_BSS_LIST", !direct_ads.empty(),
+                        std::to_string(direct_ads.size()) + " bound adapter(s), " +
+                        std::to_string(direct_nets.size()) + " BSS beacon(s) decoded"});
+
+        // Tier 5: Native wlanapi.dll (v2/v1) + WlanSvc
+        bool wlan_svc_up = is_windows_service_running(L"WlanSvc");
+        HMODULE wlan = LoadLibraryW(L"wlanapi.dll");
+        rows.push_back({"5. Windows wlanapi.dll + WlanSvc", wlan != nullptr,
+                        std::string(wlan ? "wlanapi.dll loaded" : "wlanapi.dll missing") +
+                        ", WlanSvc=" + (wlan_svc_up ? "RUNNING" : "STOPPED")});
+        if (wlan) FreeLibrary(wlan);
+
+        // Tier 6: Combined Scan (WlanAPI + BssList + Direct NDIS Merge)
+        auto combined = scan_wifi();
+        rows.push_back({"6. Merged Wi-Fi Scan + Beacon IE Parser", !combined.empty(),
+                        std::to_string(combined.size()) + " network(s) detected"});
+
+        // Tier 7: Standalone Encrypted Vault & PMKID Cache
+        auto vprofs = direct_wifi_.vault().list_profiles();
+        rows.push_back({"7. StarNet Vault + PMKID Cache", true,
+                        std::to_string(vprofs.size()) + " vaulted profile(s), " +
+                        std::to_string(direct_wifi_.pmkid_cache().size()) + " cached PMKID(s)"});
+        return rows;
+    }
+
     bool disconnect_wifi(const std::string& iface_guid) override {
         bool ok = direct_wifi_.disconnect(iface_guid);
         if (wifi_engine_mode() == WifiEngineMode::DirectOnly) return ok;

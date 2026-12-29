@@ -12,6 +12,8 @@
 #include <unistd.h>
 
 #ifdef __linux__
+#include <linux/genetlink.h>
+#include <linux/netlink.h>
 #include <netpacket/packet.h>
 #endif
 
@@ -378,9 +380,176 @@ public:
         return out;
     }
 
+#ifdef __linux__
+    static uint16_t resolve_nl80211_family_id(int nl_fd) {
+        struct {
+            nlmsghdr nlh;
+            genlmsghdr gnlh;
+            uint8_t attrs[32];
+        } req{};
+        constexpr const char kName[] = "nl80211";
+        uint16_t attr_len = static_cast<uint16_t>(4 + sizeof(kName));
+        req.attrs[0] = static_cast<uint8_t>(attr_len & 0xFF);
+        req.attrs[1] = static_cast<uint8_t>((attr_len >> 8) & 0xFF);
+        req.attrs[2] = CTRL_ATTR_FAMILY_NAME & 0xFF;
+        req.attrs[3] = (CTRL_ATTR_FAMILY_NAME >> 8) & 0xFF;
+        std::memcpy(req.attrs + 4, kName, sizeof(kName));
+
+        uint32_t aligned_attr = (static_cast<uint32_t>(attr_len) + 3u) & ~3u;
+        req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(genlmsghdr) + aligned_attr);
+        req.nlh.nlmsg_type = GENL_ID_CTRL;
+        req.nlh.nlmsg_flags = NLM_F_REQUEST;
+        req.nlh.nlmsg_seq = 1;
+        req.nlh.nlmsg_pid = 0;
+        req.gnlh.cmd = CTRL_CMD_GETFAMILY;
+        req.gnlh.version = 1;
+
+        sockaddr_nl dst{};
+        dst.nl_family = AF_NETLINK;
+        if (sendto(nl_fd, &req, req.nlh.nlmsg_len, 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) <= 0) {
+            return 0;
+        }
+        uint8_t buf[4096]{};
+        ssize_t n = recv(nl_fd, buf, sizeof(buf), 0);
+        if (n < static_cast<ssize_t>(NLMSG_LENGTH(sizeof(genlmsghdr)))) return 0;
+        const auto* rnl = reinterpret_cast<const nlmsghdr*>(buf);
+        if (rnl->nlmsg_type == NLMSG_ERROR) return 0;
+        size_t off = NLMSG_LENGTH(sizeof(genlmsghdr));
+        size_t end = std::min<size_t>(static_cast<size_t>(n), rnl->nlmsg_len);
+        while (off + 4 <= end) {
+            uint16_t alen = static_cast<uint16_t>(buf[off] | (buf[off + 1] << 8));
+            uint16_t atype = static_cast<uint16_t>(buf[off + 2] | (buf[off + 3] << 8));
+            if (alen < 4 || off + alen > end) break;
+            if ((atype & 0x3FFFu) == CTRL_ATTR_FAMILY_ID && alen >= 6) {
+                return static_cast<uint16_t>(buf[off + 4] | (buf[off + 5] << 8));
+            }
+            size_t step = (static_cast<size_t>(alen) + 3u) & ~size_t(3u);
+            if (step == 0) break;
+            off += step;
+        }
+        return 0;
+    }
+
+    static std::vector<WifiNetwork> scan_nl80211_ifindex(uint32_t ifindex, bool trigger_only) {
+        std::vector<WifiNetwork> out;
+        int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+        if (fd < 0) return out;
+        set_socket_recv_timeout(fd, 800);
+        sockaddr_nl local{};
+        local.nl_family = AF_NETLINK;
+        if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) < 0) {
+            close(fd);
+            return out;
+        }
+        uint16_t fam = resolve_nl80211_family_id(fd);
+        if (fam == 0) {
+            close(fd);
+            return out;
+        }
+
+        // NL80211_CMD_GET_SCAN = 32, NL80211_CMD_TRIGGER_SCAN = 33, NL80211_ATTR_IFINDEX = 3, NL80211_ATTR_BSS = 47
+        constexpr uint8_t kCmdGetScan = 32;
+        constexpr uint8_t kCmdTriggerScan = 33;
+        constexpr uint16_t kAttrIfindex = 3;
+        constexpr uint16_t kAttrBss = 47;
+
+        struct {
+            nlmsghdr nlh;
+            genlmsghdr gnlh;
+            uint8_t attrs[16];
+        } req{};
+        req.attrs[0] = 8; req.attrs[1] = 0; // nla_len = 8
+        req.attrs[2] = kAttrIfindex & 0xFF; req.attrs[3] = (kAttrIfindex >> 8) & 0xFF;
+        std::memcpy(req.attrs + 4, &ifindex, 4);
+        req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(genlmsghdr) + 8);
+        req.nlh.nlmsg_type = fam;
+        req.nlh.nlmsg_flags = trigger_only ? (NLM_F_REQUEST | NLM_F_ACK) : (NLM_F_REQUEST | NLM_F_DUMP);
+        req.nlh.nlmsg_seq = 2;
+        req.gnlh.cmd = trigger_only ? kCmdTriggerScan : kCmdGetScan;
+        req.gnlh.version = 1;
+
+        sockaddr_nl dst{};
+        dst.nl_family = AF_NETLINK;
+        if (sendto(fd, &req, req.nlh.nlmsg_len, 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) <= 0) {
+            close(fd);
+            return out;
+        }
+        if (trigger_only) {
+            uint8_t ack[256]{};
+            recv(fd, ack, sizeof(ack), 0);
+            close(fd);
+            return out;
+        }
+
+        std::vector<uint8_t> buf(32768);
+        bool done = false;
+        for (int iter = 0; iter < 64 && !done; ++iter) {
+            ssize_t n = recv(fd, buf.data(), buf.size(), 0);
+            if (n <= 0) break;
+            size_t pos = 0;
+            while (pos + sizeof(nlmsghdr) <= static_cast<size_t>(n)) {
+                const auto* nlh = reinterpret_cast<const nlmsghdr*>(buf.data() + pos);
+                if (nlh->nlmsg_len < sizeof(nlmsghdr) || pos + nlh->nlmsg_len > static_cast<size_t>(n)) break;
+                if (nlh->nlmsg_type == NLMSG_DONE || nlh->nlmsg_type == NLMSG_ERROR) {
+                    done = true;
+                    break;
+                }
+                if (nlh->nlmsg_type == fam && nlh->nlmsg_len > NLMSG_LENGTH(sizeof(genlmsghdr))) {
+                    size_t aoff = pos + NLMSG_LENGTH(sizeof(genlmsghdr));
+                    size_t aend = pos + nlh->nlmsg_len;
+                    while (aoff + 4 <= aend) {
+                        uint16_t alen = static_cast<uint16_t>(buf[aoff] | (buf[aoff + 1] << 8));
+                        uint16_t atype = static_cast<uint16_t>(buf[aoff + 2] | (buf[aoff + 3] << 8)) & 0x3FFFu;
+                        if (alen < 4 || aoff + alen > aend) break;
+                        if (atype == kAttrBss && alen > 4) {
+                            WifiNetwork wn;
+                            if (wifi::parse_nl80211_bss_nlattrs(buf.data() + aoff + 4, static_cast<size_t>(alen - 4), wn)) {
+                                out.push_back(std::move(wn));
+                            }
+                        }
+                        size_t step = (static_cast<size_t>(alen) + 3u) & ~size_t(3u);
+                        if (step == 0) break;
+                        aoff += step;
+                    }
+                }
+                size_t mstep = (nlh->nlmsg_len + 3u) & ~size_t(3u);
+                if (mstep == 0) break;
+                pos += mstep;
+            }
+        }
+        close(fd);
+        return out;
+    }
+#endif
+
+    bool trigger_wifi_scan() override {
+#ifdef __linux__
+        bool any = false;
+        for (const auto& iface : list_interfaces()) {
+            if (iface.kind == STARNET_ADAPTER_WIFI && iface.if_index != 0) {
+                scan_nl80211_ifindex(iface.if_index, true);
+                any = true;
+            }
+        }
+        return any;
+#else
+        return false;
+#endif
+    }
+
     std::vector<WifiNetwork> scan_wifi() override {
         std::vector<WifiNetwork> out;
-        // Read active Linux wireless links from /proc/net/wireless if present
+#ifdef __linux__
+        // 1. Primary: pure zero-dependency AF_NETLINK (NETLINK_GENERIC / nl80211) BSS dump
+        for (const auto& iface : list_interfaces()) {
+            if (iface.kind == STARNET_ADAPTER_WIFI && iface.if_index != 0) {
+                auto nets = scan_nl80211_ifindex(iface.if_index, false);
+                out.insert(out.end(), std::make_move_iterator(nets.begin()), std::make_move_iterator(nets.end()));
+            }
+        }
+        if (!out.empty()) return out;
+#endif
+        // 2. Fallback: read active Linux wireless links from /proc/net/wireless if present
         std::ifstream wf("/proc/net/wireless");
         std::string line;
         std::getline(wf, line);
@@ -406,6 +575,38 @@ public:
             }
         }
         return out;
+    }
+
+    std::vector<WifiHardwareProbeRow> test_wifi_hardware() override {
+        std::vector<WifiHardwareProbeRow> rows;
+        auto ifaces = list_interfaces();
+        int wifi_count = 0;
+        for (const auto& i : ifaces) {
+            if (i.kind == STARNET_ADAPTER_WIFI) ++wifi_count;
+        }
+        rows.push_back({"1. Linux sysfs / getifaddrs", true,
+                        std::to_string(ifaces.size()) + " total adapter(s), " + std::to_string(wifi_count) + " wireless"});
+#ifdef __linux__
+        int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+        uint16_t fam = 0;
+        if (fd >= 0) {
+            set_socket_recv_timeout(fd, 500);
+            sockaddr_nl local{};
+            local.nl_family = AF_NETLINK;
+            if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0) {
+                fam = resolve_nl80211_family_id(fd);
+            }
+            close(fd);
+        }
+        rows.push_back({"2. Linux AF_NETLINK (nl80211)", fam != 0,
+                        fam != 0 ? ("nl80211 generic netlink family ID=" + std::to_string(fam))
+                                 : "nl80211 kernel module not loaded (no Wi-Fi radio in this VM/container)"});
+#endif
+        rows.push_back({"3. /proc/net/wireless", path_exists_posix("/proc/net/wireless"),
+                        path_exists_posix("/proc/net/wireless") ? "Readable" : "Not present"});
+        rows.push_back({"4. StarNet Encrypted Vault", true,
+                        std::to_string(vault_.list_profiles().size()) + " vaulted profile(s)"});
+        return rows;
     }
 
     std::vector<WifiProfileInfo> list_wifi_profiles(bool include_keys) override {
