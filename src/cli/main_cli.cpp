@@ -133,6 +133,9 @@ void print_help() {
               << "  kvm <status|start [port]|move <ip> <dx> <dy>|key <ip> <vk>>\n"
               << "  backup <file.snbak> <passphrase>   Export encrypted StarNet vault & config bundle\n"
               << "  restore <file.snbak> <passphrase>  Restore encrypted StarNet backup bundle\n"
+              << "  lan [scan]                         Detect ALL devices on LAN (StarNet, LocalSend, Phones, mDNS, ARP)\n"
+              << "  drop <file> [--to <device>]        Instant AirDrop/QR share to any LAN device (or direct push)\n"
+              << "  drop <list|clear>                  List or clear active Instant Drop download links\n"
               << "  status | peers | leases | dns | shares | devices | reconcile\n"
               << "  pin <set <pin> | clear>            Set/clear LAN Pairing PIN for write/clipboard protection\n"
               << "  share-add <name> <path> [ro|rw]    Export a folder live over WebDAV & SMB2\n"
@@ -1547,6 +1550,127 @@ int main(int argc, char* argv[]) {
             if (vf.good()) vf.write(it->second.data(), static_cast<std::streamsize>(it->second.size()));
         }
         std::cout << "OK: Restored " << blobs.size() << " authenticated item(s) from " << in_file << "\n";
+        return 0;
+    }
+
+    if (cmd == "lan") {
+        auto resp = starnet::IpcClient::send_command(endpoint, "lan-devices");
+        if (resp.has_value()) {
+            std::cout << *resp;
+            return 0;
+        }
+        // Offline fallback: read ARP table directly from platform HAL
+        auto hal = starnet::create_platform_net_hal();
+        auto arp = hal->list_arp_table();
+        std::cout << "StarNet LAN Devices (offline ARP scan: " << arp.size() << " neighbor(s))\n";
+        for (const auto& e : arp) {
+            std::string mac = starnet::format_mac(e.mac);
+            std::string vendor = starnet::DiscoveryEngine::lookup_mac_vendor(mac);
+            std::string dtype = starnet::DiscoveryEngine::classify_device_type("", vendor);
+            std::cout << "  " << std::left << std::setw(16) << starnet::format_ipv4(e.ipv4)
+                      << "  mac=" << mac
+                      << "  type=" << dtype
+                      << (vendor.empty() ? "" : ("  vendor=" + vendor)) << "\n";
+        }
+        return 0;
+    }
+
+    if (cmd == "drop") {
+        if (arg_idx + 1 >= argc) {
+            std::cerr << "Usage: starnet drop <local_file> [--to <device_id_or_name>]\n"
+                      << "       starnet drop list | clear\n";
+            return 1;
+        }
+        std::string sub = argv[arg_idx + 1];
+        if (sub == "list") {
+            auto resp = starnet::IpcClient::send_command(endpoint, "drop-list");
+            if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+            std::cout << *resp;
+            return 0;
+        }
+        if (sub == "clear") {
+            auto resp = starnet::IpcClient::send_command(endpoint, "drop-clear");
+            if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+            std::cout << *resp;
+            return 0;
+        }
+        std::string file_path = sub;
+        std::string target = "*";
+        for (int i = arg_idx + 2; i < argc; ++i) {
+            if (std::string(argv[i]) == "--to" && i + 1 < argc) {
+                target = argv[++i];
+            }
+        }
+        // Check if target matches a direct StarNet or LocalSend device first
+        if (target != "*") {
+            auto raw_devs = starnet::IpcClient::send_command(endpoint, "lan-devices-raw");
+            if (raw_devs.has_value()) {
+                std::istringstream ls(*raw_devs);
+                std::string line;
+                std::string tlow = to_lower_copy(target);
+                while (std::getline(ls, line)) {
+                    if (line.empty()) continue;
+                    std::vector<std::string> cols;
+                    std::stringstream ss(line);
+                    std::string col;
+                    while (std::getline(ss, col, '|')) cols.push_back(col);
+                    if (cols.size() < 9) continue;
+                    if (to_lower_copy(cols[0]) == tlow || to_lower_copy(cols[1]) == tlow || cols[2] == target) {
+                        std::string proto = cols[6];
+                        uint16_t dport = static_cast<uint16_t>(std::atoi(cols[7].c_str()));
+                        if (proto == "starnet" && dport > 0) {
+                            auto slash = file_path.find_last_of("\\/");
+                            std::string base = (slash == std::string::npos) ? file_path : file_path.substr(slash + 1);
+                            int st = 0;
+                            if (starnet::FileShareClient::http_put_file(cols[2], dport, "/Public/" + base,
+                                                                        file_path, st, nullptr, pin)) {
+                                std::cout << "OK: Directly streamed '" << base << "' -> StarNet PC "
+                                          << cols[1] << " (" << cols[2] << ")\n";
+                                return 0;
+                            }
+                        } else if (proto == "localsend" && dport > 0 && cols[8] == "1") {
+                            int st = 0;
+                            if (starnet::FileShareClient::localsend_send_file(cols[2], dport, file_path,
+                                                                              def_cfg.node_name, st)) {
+                                std::cout << "OK: Directly streamed via LocalSend v2 -> "
+                                          << cols[1] << " (" << cols[2] << ":" << dport << ")\n";
+                                return 0;
+                            }
+                        } else if (proto == "web-drop") {
+                            target = cols[0]; // Exact "web:<cid>" target!
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        // Create Instant Drop offer (works for live Web-Drop browsers AND any phone/device via QR!)
+        auto resp = starnet::IpcClient::send_command(
+            endpoint, "drop-offer-hex " + target + " " + starnet::ipc_hex_encode(file_path));
+        if (!resp.has_value()) { std::cerr << "Cannot connect to starnetd.\n"; return 1; }
+        std::string r = *resp;
+        while (!r.empty() && (r.back() == '\r' || r.back() == '\n')) r.pop_back();
+        if (r.rfind("OK|", 0) != 0) {
+            std::cerr << r << "\n";
+            return 1;
+        }
+        std::vector<std::string> parts;
+        std::stringstream ss(r);
+        std::string item;
+        while (std::getline(ss, item, '|')) parts.push_back(item);
+        if (parts.size() >= 5) {
+            std::cout << "Instant Drop Ready!\n"
+                      << "  File   : " << parts[4] << "\n"
+                      << "  Target : " << (target == "*" ? "Any LAN Device" : target) << "\n"
+                      << "  URL    : " << parts[2] << "\n"
+                      << "  QR SVG : " << parts[3] << "\n\n";
+            auto qr = starnet::QrCode::encode_text(parts[2]);
+            if (!qr.empty()) {
+                std::cout << starnet::QrCode::render_unicode_terminal(qr, 2);
+            }
+        } else {
+            std::cout << r << "\n";
+        }
         return 0;
     }
 

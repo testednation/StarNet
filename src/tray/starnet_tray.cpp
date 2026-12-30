@@ -36,7 +36,8 @@ constexpr UINT WM_STARNET_WIFI_TRAY = WM_APP + 2;
 constexpr UINT WM_STARNET_REFRESHED = WM_APP + 3;
 constexpr UINT WM_STARNET_PROGRESS  = WM_APP + 4;
 constexpr UINT WM_STARNET_EDIT_OK   = WM_APP + 5;
-constexpr UINT WM_STARNET_EDIT_ESC  = WM_APP + 6;
+constexpr UINT WM_STARNET_EDIT_ESC     = WM_APP + 6;
+constexpr UINT WM_STARNET_SHOW_DROP_QR = WM_APP + 7;
 #ifndef WM_CLIPBOARDUPDATE
 constexpr UINT WM_CLIPBOARDUPDATE   = 0x031D;
 #endif
@@ -106,10 +107,15 @@ constexpr const char* kManagedDllNames[4] = {
 };
 
 struct TrayPeer {
+    std::string id;
     std::string name;
     std::string domain;
     std::string ip;
     std::string mac;
+    std::string vendor;
+    std::string device_type = "StarNet";
+    std::string protocol = "starnet"; // "starnet", "localsend", "web-drop", "mdns", "arp", "qr-any"
+    bool can_direct_push = true;
     uint16_t fs_port = STARNET_FILESHARE_PORT;
     uint16_t periph_port = STARNET_PERIPHERAL_PORT;
     size_t share_count = 0;
@@ -238,6 +244,8 @@ struct AppState {
     std::string status_text = "Click any Wi-Fi network (Up/Down/Enter or Ctrl+Alt+W anytime)";
     int progress_pct = 0;
     bool transferring = false;
+    std::string pending_qr_title;
+    std::string pending_qr_url;
     std::atomic<bool> polling{false};
 
     // Hit-test rectangles
@@ -924,44 +932,93 @@ void poll_state_once(bool include_wifi) {
     std::vector<std::string> ls_lines;
     bool connected = false;
 
-    auto resp = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "peers-raw");
-    if (resp.has_value()) {
+    auto lan_resp = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "lan-devices-raw");
+    if (lan_resp.has_value()) {
         connected = true;
-        for (const auto& line : split_lines(*resp)) {
+        for (const auto& line : split_lines(*lan_resp)) {
             std::vector<std::string> parts;
             std::stringstream ss(line);
             std::string item;
             while (std::getline(ss, item, '|')) parts.push_back(item);
-            if (parts.size() >= 7) {
+            if (parts.size() >= 9) {
                 TrayPeer p;
-                p.name = parts[0];
-                p.domain = parts[1];
+                p.id = parts[0];
+                p.name = parts[1];
                 p.ip = parts[2];
-                try {
-                    p.fs_port = static_cast<uint16_t>(std::stoul(parts[3]));
-                    p.periph_port = static_cast<uint16_t>(std::stoul(parts[4]));
-                    p.share_count = static_cast<size_t>(std::stoull(parts[5]));
-                    p.device_count = static_cast<size_t>(std::stoull(parts[6]));
-                } catch (...) {}
-                if (parts.size() >= 8) p.mac = parts[7];
+                p.mac = parts[3];
+                p.vendor = parts[4];
+                p.device_type = parts[5];
+                p.protocol = parts[6];
+                try { p.fs_port = static_cast<uint16_t>(std::stoul(parts[7])); } catch (...) {}
+                p.can_direct_push = (parts[8] == "1");
+                p.domain = (p.protocol == "starnet") ? g_app.cfg.domain : p.device_type;
                 fetched_peers.push_back(std::move(p));
             }
         }
         if (auto s = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "status")) st_lines = split_lines(*s);
         if (auto l = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "leases")) ls_lines = split_lines(*l);
     } else {
-        for (const auto& dp : g_app.fallback_discovery.list_peers()) {
-            TrayPeer p;
-            p.name = dp.node_name;
-            p.domain = dp.domain;
-            p.ip = starnet::format_ipv4(dp.ipv4);
-            p.mac = dp.mac;
-            p.fs_port = dp.file_share_port;
-            p.periph_port = dp.peripheral_port;
-            p.share_count = dp.shares.size();
-            p.device_count = dp.devices.size();
-            fetched_peers.push_back(std::move(p));
+        auto resp = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "peers-raw");
+        if (resp.has_value()) {
+            connected = true;
+            for (const auto& line : split_lines(*resp)) {
+                std::vector<std::string> parts;
+                std::stringstream ss(line);
+                std::string item;
+                while (std::getline(ss, item, '|')) parts.push_back(item);
+                if (parts.size() >= 7) {
+                    TrayPeer p;
+                    p.id = "starnet:" + parts[0];
+                    p.name = parts[0];
+                    p.domain = parts[1];
+                    p.ip = parts[2];
+                    p.protocol = "starnet";
+                    p.device_type = "StarNet";
+                    p.can_direct_push = true;
+                    try {
+                        p.fs_port = static_cast<uint16_t>(std::stoul(parts[3]));
+                        p.periph_port = static_cast<uint16_t>(std::stoul(parts[4]));
+                        p.share_count = static_cast<size_t>(std::stoull(parts[5]));
+                        p.device_count = static_cast<size_t>(std::stoull(parts[6]));
+                    } catch (...) {}
+                    if (parts.size() >= 8) p.mac = parts[7];
+                    fetched_peers.push_back(std::move(p));
+                }
+            }
+            if (auto s = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "status")) st_lines = split_lines(*s);
+            if (auto l = starnet::IpcClient::send_command(g_app.cfg.ipc_endpoint, "leases")) ls_lines = split_lines(*l);
+        } else {
+            for (const auto& dp : g_app.fallback_discovery.list_peers()) {
+                TrayPeer p;
+                p.id = "starnet:" + dp.node_id;
+                p.name = dp.node_name;
+                p.domain = dp.domain;
+                p.ip = starnet::format_ipv4(dp.ipv4);
+                p.mac = dp.mac;
+                p.protocol = "starnet";
+                p.device_type = "StarNet";
+                p.can_direct_push = true;
+                p.fs_port = dp.file_share_port;
+                p.periph_port = dp.peripheral_port;
+                p.share_count = dp.shares.size();
+                p.device_count = dp.devices.size();
+                fetched_peers.push_back(std::move(p));
+            }
         }
+    }
+    // Always include a zero-install Instant Drop card so users can drag-and-drop to ANY phone, Mac, or PC via QR!
+    {
+        TrayPeer any_dev;
+        any_dev.id = "*";
+        any_dev.name = "Any Phone / Device (QR Drop)";
+        any_dev.domain = "Zero-Install";
+        any_dev.ip = "http://LAN:" + std::to_string(g_app.cfg.file_share_port) + "/drop";
+        any_dev.vendor = "iOS / Android / Mac / PC";
+        any_dev.device_type = "Instant Drop";
+        any_dev.protocol = "qr-any";
+        any_dev.can_direct_push = true;
+        any_dev.fs_port = g_app.cfg.file_share_port;
+        fetched_peers.push_back(std::move(any_dev));
     }
 
     // 3. Always keep Wi-Fi list & Win11 diagnostics fresh (via LocalSystem IPC or local Direct 802.11!)
@@ -1509,7 +1566,7 @@ void start_upload_files_to_peer(const TrayPeer& peer, std::vector<std::wstring> 
         }
         g_app.transferring = true;
         g_app.progress_pct = 2;
-        g_app.status_text = "Streaming files to " + peer.name + "...";
+        g_app.status_text = "Preparing transfer to " + peer.name + "...";
     }
     InvalidateRect(g_app.hwnd, nullptr, FALSE);
 
@@ -1519,18 +1576,19 @@ void start_upload_files_to_peer(const TrayPeer& peer, std::vector<std::wstring> 
 
         size_t ok_count = 0;
         size_t total = files.size();
+        std::string last_qr_url;
+        std::string last_qr_name;
+
         for (size_t i = 0; i < total; ++i) {
             const auto& [full_w, rel_u8] = files[i];
             std::string local_u8 = wide_to_utf8(full_w.c_str());
             {
                 std::lock_guard<std::mutex> lk(g_app.mu);
-                g_app.status_text = "Streaming (" + std::to_string(i + 1) + "/" +
+                g_app.status_text = "Sharing (" + std::to_string(i + 1) + "/" +
                                     std::to_string(total) + ") " + rel_u8 + " -> " + peer.name;
             }
             PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
 
-            int http_status = 0;
-            std::string url = "/Public/" + url_encode_segment(rel_u8);
             auto prog = [i, total](uint64_t done, uint64_t ftotal) {
                 double frac = (ftotal > 0) ? (static_cast<double>(done) / static_cast<double>(ftotal)) : 1.0;
                 int pct = static_cast<int>(((static_cast<double>(i) + frac) * 100.0) / std::max<size_t>(1, total));
@@ -1540,25 +1598,68 @@ void start_upload_files_to_peer(const TrayPeer& peer, std::vector<std::wstring> 
                     PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
                 }
             };
-            if (starnet::FileShareClient::http_put_file(peer.ip, peer.fs_port, url, local_u8,
-                                                        http_status, prog, g_app.cfg.pairing_pin)) {
-                ++ok_count;
+
+            int http_status = 0;
+            if (peer.protocol == "starnet") {
+                std::string url = "/Public/" + url_encode_segment(rel_u8);
+                if (starnet::FileShareClient::http_put_file(peer.ip, peer.fs_port, url, local_u8,
+                                                            http_status, prog, g_app.cfg.pairing_pin)) {
+                    ++ok_count;
+                }
+            } else if (peer.protocol == "localsend" && peer.can_direct_push && peer.fs_port > 0) {
+                if (starnet::FileShareClient::localsend_send_file(peer.ip, peer.fs_port, local_u8,
+                                                                  g_app.cfg.node_name, http_status, prog)) {
+                    ++ok_count;
+                }
+            } else {
+                // Universal Instant Drop (Live Web-Drop push + scannable QR code + LAN URL!)
+                std::string target = (peer.protocol == "web-drop" && !peer.id.empty()) ? peer.id : "*";
+                auto resp = starnet::IpcClient::send_command(
+                    g_app.cfg.ipc_endpoint,
+                    "drop-offer-hex " + target + " " + starnet::ipc_hex_encode(local_u8));
+                if (resp.has_value() && resp->rfind("OK|", 0) == 0) {
+                    std::string r = *resp;
+                    while (!r.empty() && (r.back() == '\r' || r.back() == '\n')) r.pop_back();
+                    std::vector<std::string> parts;
+                    std::stringstream ss(r);
+                    std::string item;
+                    while (std::getline(ss, item, '|')) parts.push_back(item);
+                    if (parts.size() >= 5) {
+                        last_qr_url = parts[2];
+                        last_qr_name = parts[4];
+                        ++ok_count;
+                    }
+                }
             }
         }
 
         std::string summary;
-        if (total == 0) summary = "No readable files found in drop.";
-        else if (ok_count == total) summary = "Sent " + std::to_string(ok_count) + " file(s) to " + peer.name + "!";
-        else summary = "Sent " + std::to_string(ok_count) + "/" + std::to_string(total) + " file(s) to " + peer.name + ".";
+        if (total == 0) {
+            summary = "No readable files found in drop.";
+        } else if (!last_qr_url.empty()) {
+            set_win32_clipboard_text(last_qr_url);
+            summary = "Instant Drop ready (" + std::to_string(ok_count) + " file) — URL copied & QR opened!";
+        } else if (ok_count == total) {
+            summary = "Sent " + std::to_string(ok_count) + " file(s) to " + peer.name + "!";
+        } else {
+            summary = "Sent " + std::to_string(ok_count) + "/" + std::to_string(total) + " file(s) to " + peer.name + ".";
+        }
 
         {
             std::lock_guard<std::mutex> lk(g_app.mu);
             g_app.transferring = false;
             g_app.progress_pct = (ok_count == total && total > 0) ? 100 : 0;
             g_app.status_text = summary;
+            if (!last_qr_url.empty()) {
+                g_app.pending_qr_title = "Drop -> " + peer.name + " (" + last_qr_name + ")";
+                g_app.pending_qr_url = last_qr_url;
+            }
         }
         PostMessageW(g_app.hwnd, WM_STARNET_PROGRESS, 0, 0);
-        show_tray_balloon(L"StarNet File Transfer", utf8_to_wide(summary), 1);
+        if (!last_qr_url.empty()) {
+            PostMessageW(g_app.hwnd, WM_STARNET_SHOW_DROP_QR, 0, 0);
+        }
+        show_tray_balloon(L"StarNet File Drop", utf8_to_wide(summary), 1);
     }).detach();
 }
 
@@ -2353,26 +2454,40 @@ void paint_flyout(HWND hwnd) {
                 SelectObject(mem, g_app.font_bold);
                 SetTextColor(mem, RGB(242, 248, 255));
                 RECT nr{S(24), y + S(8), text_r, y + S(28)};
-                DrawTextW(mem, utf8_to_wide(p.name + "." + p.domain).c_str(), -1, &nr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                std::string title = (p.protocol == "starnet" && !p.domain.empty())
+                                        ? (p.name + "." + p.domain)
+                                        : ("[" + p.device_type + "] " + p.name);
+                DrawTextW(mem, utf8_to_wide(title).c_str(), -1, &nr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                 SelectObject(mem, g_app.font_small);
                 SetTextColor(mem, RGB(150, 178, 214));
                 RECT ir{S(24), y + S(30), text_r, y + S(46)};
-                std::wstring wip = utf8_to_wide(p.ip + " • " + std::to_string(p.share_count) + " sh, " +
-                                                std::to_string(p.device_count) + " dev");
-                DrawTextW(mem, wip.c_str(), -1, &ir, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                std::string meta = p.ip;
+                if (p.protocol == "starnet") {
+                    meta += " • " + std::to_string(p.share_count) + " sh, " + std::to_string(p.device_count) + " dev";
+                } else if (!p.vendor.empty()) {
+                    meta += " • " + p.vendor;
+                }
+                DrawTextW(mem, utf8_to_wide(meta).c_str(), -1, &ir, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-                SetTextColor(mem, RGB(100, 216, 152));
+                SetTextColor(mem, p.can_direct_push ? RGB(100, 216, 152) : RGB(125, 185, 255));
                 RECT dr{S(24), y + S(49), text_r, y + S(65)};
-                DrawTextW(mem, L"Drop files or folders (multi-GB streaming)", -1, &dr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                const wchar_t* hint = L"Drop files -> Instant QR & LAN Link";
+                if (p.protocol == "starnet") hint = L"Drop files/folders -> Direct multi-GB stream";
+                else if (p.protocol == "localsend") hint = p.can_direct_push ? L"Drop files -> Direct LocalSend v2 push" : L"Drop files -> Instant QR Drop";
+                else if (p.protocol == "web-drop") hint = L"Drop files -> Live popup on this phone/browser!";
+                else if (p.protocol == "qr-any") hint = L"Drop files here -> Instant QR for iPhone/Android/Mac";
+                DrawTextW(mem, hint, -1, &dr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                 draw_rounded_box(mem, cl.browse_btn, RGB(40, 54, 78), RGB(76, 98, 134), 6);
                 draw_rounded_box(mem, cl.send_btn, RGB(22, 118, 210), RGB(64, 162, 255), 6);
-                draw_rounded_box(mem, cl.mount_btn, RGB(28, 72, 68), RGB(62, 164, 148), 6);
                 SetTextColor(mem, RGB(238, 246, 255));
-                DrawTextW(mem, L"Open", -1, &cl.browse_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(mem, (p.protocol == "qr-any") ? L"DropUI" : L"Open", -1, &cl.browse_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 DrawTextW(mem, L"Send", -1, &cl.send_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                DrawTextW(mem, L"Z:", -1, &cl.mount_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if (p.protocol == "starnet") {
+                    draw_rounded_box(mem, cl.mount_btn, RGB(28, 72, 68), RGB(62, 164, 148), 6);
+                    DrawTextW(mem, L"Z:", -1, &cl.mount_btn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
                 if (!p.mac.empty()) {
                     draw_rounded_box(mem, cl.wake_btn, RGB(52, 46, 78), RGB(114, 98, 168), 6);
                     SetTextColor(mem, RGB(226, 218, 255));
@@ -2628,6 +2743,43 @@ void paint_flyout(HWND hwnd) {
 
 LRESULT CALLBACK floating_pill_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_CREATE:
+            DragAcceptFiles(hwnd, TRUE);
+            return 0;
+        case WM_DROPFILES: {
+            HDROP hdrop = reinterpret_cast<HDROP>(wp);
+            UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, nullptr, 0);
+            std::vector<std::wstring> dropped_paths;
+            for (UINT i = 0; i < count; ++i) {
+                UINT chars = DragQueryFileW(hdrop, i, nullptr, 0);
+                if (chars == 0) continue;
+                std::wstring path(chars, L'\0');
+                DragQueryFileW(hdrop, i, path.data(), chars + 1);
+                dropped_paths.push_back(std::move(path));
+            }
+            DragFinish(hdrop);
+            if (!dropped_paths.empty()) {
+                TrayPeer target;
+                {
+                    std::lock_guard<std::mutex> lk(g_app.mu);
+                    if (!g_app.peers.empty()) {
+                        int idx = std::clamp(g_app.selected_index, 0, static_cast<int>(g_app.peers.size()) - 1);
+                        target = g_app.peers[idx];
+                    } else {
+                        target.id = "*";
+                        target.name = "Any Phone / Device (QR Drop)";
+                        target.protocol = "qr-any";
+                        target.fs_port = g_app.cfg.file_share_port;
+                    }
+                }
+                if (g_app.hwnd) {
+                    FlyoutTab dt = FlyoutTab::Devices;
+                    open_or_toggle_flyout(g_app.hwnd, true, &dt, false);
+                }
+                start_upload_files_to_peer(target, std::move(dropped_paths));
+            }
+            return 0;
+        }
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {
@@ -2919,6 +3071,21 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_STARNET_PROGRESS:
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+
+        case WM_STARNET_SHOW_DROP_QR: {
+            std::string title, url;
+            {
+                std::lock_guard<std::mutex> lk(g_app.mu);
+                title = g_app.pending_qr_title;
+                url = g_app.pending_qr_url;
+                g_app.pending_qr_title.clear();
+                g_app.pending_qr_url.clear();
+            }
+            if (!url.empty()) {
+                show_wifi_qr_popup(hwnd, title.empty() ? "StarNet Instant Drop" : title, url);
+            }
+            return 0;
+        }
 
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
@@ -3357,12 +3524,17 @@ LRESULT CALLBACK flyout_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }).detach();
                     return 0;
                 }
-                if (PtInRect(&g_app.cards[i].mount_btn, pt)) {
+                if (peers_copy[i].protocol == "starnet" && PtInRect(&g_app.cards[i].mount_btn, pt)) {
                     mount_peer_share_async(peers_copy[i]);
                     return 0;
                 }
                 if (PtInRect(&g_app.cards[i].browse_btn, pt)) {
-                    std::string url = "http://" + peers_copy[i].ip + ":" + std::to_string(peers_copy[i].fs_port) + "/";
+                    std::string url;
+                    if (peers_copy[i].protocol == "starnet") {
+                        url = "http://" + peers_copy[i].ip + ":" + std::to_string(peers_copy[i].fs_port) + "/";
+                    } else {
+                        url = "http://127.0.0.1:" + std::to_string(g_app.cfg.file_share_port) + "/drop";
+                    }
                     ShellExecuteW(nullptr, L"open", utf8_to_wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     return 0;
                 }

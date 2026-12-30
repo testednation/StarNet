@@ -2110,6 +2110,163 @@ void test_v180_all_features_and_fuzz() {
     }
 }
 
+void test_v190_universal_lan_radar_and_instant_drop() {
+    std::cout << "[TEST] Universal LAN Device Radar, LocalSend v2, Instant Drop & /drop Web UI...\n";
+
+    // 1. OUI MAC Vendor & Device Type classification
+    EXPECT_TRUE(starnet::DiscoveryEngine::lookup_mac_vendor("00:03:93:11:22:33") == "Apple");
+    EXPECT_TRUE(starnet::DiscoveryEngine::lookup_mac_vendor("00:12:47:aa:bb:cc") == "Samsung");
+    EXPECT_TRUE(starnet::DiscoveryEngine::lookup_mac_vendor("00:11:32:01:02:03") == "Synology");
+    EXPECT_TRUE(starnet::DiscoveryEngine::lookup_mac_vendor("B8:27:EB:44:55:66") == "Raspberry Pi");
+    EXPECT_TRUE(starnet::DiscoveryEngine::lookup_mac_vendor("02:11:22:33:44:55") == "Mobile/Private MAC");
+    EXPECT_TRUE(starnet::DiscoveryEngine::classify_device_type("Alex-iPhone", "Apple") == "Phone");
+    EXPECT_TRUE(starnet::DiscoveryEngine::classify_device_type("MacBook-Pro", "Apple") == "Apple");
+    EXPECT_TRUE(starnet::DiscoveryEngine::classify_device_type("DS920+", "Synology") == "NAS");
+    EXPECT_TRUE(starnet::DiscoveryEngine::classify_device_type("LaserJet", "HP", "_ipp._tcp.local") == "Printer");
+
+    // 2. LocalSend v2 multicast announcement build + parse roundtrip
+    std::string ls_json = starnet::DiscoveryEngine::build_localsend_announcement("Galaxy-S24", "fp-gal-24", 53317, true);
+    auto ls_dev = starnet::DiscoveryEngine::parse_localsend_announcement(ls_json, starnet_ipv4_make(192, 168, 1, 55));
+    EXPECT_TRUE(ls_dev.has_value());
+    EXPECT_TRUE(ls_dev->id == "ls:fp-gal-24");
+    EXPECT_TRUE(ls_dev->name == "Galaxy-S24");
+    EXPECT_TRUE(ls_dev->protocol == "localsend");
+    EXPECT_TRUE(ls_dev->port == 53317);
+    EXPECT_TRUE(ls_dev->can_direct_push == true);
+
+    // 3. Passive mDNS response parsing
+    auto mdns_resp = starnet::DiscoveryEngine::build_mdns_a_response("macbook-air.local", starnet_ipv4_make(192, 168, 1, 42));
+    std::string parsed_name, parsed_svc;
+    uint32_t parsed_ip = 0;
+    EXPECT_TRUE(starnet::DiscoveryEngine::parse_mdns_response_device(
+        mdns_resp.data(), mdns_resp.size(), starnet_ipv4_make(192, 168, 1, 42),
+        parsed_name, parsed_svc, parsed_ip));
+    EXPECT_TRUE(parsed_name == "macbook-air");
+    EXPECT_TRUE(parsed_ip == starnet_ipv4_make(192, 168, 1, 42));
+
+    // 4. Unified DiscoveryEngine LAN Radar merging & priority ranking
+    starnet::DiscoveryEngine disc;
+    starnet::DiscoveryConfig dcfg;
+    dcfg.node_id = "self-node-190";
+    dcfg.node_name = "HostPC";
+    dcfg.advertise_ipv4 = starnet_ipv4_make(192, 168, 1, 10);
+    disc.configure(dcfg);
+
+    starnet::PeerInfo remote_pc;
+    remote_pc.node_id = "peer-pc-2";
+    remote_pc.node_name = "Workstation-2";
+    remote_pc.ipv4 = starnet_ipv4_make(192, 168, 1, 20);
+    remote_pc.file_share_port = 49160;
+    EXPECT_TRUE(disc.ingest_beacon(starnet::DiscoveryEngine::serialize_beacon(remote_pc), remote_pc.ipv4));
+    EXPECT_TRUE(disc.ingest_localsend_announcement(ls_json, starnet_ipv4_make(192, 168, 1, 55)));
+    disc.register_web_client("iphone99", "My iPhone (Safari)", starnet_ipv4_make(192, 168, 1, 66), "Phone/Browser");
+    disc.ingest_mdns_device(starnet_ipv4_make(192, 168, 1, 42), "MacBook-Air", "_airplay._tcp.local");
+    disc.ingest_arp_entry(starnet_ipv4_make(192, 168, 1, 77), "00:11:32:01:02:03", dcfg.advertise_ipv4);
+    // Duplicate IP on ARP for an already-known StarNet PC should be deduplicated
+    disc.ingest_arp_entry(starnet_ipv4_make(192, 168, 1, 20), "00:1B:21:11:22:33", dcfg.advertise_ipv4);
+
+    auto all_devs = disc.list_all_lan_devices();
+    EXPECT_TRUE(all_devs.size() == 5);
+    EXPECT_TRUE(all_devs[0].protocol == "starnet");
+    EXPECT_TRUE(all_devs[1].protocol == "web-drop");
+    EXPECT_TRUE(all_devs[2].protocol == "localsend");
+    EXPECT_TRUE(all_devs[3].protocol == "mdns");
+    EXPECT_TRUE(all_devs[4].protocol == "arp");
+    EXPECT_TRUE(all_devs[4].device_type == "NAS");
+
+    // 5. Live FileShareEngine: /drop UI, /_starnet/drop/* radar + Instant Drop + LocalSend v2 HTTP E2E
+    fs::path base_dir = fs::temp_directory_path() / "starnet_v190_test";
+    fs::path share_dir = base_dir / "share";
+    fs::path src_dir = base_dir / "src";
+    std::error_code ec;
+    fs::remove_all(base_dir, ec);
+    fs::create_directories(share_dir, ec);
+    fs::create_directories(src_dir, ec);
+
+    std::string sample_file = (src_dir / "drop_sample.txt").string();
+    const std::string payload = "Hello from StarNet v1.9.0 Universal LAN Drop & LocalSend v2!";
+    {
+        std::ofstream sf(sample_file, std::ios::binary | std::ios::trunc);
+        sf.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+
+    starnet::FileShareEngine fs_eng;
+    fs_eng.set_device_identity("TestPC-190", "uuid-190");
+    fs_eng.set_web_client_hello_handler([&](const std::string& cid, const std::string& name, uint32_t ip, const std::string& dt) {
+        disc.register_web_client(cid, name, ip, dt);
+    });
+    fs_eng.set_lan_radar_provider([&]() -> std::string {
+        auto ds = disc.list_all_lan_devices();
+        return "[{\"id\":\"test\",\"count\":" + std::to_string(ds.size()) + "}]";
+    });
+
+    starnet::ShareFolderConfig sc;
+    sc.name = "Public";
+    sc.path = share_dir.string();
+    sc.read_only = false;
+    EXPECT_TRUE(fs_eng.start(0, {sc}));
+    uint16_t port = fs_eng.bound_port();
+    EXPECT_TRUE(port > 0);
+
+    int st = 0;
+    // GET /drop AirDrop UI
+    auto drop_html = starnet::FileShareClient::http_get("127.0.0.1", port, "/drop", st);
+    EXPECT_TRUE(st == 200 && drop_html.has_value() && drop_html->find("StarNet Drop") != std::string::npos);
+
+    // GET /api/localsend/v2/info
+    auto ls_info = starnet::FileShareClient::http_get("127.0.0.1", port, "/api/localsend/v2/info", st);
+    EXPECT_TRUE(st == 200 && ls_info.has_value() && ls_info->find("TestPC-190") != std::string::npos);
+
+    // Create Instant Drop offer -> download via GET /drop/<token> + QR SVG
+    auto offer = fs_eng.create_drop_offer(sample_file, "web:iphone99", "TestPC-190");
+    EXPECT_TRUE(offer.has_value());
+    auto dl = starnet::FileShareClient::http_get("127.0.0.1", port, "/drop/" + offer->token, st);
+    EXPECT_TRUE(st == 200 && dl.has_value() && *dl == payload);
+    auto qr_svg = starnet::FileShareClient::http_get("127.0.0.1", port, "/drop/" + offer->token + "/qr.svg", st);
+    EXPECT_TRUE(st == 200 && qr_svg.has_value() && qr_svg->find("<svg") != std::string::npos);
+
+    // Radar endpoint surfaces the targeted offer for iphone99
+    auto radar = starnet::FileShareClient::http_get("127.0.0.1", port, "/_starnet/drop/radar?cid=iphone99", st);
+    EXPECT_TRUE(st == 200 && radar.has_value() && radar->find(offer->token) != std::string::npos);
+
+    // Full LocalSend v2 HTTP Client -> Server end-to-end streaming transfer!
+    std::string ls_src = (src_dir / "localsend_in.txt").string();
+    const std::string ls_data = "Direct LocalSend v2 protocol file transfer payload 0123456789!";
+    {
+        std::ofstream lf(ls_src, std::ios::binary | std::ios::trunc);
+        lf.write(ls_data.data(), static_cast<std::streamsize>(ls_data.size()));
+    }
+    int ls_status = 0;
+    EXPECT_TRUE(starnet::FileShareClient::localsend_send_file("127.0.0.1", port, ls_src, "UnitTestPhone", ls_status));
+    EXPECT_TRUE(ls_status == 200);
+    // Verify received file on server share matches byte-for-byte
+    {
+        std::ifstream rf((share_dir / "localsend_in.txt").string(), std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+        EXPECT_TRUE(got == ls_data);
+    }
+
+    fs_eng.stop();
+    fs::remove_all(base_dir, ec);
+
+    // 6. Malformed packet fuzzing for mDNS response parser & LocalSend JSON parser (200 iterations)
+    uint64_t seed = 0x190BEEFCAFE12345ull;
+    for (int iter = 0; iter < 200; ++iter) {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        size_t len = static_cast<size_t>(seed % 200);
+        std::vector<uint8_t> junk(len);
+        for (size_t i = 0; i < len; ++i) {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            junk[i] = static_cast<uint8_t>(seed & 0xFF);
+        }
+        std::string dn, ds;
+        uint32_t dip = 0;
+        (void)starnet::DiscoveryEngine::parse_mdns_response_device(junk.data(), junk.size(), 0x0A000002u, dn, ds, dip);
+        std::string jstr(reinterpret_cast<const char*>(junk.data()), junk.size());
+        (void)starnet::DiscoveryEngine::parse_localsend_announcement(jstr, 0x0A000002u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2140,6 +2297,7 @@ int main() {
     test_v170_wpa3_sae_wifi7_channels_dnscrypt_stun_pcap_backup_and_webui();
     test_v170_malformed_packet_fuzz_suite();
     test_v180_all_features_and_fuzz();
+    test_v190_universal_lan_radar_and_instant_drop();
 
     starnet::SocketRuntime::shutdown();
 

@@ -111,6 +111,79 @@ bool ServiceHost::start(const Config& cfg) {
         file_share_.set_control_handler([this](const std::string& cmd) {
             return handle_control_command(cmd);
         });
+        file_share_.set_web_client_hello_handler([this](const std::string& cid, const std::string& name,
+                                                        uint32_t src_ip, const std::string& dtype) {
+            discovery_.register_web_client(cid, name, src_ip, dtype);
+        });
+        file_share_.set_lan_radar_provider([this]() -> std::string {
+            auto ifaces = hal_->list_interfaces();
+            uint32_t local_ip = 0;
+            for (const auto& iface : ifaces) {
+                if (iface.kind != STARNET_ADAPTER_LOOPBACK && iface.oper_up && iface.ipv4_addr != 0) {
+                    local_ip = iface.ipv4_addr;
+                    break;
+                }
+            }
+            for (const auto& row : hal_->list_arp_table()) {
+                discovery_.ingest_arp_entry(row.ipv4, format_mac(row.mac), local_ip);
+            }
+            auto devs = discovery_.list_all_lan_devices();
+            auto jesc = [](const std::string& s) {
+                std::string out;
+                for (unsigned char c : s) {
+                    if (c == '"') out += "\\\"";
+                    else if (c == '\\') out += "\\\\";
+                    else if (c >= 0x20 && c < 0x7f) out.push_back(static_cast<char>(c));
+                }
+                return out;
+            };
+            std::ostringstream js;
+            js << "[";
+            for (size_t i = 0; i < devs.size(); ++i) {
+                if (i > 0) js << ",";
+                const auto& d = devs[i];
+                std::string badge = "Instant QR Drop";
+                if (d.protocol == "starnet") badge = "Direct StarNet Push";
+                else if (d.protocol == "web-drop") badge = "Live Browser Drop";
+                else if (d.protocol == "localsend") badge = d.can_direct_push ? "Direct LocalSend Push" : "LocalSend (QR Drop)";
+                else if (d.protocol == "mdns") badge = "LAN mDNS (QR Drop)";
+                js << "{\"id\":\"" << jesc(d.id)
+                   << "\",\"name\":\"" << jesc(d.name)
+                   << "\",\"ip\":\"" << format_ipv4(d.ipv4)
+                   << "\",\"mac\":\"" << jesc(d.mac)
+                   << "\",\"vendor\":\"" << jesc(d.vendor)
+                   << "\",\"type\":\"" << jesc(d.device_type)
+                   << "\",\"protocol\":\"" << jesc(d.protocol)
+                   << "\",\"port\":" << d.port
+                   << ",\"direct\":" << (d.can_direct_push ? "true" : "false")
+                   << ",\"badge\":\"" << badge << "\"}";
+            }
+            js << "]";
+            return js.str();
+        });
+        file_share_.set_peer_forward_handler([this](const std::string& target_id,
+                                                    const std::string& local_path,
+                                                    const std::string& file_name) -> std::string {
+            auto dev = discovery_.find_lan_device(target_id);
+            if (!dev.has_value()) return "ERR: Target device not found on LAN";
+            int st = 0;
+            if (dev->protocol == "starnet") {
+                std::string url = "/Public/" + file_name;
+                if (FileShareClient::http_put_file(format_ipv4(dev->ipv4), dev->port, url,
+                                                   local_path, st, nullptr, cfg_.pairing_pin)) {
+                    return "OK: Sent '" + file_name + "' directly to StarNet PC " + dev->name;
+                }
+                return "ERR: StarNet push failed (HTTP " + std::to_string(st) + ")";
+            }
+            if (dev->protocol == "localsend" && dev->can_direct_push) {
+                if (FileShareClient::localsend_send_file(format_ipv4(dev->ipv4), dev->port,
+                                                         local_path, cfg_.node_name, st)) {
+                    return "OK: Sent '" + file_name + "' directly to LocalSend device " + dev->name;
+                }
+                return "ERR: LocalSend push failed (HTTP " + std::to_string(st) + ")";
+            }
+            return "ERR: Direct push not supported for protocol " + dev->protocol;
+        });
         file_share_.start(cfg_.file_share_port, cfg_.shares);
     }
     if (cfg_.enable_smb2) {
@@ -264,9 +337,13 @@ void ServiceHost::watchdog_loop() {
                 wans.push_back(iface);
             }
         }
-        // Continuous ARP Spoofing Guard on active default gateway(s)
-        if (!wans.empty()) {
+        // Continuous ARP Spoofing Guard + Universal LAN Device Radar feed
+        {
             auto arp_rows = hal_->list_arp_table();
+            uint32_t local_ip = wans.empty() ? 0 : wans.front().ipv4_addr;
+            for (const auto& row : arp_rows) {
+                discovery_.ingest_arp_entry(row.ipv4, format_mac(row.mac), local_ip);
+            }
             for (const auto& w : wans) {
                 auto new_alerts = security_guard_.inspect_arp_table(w.ipv4_gateway, arp_rows);
                 for (const auto& a : new_alerts) {
@@ -366,6 +443,113 @@ std::string ServiceHost::handle_control_command(const std::string& cmd) {
                 << "  shares=" << p.shares.size() << "  devices=" << p.devices.size() << "\n";
         }
         return oss.str();
+    }
+    auto pick_local_lan_ip = [this]() -> std::string {
+        auto ifaces = hal_->list_interfaces();
+        for (const auto& iface : ifaces) {
+            if (iface.kind != STARNET_ADAPTER_LOOPBACK && iface.oper_up && iface.ipv4_addr != 0) {
+                return format_ipv4(iface.ipv4_addr);
+            }
+        }
+        return "127.0.0.1";
+    };
+    auto refresh_arp_radar = [this]() {
+        uint32_t local_ip = 0;
+        for (const auto& iface : hal_->list_interfaces()) {
+            if (iface.kind != STARNET_ADAPTER_LOOPBACK && iface.oper_up && iface.ipv4_addr != 0) {
+                local_ip = iface.ipv4_addr;
+                break;
+            }
+        }
+        for (const auto& row : hal_->list_arp_table()) {
+            discovery_.ingest_arp_entry(row.ipv4, format_mac(row.mac), local_ip);
+        }
+    };
+    if (verb == "lan-devices-raw") {
+        refresh_arp_radar();
+        auto devs = discovery_.list_all_lan_devices();
+        std::ostringstream oss;
+        for (const auto& d : devs) {
+            oss << d.id << "|" << d.name << "|" << format_ipv4(d.ipv4) << "|"
+                << d.mac << "|" << d.vendor << "|" << d.device_type << "|"
+                << d.protocol << "|" << d.port << "|" << (d.can_direct_push ? 1 : 0) << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "lan-devices") {
+        refresh_arp_radar();
+        auto devs = discovery_.list_all_lan_devices();
+        uint16_t fport = file_share_.bound_port() ? file_share_.bound_port() : cfg_.file_share_port;
+        std::string lan_ip = pick_local_lan_ip();
+        std::ostringstream oss;
+        oss << "StarNet Universal LAN Radar (" << devs.size() << " device(s) detected)\n"
+            << "  Browser Drop URL : http://" << lan_ip << ":" << fport << "/drop\n";
+        if (devs.empty()) {
+            oss << "  (No other LAN devices seen yet — open /drop on any phone or PC to join instantly)\n";
+        } else {
+            for (const auto& d : devs) {
+                oss << "  [" << d.protocol << "] " << d.name
+                    << "  ip=" << format_ipv4(d.ipv4)
+                    << "  type=" << d.device_type
+                    << (d.vendor.empty() ? "" : ("  vendor=" + d.vendor))
+                    << (d.mac.empty() ? "" : ("  mac=" + d.mac))
+                    << (d.can_direct_push ? "  [direct-push]" : "  [qr-drop]") << "\n";
+            }
+        }
+        return oss.str();
+    }
+    if (verb == "drop-offer" || verb == "drop-offer-hex") {
+        std::string target_id, raw_path;
+        iss >> target_id;
+        if (verb == "drop-offer-hex") {
+            std::string hex_p;
+            iss >> hex_p;
+            raw_path = ipc_hex_decode(hex_p);
+        } else {
+            std::getline(iss, raw_path);
+            while (!raw_path.empty() && (raw_path.front() == ' ' || raw_path.front() == '\t')) raw_path.erase(raw_path.begin());
+        }
+        if (target_id.empty() || raw_path.empty()) {
+            return "ERR: usage: drop-offer <target_id|*> <local_file_path>\n";
+        }
+        auto offer = file_share_.create_drop_offer(raw_path, target_id, cfg_.node_name);
+        if (!offer.has_value()) {
+            return "ERR: Cannot read file for Instant Drop: " + raw_path + "\n";
+        }
+        uint16_t fport = file_share_.bound_port() ? file_share_.bound_port() : cfg_.file_share_port;
+        std::string lan_ip = pick_local_lan_ip();
+        std::string url = "http://" + lan_ip + ":" + std::to_string(fport) + "/drop/" + offer->token;
+        std::string qr_url = url + "/qr.svg";
+        return "OK|" + offer->token + "|" + url + "|" + qr_url + "|" + offer->file_name + "\n";
+    }
+    if (verb == "drop-list") {
+        auto offers = file_share_.list_drop_offers();
+        if (offers.empty()) return "No active Instant Drop links.\n";
+        uint16_t fport = file_share_.bound_port() ? file_share_.bound_port() : cfg_.file_share_port;
+        std::string lan_ip = pick_local_lan_ip();
+        std::ostringstream oss;
+        for (const auto& o : offers) {
+            oss << "  [" << o.token << "] " << o.file_name << " (" << o.size_bytes << " bytes)"
+                << "  target=" << o.target_device_id << "  downloads=" << o.downloads
+                << "  url=http://" << lan_ip << ":" << fport << "/drop/" << o.token << "\n";
+        }
+        return oss.str();
+    }
+    if (verb == "drop-clear") {
+        file_share_.clear_drop_offers();
+        return "OK: Cleared all Instant Drop offers.\n";
+    }
+    if (verb == "localsend-send-hex") {
+        std::string ip, port_s, hex_p;
+        iss >> ip >> port_s >> hex_p;
+        std::string path = ipc_hex_decode(hex_p);
+        uint16_t port = static_cast<uint16_t>(std::atoi(port_s.c_str()));
+        if (ip.empty() || port == 0 || path.empty()) return "ERR: invalid localsend-send-hex args\n";
+        int st = 0;
+        if (FileShareClient::localsend_send_file(ip, port, path, cfg_.node_name, st)) {
+            return "OK: Sent via LocalSend v2 to " + ip + ":" + std::to_string(port) + "\n";
+        }
+        return "ERR: LocalSend transfer failed (HTTP " + std::to_string(st) + ")\n";
     }
     if (verb == "leases") {
         auto leases = dhcp_.list_leases();

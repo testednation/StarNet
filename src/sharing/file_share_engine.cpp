@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstring>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 #ifdef STARNET_WINXP
@@ -299,6 +301,180 @@ bool drain_body(starnet_socket_t fd, uint64_t content_length, const std::string&
     return true;
 }
 
+uint64_t now_steady_sec() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+std::string random_short_token(size_t len = 8) {
+    static constexpr char kAlpha[] = "abcdefghjkmnpqrstuvwxyz23456789";
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::string out;
+    out.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(kAlpha[gen() % (sizeof(kAlpha) - 1)]);
+    }
+    return out;
+}
+
+std::string query_param(const std::string& qs, const std::string& key) {
+    std::string needle = key + "=";
+    size_t pos = 0;
+    while (pos < qs.size()) {
+        size_t amp = qs.find('&', pos);
+        if (amp == std::string::npos) amp = qs.size();
+        if (amp - pos >= needle.size() && qs.compare(pos, needle.size(), needle) == 0) {
+            return url_decode(qs.substr(pos + needle.size(), amp - pos - needle.size()));
+        }
+        pos = amp + 1;
+    }
+    return {};
+}
+
+std::string sanitize_basename(const std::string& raw, const std::string& fallback = "dropped_file.bin") {
+    std::string fname = raw;
+    auto slash = fname.find_last_of("\\/");
+    if (slash != std::string::npos) fname = fname.substr(slash + 1);
+    std::string clean;
+    for (char c : fname) {
+        if (c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' ||
+            static_cast<unsigned char>(c) < 32) continue;
+        clean.push_back(c);
+    }
+    if (clean.empty() || clean == "." || clean == "..") return fallback;
+    return clean;
+}
+
+std::string json_esc(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 0x20 && c < 0x7f) out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::string json_get_str(const std::string& json, const std::string& key, size_t start_pos = 0) {
+    std::string needle = "\"" + key + "\"";
+    auto pos = json.find(needle, start_pos);
+    if (pos == std::string::npos) return {};
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return {};
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return {};
+    ++pos;
+    std::string out;
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '\\' && pos < json.size()) {
+            char esc = json[pos++];
+            if (esc == 'n') out.push_back('\n');
+            else if (esc == 'r') out.push_back('\r');
+            else if (esc == 't') out.push_back('\t');
+            else out.push_back(esc);
+            continue;
+        }
+        if (c == '"') break;
+        out.push_back(c);
+    }
+    return out;
+}
+
+uint32_t get_peer_ipv4(starnet_socket_t fd) {
+    sockaddr_storage ss{};
+#ifdef _WIN32
+    int len = sizeof(ss);
+#else
+    socklen_t len = sizeof(ss);
+#endif
+    if (getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) return 0;
+    if (ss.ss_family == AF_INET) {
+        const auto* a4 = reinterpret_cast<const sockaddr_in*>(&ss);
+        return ntohl(a4->sin_addr.s_addr);
+    }
+    if (ss.ss_family == AF_INET6) {
+        const auto* a6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&a6->sin6_addr);
+        // Check IPv4-mapped IPv6 ::ffff:a.b.c.d
+        bool mapped = true;
+        for (int i = 0; i < 10; ++i) if (b[i] != 0) mapped = false;
+        if (mapped && b[10] == 0xFF && b[11] == 0xFF) {
+            return (static_cast<uint32_t>(b[12]) << 24) |
+                   (static_cast<uint32_t>(b[13]) << 16) |
+                   (static_cast<uint32_t>(b[14]) << 8) |
+                   static_cast<uint32_t>(b[15]);
+        }
+        // IPv6 loopback ::1
+        bool loop6 = true;
+        for (int i = 0; i < 15; ++i) if (b[i] != 0) loop6 = false;
+        if (loop6 && b[15] == 1) return 0x7F000001u;
+    }
+    return 0;
+}
+
+std::string render_qr_svg(const std::string& text, int px_size = 160) {
+    auto qr = QrCode::encode_text(text);
+    std::ostringstream svg;
+    int quiet = 2;
+    int dim = qr.empty() ? 25 : (qr.size + quiet * 2);
+    svg << "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 " << dim << " " << dim
+        << "' width='" << px_size << "' height='" << px_size << "' shape-rendering='crispEdges'>"
+        << "<rect width='100%' height='100%' fill='#ffffff'/>";
+    if (!qr.empty()) {
+        svg << "<path fill='#0d1117' d='";
+        for (int y = 0; y < qr.size; ++y) {
+            for (int x = 0; x < qr.size; ++x) {
+                if (qr.get(x, y)) {
+                    svg << "M" << (x + quiet) << "," << (y + quiet) << "h1v1h-1z";
+                }
+            }
+        }
+        svg << "'/>";
+    }
+    svg << "</svg>";
+    return svg.str();
+}
+
+bool stream_file_to_socket(starnet_socket_t fd, const std::string& local_path,
+                           const std::string& content_type, const std::string& extra_headers) {
+    std::ifstream in(local_path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return false;
+    auto end_pos = in.tellg();
+    if (end_pos < 0) return false;
+    uint64_t fsize = static_cast<uint64_t>(end_pos);
+    in.seekg(0, std::ios::beg);
+
+    std::ostringstream hdr;
+    hdr << "HTTP/1.1 200 OK\r\n"
+        << "Server: StarNet/" << STARNET_VERSION_STR << "\r\n"
+        << "Content-Type: " << content_type << "\r\n"
+        << "Content-Length: " << fsize << "\r\n"
+        << extra_headers
+        << "Connection: close\r\n\r\n";
+    std::string hstr = hdr.str();
+    if (!send_all(fd, hstr.data(), hstr.size())) return false;
+
+    char buf[65536];
+    uint64_t rem = fsize;
+    while (rem > 0 && in.good()) {
+        size_t chunk = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), rem));
+        in.read(buf, static_cast<std::streamsize>(chunk));
+        auto got = static_cast<size_t>(in.gcount());
+        if (got == 0) break;
+        if (!send_all(fd, buf, got)) return false;
+        rem -= got;
+    }
+    return true;
+}
+
 } // namespace
 
 FileShareEngine::~FileShareEngine() {
@@ -482,6 +658,79 @@ void FileShareEngine::set_clipboard_image(const std::string& png_bytes) {
     clipboard_image_ = png_bytes;
 }
 
+void FileShareEngine::set_lan_radar_provider(LanRadarJsonProvider fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    lan_radar_provider_ = std::move(fn);
+}
+
+void FileShareEngine::set_web_client_hello_handler(WebClientHelloHandler fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    web_client_hello_handler_ = std::move(fn);
+}
+
+void FileShareEngine::set_peer_forward_handler(PeerForwardHandler fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    peer_forward_handler_ = std::move(fn);
+}
+
+std::optional<DropOffer> FileShareEngine::create_drop_offer(const std::string& local_path,
+                                                            const std::string& target_device_id,
+                                                            const std::string& sender_name,
+                                                            const std::string& custom_display_name) {
+    std::ifstream probe(local_path, std::ios::binary | std::ios::ate);
+    if (!probe.is_open()) return std::nullopt;
+    auto sz = probe.tellg();
+    if (sz < 0) return std::nullopt;
+    probe.close();
+
+    DropOffer offer;
+    offer.token = random_short_token(8);
+    offer.file_name = sanitize_basename(custom_display_name.empty() ? local_path : custom_display_name);
+    offer.local_path = local_path;
+    offer.size_bytes = static_cast<uint64_t>(sz);
+    offer.target_device_id = target_device_id.empty() ? "*" : target_device_id;
+    offer.created_sec = now_steady_sec();
+
+    std::lock_guard<std::mutex> lk(mu_);
+    offer.sender_name = sender_name.empty() ? device_hostname_ : sender_name;
+    // Prune offers older than 2 hours
+    uint64_t now_s = offer.created_sec;
+    for (auto it = drop_offers_.begin(); it != drop_offers_.end(); ) {
+        if (now_s > it->second.created_sec + 7200) it = drop_offers_.erase(it);
+        else ++it;
+    }
+    drop_offers_[offer.token] = offer;
+    return offer;
+}
+
+std::vector<DropOffer> FileShareEngine::list_drop_offers(const std::string& for_device_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<DropOffer> out;
+    uint64_t now_s = now_steady_sec();
+    for (const auto& [tok, o] : drop_offers_) {
+        if (now_s > o.created_sec + 7200) continue;
+        if (for_device_id.empty() || o.target_device_id == "*" ||
+            o.target_device_id == for_device_id ||
+            o.target_device_id == ("web:" + for_device_id)) {
+            out.push_back(o);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const DropOffer& a, const DropOffer& b) {
+        return a.created_sec > b.created_sec;
+    });
+    return out;
+}
+
+bool FileShareEngine::remove_drop_offer(const std::string& token) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return drop_offers_.erase(token) > 0;
+}
+
+void FileShareEngine::clear_drop_offers() {
+    std::lock_guard<std::mutex> lk(mu_);
+    drop_offers_.clear();
+}
+
 std::optional<std::string> FileShareEngine::resolve_safe_path(const std::string& share_name,
                                                               const std::string& rel_path,
                                                               bool& out_read_only) const {
@@ -605,33 +854,423 @@ void FileShareEngine::handle_client(UniqueSocket client) {
         return it != headers.end() && it->second == req_pin;
     };
 
-    // Inline SVG QR Code endpoint (/_starnet/qr.svg) for 1-tap phone scan
+    // Inline SVG QR Code endpoint (/_starnet/qr.svg?path=/drop) for 1-tap phone scan
     if (url_path == "/_starnet/qr.svg" || url_path == "/__starnet/qr.svg") {
         std::string host_hdr;
         auto hit = headers.find("host");
         if (hit != headers.end() && !hit->second.empty()) host_hdr = hit->second;
         else host_hdr = "127.0.0.1:" + std::to_string(bound_port_.load());
-        std::string target_url = "http://" + host_hdr + "/_starnet/";
-        auto qr = QrCode::encode_text(target_url);
-        std::ostringstream svg;
-        int quiet = 2;
-        int dim = qr.empty() ? 25 : (qr.size + quiet * 2);
-        svg << "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 " << dim << " " << dim
-            << "' width='136' height='136' shape-rendering='crispEdges'>"
-            << "<rect width='100%' height='100%' fill='#ffffff'/>";
-        if (!qr.empty()) {
-            svg << "<path fill='#0d1117' d='";
-            for (int y = 0; y < qr.size; ++y) {
-                for (int x = 0; x < qr.size; ++x) {
-                    if (qr.get(x, y)) {
-                        svg << "M" << (x + quiet) << "," << (y + quiet) << "h1v1h-1z";
-                    }
+        std::string sub = query_param(query_str, "path");
+        if (sub.empty() || sub[0] != '/') sub = "/drop";
+        std::string target_url = "http://" + host_hdr + sub;
+        send_http_response(client.get(), 200, "OK", "image/svg+xml", render_qr_svg(target_url, 152));
+        return;
+    }
+
+    // =========================================================================
+    // LocalSend v2 HTTP Receiver (/api/localsend/v2/info, prepare-upload, upload, cancel)
+    // Allows any iOS/Android/macOS/Linux/Windows LocalSend app on the LAN to send directly!
+    // =========================================================================
+    if (url_path == "/api/localsend/v2/info" && method == "GET") {
+        std::string hname, uid;
+        { std::lock_guard<std::mutex> lk(mu_); hname = device_hostname_; uid = device_uuid_; }
+        std::string body = "{\"alias\":\"" + json_esc(hname) +
+                           "\",\"version\":\"2.1\",\"deviceModel\":\"StarNet\",\"deviceType\":\"desktop\""
+                           ",\"fingerprint\":\"" + json_esc(uid) + "\",\"download\":true}";
+        send_http_response(client.get(), 200, "OK", "application/json", body);
+        return;
+    }
+
+    if (url_path == "/api/localsend/v2/prepare-upload" && method == "POST") {
+        if (!read_remaining_body(client.get(), content_length, 262144, initial_body)) {
+            send_http_response(client.get(), 400, "Bad Request", "application/json", "{\"error\":\"bad body\"}");
+            return;
+        }
+        // Extract each file entry's id & fileName from LocalSend v2 JSON payload
+        LocalSendSession sess;
+        sess.session_id = random_short_token(12);
+        sess.created_sec = now_steady_sec();
+        size_t fpos = initial_body.find("\"files\"");
+        if (fpos != std::string::npos) {
+            size_t scan = fpos;
+            while ((scan = initial_body.find("\"fileName\"", scan)) != std::string::npos) {
+                // Find the enclosing object start to look for "id"
+                size_t obj_start = initial_body.rfind('{', scan);
+                std::string fid = (obj_start != std::string::npos) ? json_get_str(initial_body, "id", obj_start) : "";
+                std::string fname = json_get_str(initial_body, "fileName", scan);
+                if (fid.empty()) fid = "file_" + std::to_string(sess.file_names.size() + 1);
+                if (!fname.empty()) {
+                    std::string tok = random_short_token(12);
+                    sess.file_names[fid] = sanitize_basename(fname);
+                    sess.file_tokens[fid] = tok;
+                }
+                scan += 10;
+            }
+        }
+        if (sess.file_names.empty()) {
+            send_http_response(client.get(), 400, "Bad Request", "application/json", "{\"error\":\"no files\"}");
+            return;
+        }
+        std::ostringstream resp;
+        resp << "{\"sessionId\":\"" << sess.session_id << "\",\"files\":{";
+        bool first = true;
+        for (const auto& [fid, tok] : sess.file_tokens) {
+            if (!first) resp << ",";
+            first = false;
+            resp << "\"" << json_esc(fid) << "\":\"" << tok << "\"";
+        }
+        resp << "}}";
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            localsend_sessions_[sess.session_id] = std::move(sess);
+        }
+        send_http_response(client.get(), 200, "OK", "application/json", resp.str());
+        return;
+    }
+
+    if (url_path == "/api/localsend/v2/upload" && method == "POST") {
+        std::string sid = query_param(query_str, "sessionId");
+        std::string fid = query_param(query_str, "fileId");
+        std::string tok = query_param(query_str, "token");
+        std::string clean_name;
+        ShareFolderConfig target_share{};
+        bool found_rw = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto sit = localsend_sessions_.find(sid);
+            if (sit == localsend_sessions_.end()) {
+                send_http_response(client.get(), 403, "Forbidden", "text/plain", "Unknown session\n");
+                return;
+            }
+            auto tit = sit->second.file_tokens.find(fid);
+            if (tit == sit->second.file_tokens.end() || tit->second != tok) {
+                send_http_response(client.get(), 403, "Forbidden", "text/plain", "Invalid token\n");
+                return;
+            }
+            clean_name = sit->second.file_names[fid];
+            for (const auto& [sname, scfg] : shares_) {
+                if (!scfg.read_only && !scfg.path.empty()) {
+                    target_share = scfg;
+                    found_rw = true;
+                    break;
                 }
             }
-            svg << "'/>";
         }
-        svg << "</svg>";
-        send_http_response(client.get(), 200, "OK", "image/svg+xml", svg.str());
+        if (!found_rw) {
+            send_http_response(client.get(), 403, "Forbidden", "text/plain", "No writable share configured\n");
+            return;
+        }
+        bool is_ro = false;
+        auto resolved = resolve_safe_path(target_share.name, clean_name, is_ro);
+        if (!resolved.has_value() || is_ro) {
+            send_http_response(client.get(), 403, "Forbidden", "text/plain", "Invalid filename\n");
+            return;
+        }
+        std::ofstream out_f(*resolved, std::ios::binary | std::ios::trunc);
+        if (!out_f.good() || !stream_body_to_file(client.get(), content_length, initial_body, out_f)) {
+            send_http_response(client.get(), 500, "Internal Server Error", "text/plain", "Write failed\n");
+            return;
+        }
+        log_info("LocalSend", "Received '" + clean_name + "' (" + std::to_string(content_length) + " bytes) -> " + target_share.name);
+        send_http_response(client.get(), 200, "OK", "application/json", "{\"ok\":true}");
+        return;
+    }
+
+    if (url_path == "/api/localsend/v2/cancel" && method == "POST") {
+        std::string sid = query_param(query_str, "sessionId");
+        { std::lock_guard<std::mutex> lk(mu_); localsend_sessions_.erase(sid); }
+        send_http_response(client.get(), 200, "OK", "application/json", "{\"ok\":true}");
+        return;
+    }
+
+    // =========================================================================
+    // StarNet Drop: AirDrop / Snapdrop-style Universal LAN Device Radar & Drag-and-Drop
+    // =========================================================================
+    if (url_path == "/_starnet/drop/hello" && method == "POST") {
+        if (!read_remaining_body(client.get(), content_length, 4096, initial_body)) {
+            send_http_response(client.get(), 400, "Bad Request", "application/json", "{\"ok\":false}");
+            return;
+        }
+        std::string cid = query_param(query_str, "cid");
+        std::string name = query_param(query_str, "name");
+        std::string dtype = query_param(query_str, "type");
+        if (cid.empty()) cid = json_get_str(initial_body, "cid");
+        if (name.empty()) name = json_get_str(initial_body, "name");
+        if (dtype.empty()) dtype = json_get_str(initial_body, "type");
+        uint32_t peer_ip = get_peer_ipv4(client.get());
+        WebClientHelloHandler h;
+        { std::lock_guard<std::mutex> lk(mu_); h = web_client_hello_handler_; }
+        if (h && !cid.empty()) {
+            h(cid, name, peer_ip, dtype);
+        }
+        send_http_response(client.get(), 200, "OK", "application/json",
+                           "{\"ok\":true,\"ip\":\"" + format_ipv4(peer_ip) + "\"}");
+        return;
+    }
+
+    if (url_path == "/_starnet/drop/radar" && method == "GET") {
+        std::string cid = query_param(query_str, "cid");
+        std::string hname;
+        LanRadarJsonProvider radar_fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            hname = device_hostname_;
+            radar_fn = lan_radar_provider_;
+        }
+        std::string devices_json = radar_fn ? radar_fn() : "[]";
+        auto offers = list_drop_offers(cid);
+        std::ostringstream out;
+        out << "{\"host\":\"" << json_esc(hname) << "\",\"port\":" << bound_port_.load()
+            << ",\"devices\":" << devices_json << ",\"offers\":[";
+        for (size_t i = 0; i < offers.size(); ++i) {
+            if (i > 0) out << ",";
+            const auto& o = offers[i];
+            out << "{\"token\":\"" << json_esc(o.token)
+                << "\",\"name\":\"" << json_esc(o.file_name)
+                << "\",\"size\":" << o.size_bytes
+                << ",\"sender\":\"" << json_esc(o.sender_name)
+                << "\",\"target\":\"" << json_esc(o.target_device_id)
+                << "\",\"downloads\":" << o.downloads
+                << ",\"url\":\"/drop/" << json_esc(o.token)
+                << "\",\"qr\":\"/drop/" << json_esc(o.token) << "/qr.svg\"}";
+        }
+        out << "]}";
+        send_http_response(client.get(), 200, "OK", "application/json", out.str());
+        return;
+    }
+
+    if (url_path == "/_starnet/drop/dismiss" && method == "POST") {
+        std::string tok = query_param(query_str, "token");
+        bool removed = remove_drop_offer(tok);
+        send_http_response(client.get(), 200, "OK", "application/json",
+                           removed ? "{\"ok\":true}" : "{\"ok\":false}");
+        return;
+    }
+
+    if (url_path == "/_starnet/drop/send" && (method == "POST" || method == "PUT")) {
+        if (!check_pin()) {
+            send_http_response(client.get(), 401, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"Invalid StarNet PIN\"}");
+            return;
+        }
+        std::string target_id = query_param(query_str, "to");
+        std::string sender = query_param(query_str, "from");
+        std::string clean_name = sanitize_basename(query_param(query_str, "name"));
+
+        ShareFolderConfig target_share{};
+        bool found_rw = false;
+        PeerForwardHandler fwd_fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fwd_fn = peer_forward_handler_;
+            for (const auto& [sname, scfg] : shares_) {
+                if (!scfg.read_only && !scfg.path.empty()) {
+                    target_share = scfg;
+                    found_rw = true;
+                    break;
+                }
+            }
+        }
+        if (!found_rw) {
+            send_http_response(client.get(), 403, "Forbidden", "application/json", "{\"ok\":false,\"error\":\"No writable share configured\"}");
+            return;
+        }
+        bool is_ro = false;
+        auto resolved = resolve_safe_path(target_share.name, clean_name, is_ro);
+        if (!resolved.has_value() || is_ro) {
+            send_http_response(client.get(), 403, "Forbidden", "application/json", "{\"ok\":false,\"error\":\"Invalid filename\"}");
+            return;
+        }
+        std::ofstream out_f(*resolved, std::ios::binary | std::ios::trunc);
+        if (!out_f.good() || !stream_body_to_file(client.get(), content_length, initial_body, out_f)) {
+            send_http_response(client.get(), 500, "Internal Server Error", "application/json", "{\"ok\":false,\"error\":\"Upload failed\"}");
+            return;
+        }
+        out_f.close();
+
+        // Route based on target device:
+        // 1) "self" or empty -> saved directly into this PC's share
+        if (target_id.empty() || target_id == "self") {
+            std::string body = "{\"ok\":true,\"mode\":\"saved\",\"message\":\"Saved '" +
+                               json_esc(clean_name) + "' to " + json_esc(target_share.name) + "\"}";
+            send_http_response(client.get(), 201, "Created", "application/json", body);
+            return;
+        }
+        // 2) Remote StarNet PC ("starnet:...") or LocalSend device ("ls:...") -> forward directly!
+        if ((target_id.rfind("starnet:", 0) == 0 || target_id.rfind("ls:", 0) == 0) && fwd_fn) {
+            std::string fwd_res = fwd_fn(target_id, *resolved, clean_name);
+            bool ok = (fwd_res.rfind("OK", 0) == 0);
+            std::string body = std::string("{\"ok\":") + (ok ? "true" : "false") +
+                               ",\"mode\":\"forwarded\",\"message\":\"" + json_esc(fwd_res) + "\"}";
+            send_http_response(client.get(), ok ? 201 : 502, ok ? "Created" : "Bad Gateway", "application/json", body);
+            return;
+        }
+        // 3) Live Web-Drop browser ("web:..."), passive LAN device ("lan:..."), or broadcast ("*") -> create Instant Drop Offer + QR!
+        std::string offer_target = (target_id.rfind("web:", 0) == 0) ? target_id : "*";
+        auto offer = create_drop_offer(*resolved, offer_target, sender.empty() ? "LAN Device" : sender, clean_name);
+        if (!offer.has_value()) {
+            send_http_response(client.get(), 500, "Internal Server Error", "application/json", "{\"ok\":false,\"error\":\"Drop offer creation failed\"}");
+            return;
+        }
+        std::string body = "{\"ok\":true,\"mode\":\"drop\",\"token\":\"" + json_esc(offer->token) +
+                           "\",\"url\":\"/drop/" + json_esc(offer->token) +
+                           "\",\"qr\":\"/drop/" + json_esc(offer->token) + "/qr.svg"
+                           "\",\"message\":\"Ready to download on target device!\"}";
+        send_http_response(client.get(), 201, "Created", "application/json", body);
+        return;
+    }
+
+    // Instant Drop download & per-offer QR code: GET /drop/<token> and GET /drop/<token>/qr.svg
+    if (url_path.rfind("/drop/", 0) == 0 && url_path.size() > 6 && (method == "GET" || method == "HEAD")) {
+        std::string rest = url_path.substr(6);
+        bool want_qr = false;
+        std::string token = rest;
+        if (rest.size() > 7 && rest.substr(rest.size() - 7) == "/qr.svg") {
+            want_qr = true;
+            token = rest.substr(0, rest.size() - 7);
+        }
+        DropOffer found{};
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = drop_offers_.find(token);
+            if (it != drop_offers_.end()) {
+                found = it->second;
+                if (!want_qr && method == "GET") it->second.downloads++;
+                ok = true;
+            }
+        }
+        if (!ok) {
+            send_http_response(client.get(), 404, "Not Found", "text/plain", "Drop link expired or not found.\n");
+            return;
+        }
+        if (want_qr) {
+            std::string host_hdr;
+            auto hit = headers.find("host");
+            if (hit != headers.end() && !hit->second.empty()) host_hdr = hit->second;
+            else host_hdr = "127.0.0.1:" + std::to_string(bound_port_.load());
+            std::string dl_url = "http://" + host_hdr + "/drop/" + token;
+            send_http_response(client.get(), 200, "OK", "image/svg+xml", render_qr_svg(dl_url, 180));
+            return;
+        }
+        std::string disp = "Content-Disposition: attachment; filename=\"" + found.file_name + "\"\r\n";
+        if (method == "HEAD") {
+            send_http_response(client.get(), 200, "OK", "application/octet-stream", "",
+                               disp + "Content-Length: " + std::to_string(found.size_bytes) + "\r\n");
+            return;
+        }
+        if (!stream_file_to_socket(client.get(), found.local_path, "application/octet-stream", disp)) {
+            send_http_response(client.get(), 404, "Not Found", "text/plain", "File no longer available on host.\n");
+        }
+        return;
+    }
+
+    // Dedicated AirDrop / Snapdrop-style Universal LAN File Drop UI (GET /drop)
+    if (url_path == "/drop" || url_path == "/drop/") {
+        std::string host_name;
+        { std::lock_guard<std::mutex> lk(mu_); host_name = device_hostname_; }
+        std::string html =
+            "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>StarNet Drop — " + xml_escape(host_name) + "</title>"
+            "<style>"
+            "body{margin:0;background:radial-gradient(circle at top,#13233a 0%,#0d1117 60%);color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh;padding:18px;box-sizing:border-box}"
+            ".wrap{max-width:960px;margin:0 auto}"
+            ".top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:18px}"
+            ".brand{font-size:20px;font-weight:700;display:flex;align-items:center;gap:8px}"
+            ".pill{background:#1f6feb;color:#fff;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}"
+            ".nav a{color:#58a6ff;text-decoration:none;margin-left:12px;font-size:13px}"
+            ".me{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#161b22cc;border:1px solid #30363d;border-radius:12px;padding:10px 14px;margin-bottom:16px}"
+            ".me input{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:6px 10px;font-size:13px}"
+            ".inbox{display:none;background:linear-gradient(135deg,#132f22,#161b22);border:1px solid #2ea043;border-radius:12px;padding:14px;margin-bottom:16px}"
+            ".offer{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px;background:#0d1117aa;border-radius:8px;margin-top:8px}"
+            ".btn{background:#238636;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:13px;font-weight:600;text-decoration:none;display:inline-block}"
+            ".btn.sec{background:#30363d}"
+            ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}"
+            ".dev{background:#161b22;border:2px dashed #30363d;border-radius:14px;padding:18px 14px;text-align:center;cursor:pointer;transition:.15s;position:relative}"
+            ".dev:hover,.dev.over{border-color:#58a6ff;background:#16253b;transform:translateY(-2px)}"
+            ".dev.direct{border-style:solid;border-color:#23863688}"
+            ".ico{font-size:34px;line-height:1.1;margin-bottom:6px}"
+            ".dname{font-weight:700;font-size:15px;margin-bottom:4px;word-break:break-word}"
+            ".dmeta{font-size:12px;color:#8b949e;margin-bottom:8px}"
+            ".tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:#21262d;color:#79c0ff}"
+            ".tag.live{background:#1b4721;color:#56d364}"
+            ".bar{height:6px;background:#21262d;border-radius:99px;overflow:hidden;margin-top:10px;display:none}"
+            ".bar>div{height:100%;background:#58a6ff;width:0%;transition:width .1s}"
+            ".qrbox{margin-top:20px;background:#161b22;border:1px solid #30363d;border-radius:14px;padding:16px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}"
+            ".toast{position:fixed;bottom:18px;right:18px;background:#1f6feb;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;display:none;box-shadow:0 8px 24px #0008;z-index:99}"
+            "</style></head><body><div class=wrap>"
+            "<div class=top><div class=brand><span>&#128225; StarNet Drop</span><span class=pill>v" STARNET_VERSION_STR "</span></div>"
+            "<div class=nav><a href='/_starnet/'>Control Panel</a><a href='/'>Browse Shares</a></div></div>"
+            "<div class=me><span><strong>You:</strong></span>"
+            "<input id=myname value='' placeholder='Your device name'>"
+            "<input id=pin type=password placeholder='Pairing PIN (optional)' style='width:155px'>"
+            "<span id=status style='font-size:12px;color:#8b949e;margin-left:auto'>Scanning local network...</span></div>"
+            "<div id=inbox class=inbox><div style='font-weight:700;color:#56d364'>&#128229; Incoming Files Ready to Download</div><div id=offers></div></div>"
+            "<div id=grid class=grid></div>"
+            "<div id=shareqr class=qrbox style='display:none'></div>"
+            "<div class=qrbox><img src='/_starnet/qr.svg?path=/drop' width=124 height=124 style='border-radius:8px;border:1px solid #30363d'>"
+            "<div><h3 style='margin:0 0 6px;color:#58a6ff'>Connect Any Phone, Tablet, Mac, or PC</h3>"
+            "<div style='font-size:13px;color:#8b949e;line-height:1.5'>Scan this QR code with any device on your Wi-Fi — no app install needed.<br>"
+            "Drag &amp; drop files onto any device card above (or tap a card on mobile) to send immediately.</div></div></div>"
+            "<input id=fpick type=file multiple style='display:none'>"
+            "</div><div id=toast class=toast></div>"
+            "<script>"
+            "const cid=localStorage.getItem('sn_cid')||('c'+Math.random().toString(36).slice(2,10));localStorage.setItem('sn_cid',cid);"
+            "function guessName(){const u=navigator.userAgent;if(/iPhone/i.test(u))return 'iPhone (Browser)';if(/iPad/i.test(u))return 'iPad (Browser)';"
+            "if(/Android/i.test(u))return 'Android Phone';if(/Macintosh/i.test(u))return 'Mac (Browser)';if(/Windows/i.test(u))return 'Windows (Browser)';return 'LAN Browser';}"
+            "function guessType(){const u=navigator.userAgent;if(/iPhone|iPad|Android|Mobile/i.test(u))return 'Phone/Browser';return 'Browser';}"
+            "const nameEl=document.getElementById('myname');nameEl.value=localStorage.getItem('sn_name')||guessName();"
+            "nameEl.onchange=()=>{localStorage.setItem('sn_name',nameEl.value);sayHello();};"
+            "let pickTarget='self';const fpick=document.getElementById('fpick');"
+            "fpick.onchange=()=>{if(fpick.files.length)sendFiles(pickTarget,fpick.files);fpick.value='';};"
+            "function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.style.display='block';clearTimeout(t._tm);t._tm=setTimeout(()=>t.style.display='none',4000);}"
+            "function fmtSz(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';if(b<1073741824)return (b/1048576).toFixed(1)+' MB';return (b/1073741824).toFixed(2)+' GB';}"
+            "function iconFor(d){if(d.protocol==='self'||d.protocol==='starnet')return '&#128187;';if(d.protocol==='web-drop'||d.type==='Phone'||d.type==='Phone/Browser')return '&#128241;';"
+            "if(d.protocol==='localsend')return '&#128225;';if(d.type==='Apple')return '&#127822;';if(d.type==='Printer')return '&#128424;';if(d.type==='NAS')return '&#128452;';return '&#128421;';}"
+            "async function sayHello(){try{await fetch('/_starnet/drop/hello?cid='+encodeURIComponent(cid)+'&name='+encodeURIComponent(nameEl.value)+'&type='+encodeURIComponent(guessType()),{method:'POST'});}catch(e){}}"
+            "function sendFiles(targetId,files){"
+            "const card=document.querySelector('[data-id=\"'+CSS.escape(targetId)+'\"]');const bar=card?card.querySelector('.bar'):null;const fill=bar?bar.firstElementChild:null;"
+            "if(bar){bar.style.display='block';fill.style.width='5%';}"
+            "(async()=>{let lastQr=null;for(let i=0;i<files.length;i++){const f=files[i];"
+            "await new Promise((res,rej)=>{const x=new XMLHttpRequest();"
+            "x.open('POST','/_starnet/drop/send?to='+encodeURIComponent(targetId)+'&name='+encodeURIComponent(f.name)+'&from='+encodeURIComponent(nameEl.value));"
+            "const p=document.getElementById('pin').value;if(p)x.setRequestHeader('X-StarNet-Pin',p);"
+            "x.upload.onprogress=e=>{if(fill&&e.lengthComputable){fill.style.width=Math.round(((i+e.loaded/e.total)/files.length)*100)+'%';}};"
+            "x.onload=()=>{try{const j=JSON.parse(x.responseText);toast(j.message||('Sent '+f.name));if(j.qr)lastQr=j;}catch(e){toast('Sent '+f.name);}res();};"
+            "x.onerror=()=>{toast('Transfer failed for '+f.name);res();};x.send(f);});}"
+            "if(bar)setTimeout(()=>{bar.style.display='none';fill.style.width='0%';},800);"
+            "if(lastQr){const q=document.getElementById('shareqr');q.style.display='flex';"
+            "q.innerHTML='<img src=\"'+lastQr.qr+'\" width=124 height=124 style=\"border-radius:8px\"><div><h3 style=\"margin:0 0 6px;color:#56d364\">Instant Drop Link Ready!</h3>"
+            "<div style=\"font-size:13px;color:#8b949e;margin-bottom:8px\">Target device can tap its popup or scan this QR code to download immediately:</div>"
+            "<a class=btn href=\"'+lastQr.url+'\">Download ('+location.origin+lastQr.url+')</a></div>';}"
+            "poll();})();}"
+            "async function dismissOffer(tok){await fetch('/_starnet/drop/dismiss?token='+encodeURIComponent(tok),{method:'POST'});poll();}"
+            "function mkCard(d){const el=document.createElement('div');el.className='dev'+(d.direct?' direct':'');el.dataset.id=d.id;"
+            "const badge=d.direct?'<span class=\"tag live\">'+d.badge+'</span>':'<span class=tag>'+d.badge+'</span>';"
+            "el.innerHTML='<div class=ico>'+iconFor(d)+'</div><div class=dname></div><div class=dmeta></div>'+badge+'<div class=bar><div></div></div>';"
+            "el.querySelector('.dname').textContent=d.name;el.querySelector('.dmeta').textContent=(d.ip||'')+(d.vendor?' · '+d.vendor:'');"
+            "el.onclick=()=>{pickTarget=d.id;fpick.click();};"
+            "el.ondragover=e=>{e.preventDefault();el.classList.add('over');};"
+            "el.ondragleave=()=>el.classList.remove('over');"
+            "el.ondrop=e=>{e.preventDefault();el.classList.remove('over');if(e.dataTransfer.files.length)sendFiles(d.id,e.dataTransfer.files);};return el;}"
+            "async function poll(){try{const r=await fetch('/_starnet/drop/radar?cid='+encodeURIComponent(cid));const data=await r.json();"
+            "const g=document.getElementById('grid');g.innerHTML='';"
+            "const list=[{id:'self',name:data.host+' (This PC)',ip:location.hostname,vendor:'StarNet Host',protocol:'self',type:'StarNet',direct:true,badge:'Drop -> Save to PC'}];"
+            "for(const d of data.devices){if(d.id==='web:'+cid)continue;list.push(d);}"
+            "list.push({id:'*',name:'Anyone via QR / Link',ip:'Instant Drop',vendor:'Zero-Install Share',protocol:'qr',type:'Phone',direct:true,badge:'Generate QR Link'});"
+            "for(const d of list)g.appendChild(mkCard(d));"
+            "document.getElementById('status').textContent=list.length+' drop targets on LAN';"
+            "const inb=document.getElementById('inbox');const ofs=document.getElementById('offers');"
+            "if(data.offers&&data.offers.length){inb.style.display='block';ofs.innerHTML='';"
+            "for(const o of data.offers){const row=document.createElement('div');row.className='offer';"
+            "const info=document.createElement('div');info.innerHTML='<strong></strong><div style=\"font-size:12px;color:#8b949e\"></div>';"
+            "info.querySelector('strong').textContent=o.name+' ('+fmtSz(o.size)+')';info.querySelector('div').textContent='From '+o.sender;"
+            "const act=document.createElement('div');act.style.display='flex';act.style.gap='8px';"
+            "act.innerHTML='<a class=btn href=\"'+o.url+'\">Download</a><button class=\"btn sec\" onclick=\"dismissOffer(\\''+o.token+'\\')\">Dismiss</button>';"
+            "row.appendChild(info);row.appendChild(act);ofs.appendChild(row);}}else{inb.style.display='none';}"
+            "}catch(e){}}"
+            "sayHello();poll();setInterval(()=>{sayHello();poll();},2500);"
+            "</script></body></html>";
+        send_http_response(client.get(), 200, "OK", "text/html; charset=utf-8", html);
         return;
     }
 
@@ -641,22 +1280,7 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             send_http_response(client.get(), 401, "Unauthorized", "text/plain", "Invalid StarNet PIN\n");
             return;
         }
-        std::string fname = "dropped_file.bin";
-        auto npos = query_str.find("name=");
-        if (npos != std::string::npos) {
-            auto nend = query_str.find('&', npos + 5);
-            fname = url_decode(query_str.substr(npos + 5, nend == std::string::npos ? std::string::npos : (nend - npos - 5)));
-        }
-        // Sanitize basename (strip any path separators or traversal)
-        auto slash = fname.find_last_of("\\/");
-        if (slash != std::string::npos) fname = fname.substr(slash + 1);
-        std::string clean_name;
-        for (char c : fname) {
-            if (c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' ||
-                static_cast<unsigned char>(c) < 32) continue;
-            clean_name.push_back(c);
-        }
-        if (clean_name.empty() || clean_name == "." || clean_name == "..") clean_name = "dropped_file.bin";
+        std::string clean_name = sanitize_basename(query_param(query_str, "name"));
 
         ShareFolderConfig target_share{};
         bool found_rw = false;
@@ -707,15 +1331,18 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             ".row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center}"
             ".drop{border:2px dashed #30363d;border-radius:8px;padding:16px;text-align:center;cursor:pointer;background:#0d1117;margin-bottom:8px;font-size:13px;color:#8b949e}"
             ".drop.over{border-color:#58a6ff;color:#e6edf3;background:#13233a}"
-            "button{background:#238636;color:#fff;border:0;border-radius:6px;padding:7px 12px;cursor:pointer;font-size:13px;font-weight:600}"
-            "button.sec{background:#30363d}button:hover{opacity:.9}input,textarea{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 10px;font-family:inherit}"
+            "button,.cta{background:#238636;color:#fff;border:0;border-radius:6px;padding:7px 12px;cursor:pointer;font-size:13px;font-weight:600;text-decoration:none;display:inline-block}"
+            "button.sec{background:#30363d}button:hover,.cta:hover{opacity:.9}input,textarea{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 10px;font-family:inherit}"
             "textarea{width:100%;box-sizing:border-box;min-height:64px;margin-bottom:8px}"
             "a{color:#58a6ff;text-decoration:none}</style></head><body>"
             "<div class=hdr><div><strong>StarNet Control Panel</strong> &middot; " + xml_escape(host_name) + "</div>"
-            "<div><span class=badge>v" STARNET_VERSION_STR "</span> &nbsp;<a href='/'>Browse Shares &rarr;</a></div></div>"
+            "<div style='display:flex;align-items:center;gap:10px'><span class=badge>v" STARNET_VERSION_STR "</span>"
+            "<a class=cta href='/drop'>&#128225; StarNet Drop (Any Device) &rarr;</a>"
+            "<a href='/'>Browse Shares &rarr;</a></div></div>"
             "<div class=row>"
             "<input id=pin placeholder='Pairing PIN (optional)' type=password>"
             "<button onclick='refreshAll()'>Refresh</button>"
+            "<button class=sec onclick=\"runCmd('lan-devices','peers')\">Scan LAN Devices</button>"
             "<button class=sec onclick=\"runCmd('wifi-scan','wifi')\">Scan Wi-Fi</button>"
             "<button class=sec onclick=\"runCmd('wifi-channels','wifi')\">Channels</button>"
             "<button class=sec onclick=\"runCmd('wifi-test-hardware','status')\">HW Test</button>"
@@ -727,7 +1354,7 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             "<div class=grid>"
             "<div class=card><h3>Phone-to-PC File Drop &amp; QR</h3>"
             "<div style='display:flex;gap:12px;align-items:center;flex-wrap:wrap'>"
-            "<img src='/_starnet/qr.svg' alt='Scan QR' style='border-radius:6px;border:1px solid #30363d;width:112px;height:112px'>"
+            "<img src='/_starnet/qr.svg?path=/drop' alt='Scan QR' style='border-radius:6px;border:1px solid #30363d;width:112px;height:112px'>"
             "<div style='flex:1;min-width:170px'>"
             "<div id=drop class=drop onclick=\"document.getElementById('fup').click()\">Drop files here or tap to upload to PC Share</div>"
             "<input id=fup type=file multiple style='display:none' onchange='uploadFiles(this.files)'>"
@@ -740,7 +1367,7 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             "<div class=card><h3>Security Guard (Rogue AP / ARP)</h3><pre id=sec>Loading...</pre></div>"
             "<div class=card><h3>Detected Adapters</h3><pre id=adapters>Loading...</pre></div>"
             "<div class=card><h3>Wi-Fi Networks</h3><pre id=wifi>Loading...</pre></div>"
-            "<div class=card><h3>Peers &amp; Shares</h3><pre id=peers>Loading...</pre></div>"
+            "<div class=card><h3>All LAN Devices &amp; Peers</h3><pre id=peers>Loading...</pre></div>"
             "</div>"
             "<script>"
             "function hdrs(ct){const h={};if(ct)h['Content-Type']=ct;const p=document.getElementById('pin').value;if(p)h['X-StarNet-Pin']=p;return h;}"
@@ -753,7 +1380,7 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             "async function pullClip(){const r=await fetch('/__starnet/clipboard',{headers:hdrs()});document.getElementById('clip').value=await r.text();}"
             "const dz=document.getElementById('drop');dz.ondragover=e=>{e.preventDefault();dz.classList.add('over');};"
             "dz.ondragleave=()=>dz.classList.remove('over');dz.ondrop=e=>{e.preventDefault();dz.classList.remove('over');uploadFiles(e.dataTransfer.files);};"
-            "function refreshAll(){runCmd('status','status');runCmd('security-alerts','sec');runCmd('adapters','adapters');runCmd('wifi-scan','wifi');runCmd('peers','peers');}"
+            "function refreshAll(){runCmd('status','status');runCmd('security-alerts','sec');runCmd('adapters','adapters');runCmd('wifi-scan','wifi');runCmd('lan-devices','peers');}"
             "refreshAll();</script></body></html>";
         send_http_response(client.get(), 200, "OK", "text/html; charset=utf-8", html);
         return;
@@ -780,6 +1407,7 @@ void FileShareEngine::handle_client(UniqueSocket client) {
             while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n' || cmd.back() == ' ')) cmd.pop_back();
             std::string verb = cmd.substr(0, cmd.find(' '));
             bool allowed = (verb == "status" || verb == "adapters" || verb == "peers" || verb == "shares" ||
+                            verb == "lan-devices" || verb == "drop-list" ||
                             verb == "wifi-scan" || verb == "wifi-diag" || verb == "wifi-mode" || verb == "wifi-channels" ||
                             verb == "wifi-test-hardware" || verb == "security-alerts" || verb == "security-status" ||
                             verb == "dns-list" || verb == "adblock-status" || verb == "adblock-on" || verb == "adblock-off" ||
@@ -1418,6 +2046,107 @@ SpeedtestResult FileShareClient::run_speedtest(const std::string& host_ip, uint1
 
     res.ok = true;
     return res;
+}
+
+bool FileShareClient::localsend_send_file(const std::string& host_ip, uint16_t port,
+                                          const std::string& local_path, const std::string& sender_alias,
+                                          int& out_status, ProgressCallback progress_cb) {
+    out_status = 0;
+    std::ifstream in(local_path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return false;
+    auto sz = in.tellg();
+    if (sz < 0) return false;
+    uint64_t fsize = static_cast<uint64_t>(sz);
+    in.seekg(0, std::ios::beg);
+
+    std::string fname = sanitize_basename(local_path);
+    std::string fid = "f1";
+    std::ostringstream prep_json;
+    prep_json << "{\"info\":{\"alias\":\"" << json_esc(sender_alias.empty() ? "StarNet-PC" : sender_alias)
+              << "\",\"version\":\"2.1\",\"deviceModel\":\"StarNet\",\"deviceType\":\"desktop\",\"fingerprint\":\"starnet-client\"}"
+              << ",\"files\":{\"" << fid << "\":{\"id\":\"" << fid << "\",\"fileName\":\"" << json_esc(fname)
+              << "\",\"size\":" << fsize << ",\"fileType\":\"application/octet-stream\"}}}";
+    std::string prep_body = prep_json.str();
+
+    // Step 1: POST /api/localsend/v2/prepare-upload
+    std::string session_id, file_token;
+    {
+        auto sock = tcp_connect(host_ip, port);
+        if (!sock.valid()) return false;
+        set_socket_recv_timeout(sock.get(), 15000);
+        std::ostringstream req;
+        req << "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\n"
+            << "Host: " << host_ip << ":" << port << "\r\n"
+            << "Content-Type: application/json\r\n"
+            << "Content-Length: " << prep_body.size() << "\r\n"
+            << "Connection: close\r\n\r\n" << prep_body;
+        std::string rstr = req.str();
+        if (!send_all(sock.get(), rstr.data(), rstr.size())) return false;
+
+        std::string resp;
+        char buf[4096];
+        for (;;) {
+#ifdef _WIN32
+            int n = recv(sock.get(), buf, sizeof(buf), 0);
+#else
+            ssize_t n = recv(sock.get(), buf, sizeof(buf), 0);
+#endif
+            if (n <= 0) break;
+            resp.append(buf, static_cast<size_t>(n));
+            if (resp.size() > 65536) break;
+        }
+        auto sep = resp.find("\r\n\r\n");
+        if (sep == std::string::npos) return false;
+        {
+            std::istringstream iss(resp.substr(0, sep));
+            std::string ver;
+            iss >> ver >> out_status;
+        }
+        if (out_status < 200 || out_status >= 300) return false;
+        std::string jbody = resp.substr(sep + 4);
+        session_id = json_get_str(jbody, "sessionId");
+        file_token = json_get_str(jbody, fid);
+        if (session_id.empty() || file_token.empty()) return false;
+    }
+
+    // Step 2: POST /api/localsend/v2/upload?sessionId=...&fileId=...&token=...
+    {
+        auto sock = tcp_connect(host_ip, port);
+        if (!sock.valid()) return false;
+        set_socket_recv_timeout(sock.get(), 30000);
+        std::ostringstream req;
+        req << "POST /api/localsend/v2/upload?sessionId=" << session_id
+            << "&fileId=" << fid << "&token=" << file_token << " HTTP/1.1\r\n"
+            << "Host: " << host_ip << ":" << port << "\r\n"
+            << "Content-Type: application/octet-stream\r\n"
+            << "Content-Length: " << fsize << "\r\n"
+            << "Connection: close\r\n\r\n";
+        std::string hstr = req.str();
+        if (!send_all(sock.get(), hstr.data(), hstr.size())) return false;
+
+        char buf[65536];
+        uint64_t sent = 0;
+        while (in.good() && sent < fsize) {
+            in.read(buf, sizeof(buf));
+            auto got = static_cast<size_t>(in.gcount());
+            if (got == 0) break;
+            if (!send_all(sock.get(), buf, got)) return false;
+            sent += got;
+            if (progress_cb) progress_cb(sent, fsize);
+        }
+        char rbuf[1024];
+#ifdef _WIN32
+        int n = recv(sock.get(), rbuf, sizeof(rbuf) - 1, 0);
+#else
+        ssize_t n = recv(sock.get(), rbuf, sizeof(rbuf) - 1, 0);
+#endif
+        if (n <= 0) return false;
+        rbuf[n] = '\0';
+        std::istringstream iss(rbuf);
+        std::string ver;
+        iss >> ver >> out_status;
+        return out_status >= 200 && out_status < 300;
+    }
 }
 
 } // namespace starnet

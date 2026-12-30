@@ -57,18 +57,20 @@ StarNet requires **zero third-party libraries** and **zero shell-outs** (no `pow
 ## Installation
 
 ### Unified Windows Installer (Recommended)
-Download **`StarNet-Setup-1.8.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
+Download **`StarNet-Setup-1.9.0-Unified.exe`** from [Releases](https://github.com/testednation/StarNet/releases) and run as Administrator.
 - Registers the **Windows Explorer Shell Namespace Extension (`starnet_shell_ext.dll`)** by default so **StarNet Network** appears directly in Explorer's Navigation Pane and Network Neighborhood.
 - Optionally enable **Rename & replace Windows `wlanapi.dll` / `dnsapi.dll` / `iphlpapi.dll` / `ws2_32.dll`** during setup (unchecked by default).
 - Uninstalling StarNet **always** unregisters `starnet_shell_ext.dll` and runs `starnet.exe swap restore --all` first to restore every replaced DLL back to its exact SHA-256-verified original.
 
-On Windows XP SP3, extract **`StarNet-1.8.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly unregister the Shell Extension, reverse all DLL replacements, and uninstall, zero PowerShell required).
+On Windows XP SP3, extract **`StarNet-1.9.0-winxp-sp3-portable.zip`** and run `scripts\install-xp.bat` (and `scripts\uninstall-xp.bat` to cleanly unregister the Shell Extension, reverse all DLL replacements, and uninstall, zero PowerShell required).
 
 ---
 
 ## CLI Quick Reference (1:1 Windows Networking Parity)
 
 ```text
+starnet lan                                       # Universal LAN Radar: StarNet, LocalSend v2, Phones/Browsers, mDNS & ARP
+starnet drop <file> [--to <device>]               # AirDrop/QR Instant Drop to any LAN device (or direct StarNet/LocalSend push)
 starnet adapters                                  # Live OS adapter inventory (Ethernet, Wi-Fi, IPv4/MAC/MTU)
 starnet wifi [scan]                               # Scan Wi-Fi (WPA3-SAE / Wi-Fi 4/5/6/6E/7, Direct 802.11 + nl80211)
 starnet wifi connect "MyWiFi" "Pass123" [--direct]# Connect (pure Direct 802.11 + WPA2/WPA3-SAE + PMKID + DHCP)

@@ -71,7 +71,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.8.0" }
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "1.9.0" }
 
           Copy-Item -Force "Output\StarNet-Setup-*.exe" "release-out\StarNet-Setup-$ver-Unified.exe"
           Copy-Item -Force "dist\linux\StarNet-linux-x86_64.tar.gz" "release-out\StarNet-$ver-linux-x86_64.tar.gz"
@@ -120,21 +120,19 @@ jobs:
           - **`StarNet-*-linux-x86_64.tar.gz`** — Native Linux x86_64 binaries.
           - **`SHA256SUMS.txt`** — SHA-256 verification checksums.
 
-          ### Highlights (v1.8.0 — 802.1X Enterprise, PMKID Roaming, Linux nl80211, SMB3 Signing/Ops, Mesh TCP/SOCKS5 Tunnels, SecurityGuard & Dual-Stack IPv6)
-          - **Wi-Fi Enterprise, PMKID Caching, Linux `nl80211` & 7-Tier Hardware Self-Test**:
-            - Added **WPA2/WPA3-Enterprise (`802.1X` EAP-PEAP/MSCHAPv2 & EAP-TTLS/PAP)** profile generation and `WlanSetProfileEapXmlUserData` connect (`starnet wifi connect-eap`) with optional CA thumbprint pinning.
-            - Wired **802.11i/802.11r `PmkidCache`** + WPA3-SAE auth algorithm negotiation with automatic WPA2-PSK fallback into Direct 802.11 (`\\.\Ndisuio`).
-            - Implemented pure zero-dependency **Linux `AF_NETLINK` (`NETLINK_GENERIC` / `nl80211`)** Wi-Fi scanning + cross-platform `parse_nl80211_bss_nlattrs()` parser, plus **`starnet wifi test-hardware`** 7-tier driver/adapter self-test matrix.
-          - **Win11 24H2-Ready SMB3 Server & Phone-to-PC Drag-and-Drop Web UI**:
-            - Upgraded `Smb2Server` with **SMB 3.0 / 3.0.2** dialect negotiation, **RFC 4493 AES-128-CMAC** packet signing/verification, `SMB2_SET_INFO` (rename, delete-on-close, EOF truncate, basic info), `SMB2_FLUSH`, `SMB2_CANCEL`, and directory creation.
-            - Upgraded `/_starnet/` LAN Web Control Panel with **Phone-to-PC Drag-and-Drop Multi-File Upload** (`POST /_starnet/upload`), **Inline SVG QR Code** (`/_starnet/qr.svg`), live **Phone↔PC Clipboard Push/Pull**, and dual-stack **IPv6 (`AF_INET6`)** listeners across HTTP/WebDAV, SMB3, and HTTP CONNECT/SOCKS5 Gateway Proxy.
-          - **Encrypted Mesh TCP/SOCKS5 Tunnels & UDP Hole-Punching Relay**:
-            - Layered zero-driver **TCP Port-Forwarding (`starnet mesh tunnel`)** and **SOCKS5 Exit Proxy (`starnet mesh socks5`)** over X25519 + ChaCha20-Poly1305 encrypted Mesh, plus periodic **UDP NAT Hole-Punching Keepalives (`starnet mesh punch`)** and symmetric-NAT **Peer Relay (`starnet mesh relay`)**.
-          - **SecurityGuard (Rogue AP & ARP Spoofing), Custom A/AAAA DNS, AdBlock Allowlist & Flyout Polish**:
-            - Continuous **Rogue AP / Evil-Twin** security-downgrade detection and **Default Gateway ARP Spoofing** monitoring (`starnet security alerts`), surfaced live in `/_starnet/` and the Taskbar Flyout.
-            - Added custom local **IPv4 `A` + IPv6 `AAAA` DNS records** (`starnet dns map`), **AdBlock Allowlist** overrides (`starnet adblock allow`), **`starnet doctor --export`** sanitized support bundles, and **`starnet update`** SHA-256 verified release checker.
-            - Upgraded Taskbar Flyout with automatic **Windows Dark/Light Theme Sync** (`AppsUseLightTheme` + `WM_SETTINGCHANGE`), dynamic Win11 **`DwmSetWindowAttribute` rounded corners** (zero XP static imports), live **Ping RTT / Jitter Sparkline**, configurable global hotkey (`flyout_hotkey`), and configurable Hotspot SSID/password.
-            - Verified across 23 automated suites (including 600-iteration malformed-packet fuzzing), ASan/LSan/UBSan zero-leak checks, Windows MSVC x64/x86 CI, and zero-Vista+-imports PE audit across all 9 Windows XP SP3 binaries.
+          ### Highlights (v1.9.0 — Universal LAN Device Radar & AirDrop/Snapdrop/LocalSend Drag-and-Drop to ANY Device)
+          - **Universal LAN Device Radar (`starnet lan`, `DiscoveryEngine`)**:
+            - Automatically detects **every device on the local network** — merging StarNet PCs, **LocalSend v2** devices (UDP multicast `224.0.0.167:53317`), live **Web-Drop browsers/phones** open on `/drop`, passive **mDNS/DNS-SD** hosts (Macs, iPhones, Printers, Chromecasts, Linux), and **ARP neighbors** with built-in OUI hardware vendor & device-type classification (Apple, Samsung, Google, Synology, Raspberry Pi, Mobile/Private MAC, etc.).
+          - **AirDrop / Snapdrop-Style `/drop` Web UI & Instant Drop Engine (`FileShareEngine`)**:
+            - New zero-install **`http://<PC-IP>:49160/drop`** page: scan the built-in QR code from any iPhone, Android, Mac, Chromebook, or PC to join the live LAN radar instantly.
+            - Drag & drop files onto **any detected device card** (or tap a card on mobile) with live progress bars, automatic forwarding to StarNet PCs & LocalSend devices, and live **"Incoming File — Tap to Download"** popups + per-file QR codes (`/drop/<token>` & `/drop/<token>/qr.svg`).
+            - Zero-copy 64 KB chunked streaming supports multi-GB files with constant memory.
+          - **Native LocalSend v2 HTTP Receiver & Sender**:
+            - Built-in `/api/localsend/v2/info`, `prepare-upload`, `upload`, and `cancel` server endpoints + `FileShareClient::localsend_send_file()` client for direct interoperability with iOS, Android, macOS, Linux, and Windows LocalSend apps.
+          - **Taskbar Flyout, Floating Desktop Pill Drop & Native GDI QR Popup**:
+            - Drag & drop files straight onto **any LAN device card** in the Flyout, onto the pinned **"Any Phone / Device (QR Drop)"** card, or **directly onto the floating desktop pill** — automatically streaming via StarNet/LocalSend or popping up a native Win32 GDI QR Code + copying the LAN download URL to clipboard.
+            - Added `starnet lan` and `starnet drop <file> [--to <device>]` CLI commands with scannable Unicode terminal QR rendering.
+            - Verified across 24 automated suites (including 800-iteration malformed-packet fuzzing), ASan/LSan/UBSan zero-leak checks, Windows MSVC x64/x86 CI, and zero-Vista+-imports PE audit across all 9 Windows XP SP3 binaries.
           '@
           $notes = $notesTemplate.Replace('__TAG__', $tag)
           $notes | Set-Content -Encoding UTF8 release-notes.md

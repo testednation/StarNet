@@ -370,7 +370,7 @@ static FARPROC resolve_orig(const char* proc_name) {
     }
 
 SN_EXPORT DWORD WINAPI StarNetWlanProxyVersion(void) {
-    return 0x00010800u; /* 1.8.0 */
+    return 0x00010900u; /* 1.9.0 */
 }
 
 SN_EXPORT DWORD WINAPI WlanOpenHandle(DWORD dwClientVersion, PVOID pReserved,
